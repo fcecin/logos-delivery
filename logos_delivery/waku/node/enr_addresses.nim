@@ -121,3 +121,43 @@ proc updateEnrAddresses*(
       debug "ENR addresses updated", retained = retained, total = sorted.len
       return ok()
   return err("failed to update ENR addresses at every prefix")
+
+proc trimForDiscv5Start*(
+    record: var enr.Record, key: keys.PrivateKey, udpPort: Port
+): Result[void, string] =
+  ## Drop trailing multiaddrs until the record fits after `newProtocol`
+  ## re-signs it with the UDP port and the next sequence number.
+  if record.publicKey != key.toPublicKey():
+    return err("the node key does not match the record")
+  let typed = record.toTyped().valueOr:
+    return err("failed to read the record: " & $error)
+
+  let host =
+    if typed.ip.isSome():
+      Opt.some(IpAddress(family: IpAddressFamily.IPv4, address_v4: typed.ip.get()))
+    elif typed.ip6.isSome():
+      Opt.some(IpAddress(family: IpAddressFamily.IPv6, address_v6: typed.ip6.get()))
+    else:
+      Opt.none(IpAddress)
+  let tcp =
+    if typed.tcp.isSome():
+      Opt.some(Port(typed.tcp.get()))
+    else:
+      Opt.none(Port)
+
+  let kept =
+    record.pairs.filterIt(it[0] notin ScalarKeys and it[0] != MultiaddrEnrField)
+  let addrs = typed.multiaddrs().get(newSeq[MultiAddress]())
+
+  for retained in countdown(addrs.len, 0):
+    let fields =
+      @[toFieldPair(MultiaddrEnrField, encodeMultiaddrs(addrs[0 ..< retained]))]
+    let candidate = enr.Record.init(
+      record.seqNum, key, host, tcp, Opt.some(udpPort), kept & fields
+    ).valueOr:
+      continue
+    # `newProtocol` bumps the sequence number, at most one RLP byte.
+    if candidate.raw.len <= 299:
+      record = candidate
+      return ok()
+  return err("no room for the discv5 UDP port")

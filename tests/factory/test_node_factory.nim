@@ -851,3 +851,49 @@ suite "Auto-port retry":
       wd.udpPort != Port(0)
       typed.udp.get(0).int == wd.udpPort.int
       wd.protocol.localNode.address.isSome()
+
+  asynctest "discv5 fits a full record before re-signing":
+    let nodeKey = generateSecp256k1Key()
+    let node = newTestWakuNode(nodeKey)
+    await node.start()
+    defer:
+      await node.stop()
+
+    # Enough multiaddrs to fill the record past the room the re-sign needs.
+    var conf = defaultTestWakuConf()
+    conf.nodeKey = nodeKey
+    var addrs: seq[MultiAddress]
+    for i in 0 ..< 20:
+      addrs.add(MultiAddress.init("/ip4/127.0.0.1/tcp/" & $(60000 + i)).tryGet())
+    let netConfig = NetConfig(
+      enrMultiaddrs: addrs,
+      enrIp: Opt.some(parseIpAddress("127.0.0.1")),
+      enrPort: Opt.some(Port(60000)),
+      discv5UdpPort: Opt.none(Port),
+    )
+    let seed = enrConfiguration(conf, netConfig).tryGet()
+
+    var confBuilder = Discv5ConfBuilder.init()
+    confBuilder.withEnabled(true)
+    confBuilder.withUdpPort(Port(0))
+    let discv5Conf = confBuilder.build().value.get()
+
+    let wd = (
+      await setupAndStartDiscv5(
+        seed,
+        node.peerManager,
+        discv5Conf,
+        @[],
+        node.rng,
+        nodeKey,
+        parseIpAddress("0.0.0.0"),
+      )
+    ).tryGet()
+    defer:
+      await wd.stop()
+
+    let typed = wd.protocol.localNode.record.toTyped().tryGet()
+    check:
+      wd.udpPort != Port(0)
+      typed.udp.get(0).int == wd.udpPort.int
+      wd.protocol.localNode.record.raw.len <= 300
