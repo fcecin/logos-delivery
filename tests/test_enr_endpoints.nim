@@ -35,6 +35,57 @@ proc multiaddrsOf(record: enr.Record): seq[MultiAddress] =
   record.toTyped().expect("typed").multiaddrs().expect("multiaddrs field")
 
 procSuite "ENR endpoints":
+  test "discv5 preserves both hosts and adds no multiaddrs to a record that fits":
+    let
+      key = keys.PrivateKey.random(keys.newRng()[])
+      port = Opt.some(Port(60000))
+    var seed = enr.Record.init(1, key, Opt.some(parseIpAddress("127.0.0.1"))).get()
+    require seed.update(key, ip = Opt.some(parseIpAddress("::1"))).isOk()
+    let original = seed
+    require seed.trimForDiscv5Start(key, port).isOk()
+    check seed.raw == original.raw
+    require seed.update(key, udpPort = port).isOk()
+    let typed = seed.toTyped().get()
+    check:
+      typed.ip().isSome()
+      typed.ip6().isSome()
+      typed.multiaddrs().isNone()
+      typed.udp().get() == 60000
+
+  test "discv5 keeps both hosts and the longest multiaddr prefix when trimming":
+    let
+      key = keys.PrivateKey.random(keys.newRng()[])
+      port = Opt.some(Port(60000))
+      addr1 = MultiAddress.init("/ip4/127.0.0.1/tcp/60001").get()
+      addr2 = MultiAddress.init("/ip4/127.0.0.1/tcp/60002").get()
+      prefix = @[addr1, addr2]
+    var seed = enr.Record.init(1, key, Opt.some(parseIpAddress("127.0.0.1"))).get()
+    require seed.update(key, ip = Opt.some(parseIpAddress("::1"))).isOk()
+    # Fill the record exactly with two addresses and an unrelated field.
+    for size in 0 .. 300:
+      var candidate = seed
+      let added = candidate.update(
+        key,
+        extraFields = [
+          toFieldPair("extra", newSeq[byte](size)),
+          toFieldPair(MultiaddrEnrField, encodeMultiaddrs(prefix)),
+        ],
+      )
+      if added.isOk() and candidate.raw.len == 300:
+        seed = candidate
+        break
+    require seed.raw.len == 300
+    let extra = seed.tryGet("extra", seq[byte]).get()
+    require seed.trimForDiscv5Start(key, port).isOk()
+    require seed.update(key, udpPort = port).isOk()
+    let typed = seed.toTyped().get()
+    check:
+      typed.ip().isSome()
+      typed.ip6().isSome()
+      typed.multiaddrs().get() == @[addr1]
+      typed.tryGet("extra", seq[byte]).get() == extra
+      seed.raw.len <= 300
+
   test "a wildcard bind host and port 0 are left out before start":
     let node = newTestWakuNode(
       generateSecp256k1Key(), parseIpAddress("0.0.0.0"), Port(0), quicEnabled = false

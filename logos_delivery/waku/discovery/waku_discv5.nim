@@ -112,10 +112,15 @@ proc new*(
     record: Opt[waku_enr.Record],
     peerManager: Opt[PeerManager] = Opt.none(PeerManager),
 ): Result[T, string] =
+  let udpPort =
+    if conf.port == Port(0):
+      Opt.none(Port)
+    else:
+      Opt.some(conf.port)
   var record = record
-  if record.isSome() and conf.port != Port(0):
+  if record.isSome():
     var rec = record.get()
-    rec.trimForDiscv5Start(conf.privateKey, conf.port).isOkOr:
+    rec.trimForDiscv5Start(conf.privateKey, udpPort).isOkOr:
       return err("failed to fit the ENR for discv5: " & error)
     record = Opt.some(rec)
 
@@ -130,11 +135,7 @@ proc new*(
     previousRecord = record,
     enrIp = Opt.none(IpAddress),
     enrTcpPort = Opt.none(Port),
-    enrUdpPort =
-      if conf.port == Port(0):
-        Opt.none(Port)
-      else:
-        Opt.some(conf.port),
+    enrUdpPort = udpPort,
   )
 
   let shardPredOp =

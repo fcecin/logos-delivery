@@ -493,7 +493,7 @@ proc initAndStartApp(
     autoupdateRecord: false,
   )
 
-  let wakuDiscv5 = WakuDiscoveryV5.new(node.rng, discv5Conf, Opt.some(record))
+  let wakuDiscv5 = ?WakuDiscoveryV5.new(node.rng, discv5Conf, Opt.some(record))
 
   try:
     wakuDiscv5.protocol.open()
