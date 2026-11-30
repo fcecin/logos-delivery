@@ -17,6 +17,7 @@ import brokers/[event_broker, broker_context]
 import
   logos_delivery/waku/[
     net/auto_port,
+    node/enr_addresses,
     node/peer_manager/peer_manager,
     waku_core,
     waku_enr,
@@ -110,7 +111,19 @@ proc new*(
     conf: WakuDiscoveryV5Config,
     record: Opt[waku_enr.Record],
     peerManager: Opt[PeerManager] = Opt.none(PeerManager),
-): T =
+): Result[T, string] =
+  let udpPort =
+    if conf.port == Port(0):
+      Opt.none(Port)
+    else:
+      Opt.some(conf.port)
+  var record = record
+  if record.isSome():
+    var rec = record.get()
+    rec.trimForDiscv5Start(conf.privateKey, udpPort).isOkOr:
+      return err("failed to fit the ENR for discv5: " & error)
+    record = Opt.some(rec)
+
   let protocol = newProtocol(
     rng = discv5Rng(rng),
     config = conf.discv5Config.get(protocol.defaultDiscoveryConfig),
@@ -122,11 +135,7 @@ proc new*(
     previousRecord = record,
     enrIp = Opt.none(IpAddress),
     enrTcpPort = Opt.none(Port),
-    enrUdpPort =
-      if conf.port == Port(0):
-        Opt.none(Port)
-      else:
-        Opt.some(conf.port),
+    enrUdpPort = udpPort,
   )
 
   let shardPredOp =
@@ -135,13 +144,15 @@ proc new*(
     else:
       Opt.none(WakuDiscv5Predicate)
 
-  WakuDiscoveryV5(
-    conf: conf,
-    protocol: protocol,
-    listening: false,
-    predicate: shardPredOp,
-    peerManager: peerManager,
-    brokerCtx: globalBrokerContext(),
+  ok(
+    WakuDiscoveryV5(
+      conf: conf,
+      protocol: protocol,
+      listening: false,
+      predicate: shardPredOp,
+      peerManager: peerManager,
+      brokerCtx: globalBrokerContext(),
+    )
   )
 
 proc updateENRShards(
@@ -461,7 +472,7 @@ proc setupDiscoveryV5*(
   )
 
   return
-    ok(WakuDiscoveryV5.new(rng, discv5Conf, Opt.some(myENR), Opt.some(nodePeerManager)))
+    WakuDiscoveryV5.new(rng, discv5Conf, Opt.some(myENR), Opt.some(nodePeerManager))
 
 proc setupAndStartDiscv5*(
     myENR: enr.Record,

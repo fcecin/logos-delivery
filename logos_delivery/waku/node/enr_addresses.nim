@@ -121,3 +121,36 @@ proc updateEnrAddresses*(
       debug "ENR addresses updated", retained = retained, total = sorted.len
       return ok()
   return err("failed to update ENR addresses at every prefix")
+
+proc trimForDiscv5Start*(
+    record: var enr.Record, key: keys.PrivateKey, udpPort: Opt[Port]
+): Result[void, string] =
+  ## Test the same update that newProtocol will make to its previousRecord.
+  var next = record
+  let signed = next.update(key, udpPort = udpPort)
+  if signed.isOk():
+    return ok()
+  if record.publicKey != key.toPublicKey() or record.seqNum == high(uint64):
+    return err($signed.error)
+  let typed = record.toTyped().valueOr:
+    return err($error)
+  let addrs = typed.multiaddrs().valueOr:
+    return err("no multiaddrs to trim from the ENR")
+  var base = record
+  base.pairs.keepItIf(it[0] != MultiaddrEnrField)
+
+  for retained in countdown(max(0, addrs.len - 1), 0):
+    # Sign a new seed after changing its fields. An empty prefix needs no key.
+    var seed = base
+    var fields: seq[FieldPair]
+    if retained > 0:
+      fields.add(
+        toFieldPair(MultiaddrEnrField, encodeMultiaddrs(addrs[0 ..< retained]))
+      )
+    seed.update(key, udpPort = udpPort, extraFields = fields).isOkOr:
+      continue
+    next = seed
+    if next.update(key, udpPort = udpPort).isOk():
+      record = seed
+      return ok()
+  return err("no room for the discv5 UDP port")

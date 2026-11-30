@@ -46,7 +46,7 @@ proc startDiscv5WithAutoPort*(
       autoupdateRecord: true,
     )
     let wd =
-      WakuDiscoveryV5.new(node.rng, conf, Opt.some(record), Opt.some(node.peerManager))
+      ?WakuDiscoveryV5.new(node.rng, conf, Opt.some(record), Opt.some(node.peerManager))
     (await wd.start()).isOkOr:
       return err(error)
     return ok(wd)
