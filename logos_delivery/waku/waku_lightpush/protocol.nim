@@ -30,30 +30,33 @@ proc handleRequest(
     if wl.autoSharding.isNone():
       let msg = "Pubsub topic must be specified when static sharding is enabled"
       debug "Lightpush request handling error", error = msg
-      return WakuLightPushResult.err(
-        (code: LightPushErrorCode.INVALID_MESSAGE, desc: Opt.some(msg))
+      return lighpushErrorResult(
+        LightPushErrorCode.INVALID_MESSAGE, msg,
+        PublishLocalErrorCode.MissingPubsubTopic,
       )
 
     let parsedTopic = NsContentTopic.parse(pushRequest.message.contentTopic).valueOr:
       let msg = "Invalid content-topic:" & $error
       debug "Lightpush request handling error", error = msg
-      return WakuLightPushResult.err(
-        (code: LightPushErrorCode.INVALID_MESSAGE, desc: Opt.some(msg))
+      return lighpushErrorResult(
+        LightPushErrorCode.INVALID_MESSAGE, msg,
+        PublishLocalErrorCode.InvalidContentTopic,
       )
 
     wl.autoSharding.get().getShard(parsedTopic).valueOr:
       let msg = "Auto-sharding error: " & error
       debug "Lightpush request handling error", error = msg
-      return WakuLightPushResult.err(
-        (code: LightPushErrorCode.INTERNAL_SERVER_ERROR, desc: Opt.some(msg))
+      return lighpushErrorResult(
+        LightPushErrorCode.INTERNAL_SERVER_ERROR, msg,
+        PublishLocalErrorCode.ShardResolutionFailed,
       )
 
   # ensure checking topic will not cause error at gossipsub level
   if pubsubTopic.isEmptyOrWhitespace():
     let msg = "topic must not be empty"
     debug "Lightpush request handling error", error = msg
-    return WakuLightPushResult.err(
-      (code: LightPushErrorCode.BAD_REQUEST, desc: Opt.some(msg))
+    return lighpushErrorResult(
+      LightPushErrorCode.BAD_REQUEST, msg, PublishLocalErrorCode.EmptyPubsubTopic
     )
 
   logos_delivery_lightpush_v3_messages.inc(labelValues = ["PushRequest"])
@@ -68,9 +71,7 @@ proc handleRequest(
     msg_hash = msg_hash,
     receivedTime = getNowInNanosecondTime()
 
-  let res = (await wl.pushHandler(peerId, pubsubTopic, pushRequest.message)).valueOr:
-    return err((code: error.code, desc: error.desc))
-  return ok(res)
+  return await wl.pushHandler(peerId, pubsubTopic, pushRequest.message)
 
 proc handleRequest*(
     wl: WakuLightPush, peerId: PeerId, buffer: seq[byte]
