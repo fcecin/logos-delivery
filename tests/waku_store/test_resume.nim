@@ -1,6 +1,6 @@
 {.used.}
 
-import std/net, testutils/unittests, chronos, results
+import std/net, testutils/unittests, chronos, results, libp2p/crypto/crypto
 
 import
   logos_delivery/waku/[
@@ -8,6 +8,7 @@ import
     waku_node,
     waku_core,
     waku_store/resume,
+    waku_store/client,
     waku_store/common,
     waku_archive/driver,
   ],
@@ -230,3 +231,41 @@ suite "Store Resume - old messages":
     check:
       count.isOk()
       count.get(0) == 10
+
+suite "Store Resume peer selection":
+  asyncTest "repeated resumes reach a Store peer that is not connected":
+    let
+      clientSwitch = newTestSwitch()
+      peerManager = PeerManager.new(clientSwitch)
+      connected = newTestWakuNode(generateSecp256k1Key(), IPv4_any(), Port(0))
+      other = newTestWakuNode(generateSecp256k1Key(), IPv4_any(), Port(0))
+    for server in [connected, other]:
+      check server.mountArchive(newSqliteArchiveDriver()).isOk()
+      await server.mountStore()
+    await allFutures(clientSwitch.start(), connected.start(), other.start())
+    defer:
+      await allFutures(clientSwitch.stop(), connected.stop(), other.stop())
+
+    let resume = StoreResume
+      .new(
+        peerManager,
+        newWakuArchive(newSqliteArchiveDriver()),
+        WakuStoreClient.new(peerManager, crypto.newRng()),
+      )
+      .expect("StoreResume.new")
+    defer:
+      await resume.stopWait()
+    check resume.setLastOnlineTimestamp(getNowInNanosecondTime()).isOk()
+
+    check await peerManager.connectPeer(connected.peerInfo.toRemotePeerInfo())
+    for server in [connected, other]:
+      let peerInfo = server.peerInfo.toRemotePeerInfo()
+      peerInfo.protocols = @[WakuStoreCodec]
+      peerManager.addPeer(peerInfo)
+
+    # The selection is random, so one resume shows nothing.
+    for _ in 0 ..< 20:
+      if clientSwitch.isConnected(other.peerInfo.peerId):
+        break
+      discard await resume.autoStoreResume()
+    check clientSwitch.isConnected(other.peerInfo.peerId)

@@ -115,7 +115,8 @@ proc advertiseAll*(
 ): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
   trace "Waku rendezvous advertisements started"
 
-  let rpi = self.peerManager.selectPeer(self.codec).valueOr:
+  # A random order lets each registration reach another peer.
+  let rpi = self.peerManager.selectPeer(self.codec, preferConnected = false).valueOr:
     return err("could not get a peer supporting RendezVousCodec")
 
   let namespace = computeMixNamespace(self.clusterId)
