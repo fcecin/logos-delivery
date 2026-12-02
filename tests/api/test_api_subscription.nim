@@ -1012,6 +1012,77 @@ suite "Messaging API, SubscriptionManager":
         .selectFilterCandidates(shard, initHashSet[PeerId](), 2, Opt.some(staticPeer))
         .mapIt(it.peerId) == @[staticPeer.peerId, peerA.peerId]
 
+  asyncTest "edge node selects a failed filter peer after the other filter peers":
+    let shard = PubsubTopic("/waku/2/rs/3/0")
+    let subscriber = await setupSubscriberNode(
+      defaultTestNodeConf(messaging_conf.LogosDeliveryMode.Edge)
+    )
+    defer:
+      (await subscriber.stop()).expect("Failed to stop subscriber")
+
+    # No filter peer listens, so a filter-subscribe fails at once.
+    let peerStore = subscriber.waku.node.peerManager.switch.peerStore
+    var filterPeers: seq[RemotePeerInfo]
+    for port in [1, 2]:
+      let peer = RemotePeerInfo.init(
+        PeerId.random(crypto.newRng()).get(),
+        @[MultiAddress.init("/ip4/127.0.0.1/tcp/" & $port).get()],
+        protocols = @[WakuFilterSubscribeCodec],
+      )
+      peerStore.addPeer(peer)
+      peerStore.setShardInfo(peer.peerId, @[0'u16])
+      filterPeers.add(peer)
+
+    let manager = subscriber.waku.node.subscriptionManager
+    await manager.subscribeFilterPeer(
+      filterPeers[0], shard, @[ContentTopic("/waku/2/failed-filter-peer/proto")]
+    )
+
+    # A random order gives the failed filter peer first in half of the selections.
+    for _ in 0 ..< 20:
+      check manager
+        .selectFilterCandidates(
+          shard, initHashSet[PeerId](), 2, Opt.none(RemotePeerInfo)
+        )
+        .mapIt(it.peerId) == @[filterPeers[1].peerId, filterPeers[0].peerId]
+
+  asyncTest "edge node selects a failed filter peer of another shard after the other filter peers":
+    let shard = PubsubTopic("/waku/2/rs/3/0")
+    let subscriber = await setupSubscriberNode(
+      defaultTestNodeConf(messaging_conf.LogosDeliveryMode.Edge)
+    )
+    defer:
+      (await subscriber.stop()).expect("Failed to stop subscriber")
+
+    # No filter peer listens, so a filter-subscribe fails at once.
+    let peerStore = subscriber.waku.node.peerManager.switch.peerStore
+    var filterPeers: seq[RemotePeerInfo]
+    for port in [1, 2]:
+      let peer = RemotePeerInfo.init(
+        PeerId.random(crypto.newRng()).get(),
+        @[MultiAddress.init("/ip4/127.0.0.1/tcp/" & $port).get()],
+        protocols = @[WakuFilterSubscribeCodec],
+      )
+      peerStore.addPeer(peer)
+      peerStore.setShardInfo(peer.peerId, @[0'u16])
+      filterPeers.add(peer)
+
+    # The edge uses the first filter peer on another shard, so it prefers that peer.
+    let manager = subscriber.waku.node.subscriptionManager
+    manager.edgeFilterSubStates[PubsubTopic("/waku/2/rs/3/1")] =
+      EdgeFilterSubState(peers: @[filterPeers[0]])
+    check manager
+      .selectFilterCandidates(shard, initHashSet[PeerId](), 2, Opt.none(RemotePeerInfo))
+      .mapIt(it.peerId) == @[filterPeers[0].peerId, filterPeers[1].peerId]
+
+    await manager.subscribeFilterPeer(
+      filterPeers[0], shard, @[ContentTopic("/waku/2/failed-filter-peer/proto")]
+    )
+
+    check manager
+      .selectFilterCandidates(shard, initHashSet[PeerId](), 2, Opt.none(RemotePeerInfo))
+      .mapIt(it.peerId) == @[filterPeers[1].peerId, filterPeers[0].peerId]
+
   asyncTest "Subscription API, edge node skips a filternode whose known protocols miss filter":
     let shard = PubsubTopic("/waku/2/rs/3/0")
     let staticPeerId = PeerId.random(crypto.newRng()).get()
