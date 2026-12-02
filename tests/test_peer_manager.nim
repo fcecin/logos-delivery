@@ -1,7 +1,7 @@
 {.used.}
 
 import
-  std/[sequtils, strutils, times, sugar, net],
+  std/[sequtils, sets, strutils, times, sugar, net],
   results,
   testutils/unittests,
   chronos,
@@ -561,6 +561,28 @@ procSuite "Peer Manager":
     check:
       node.peerManager.selectPeer(WakuStoreCodec).get().peerId == exclusive.peerId
       node.peerManager.hasPeers(WakuStoreCodec)
+
+  asyncTest "selectPeer() skips an excluded peer":
+    ## A resend after a Store miss must reach a peer that does not have the message.
+    let
+      pm = newTestWakuNode(generateSecp256k1Key()).peerManager
+      loc = MultiAddress.init("/ip4/127.0.0.1/tcp/0").tryGet()
+      configured = PeerInfo.new(generateEcdsaKey(), @[loc]).toRemotePeerInfo()
+      discovered = PeerInfo.new(generateEcdsaKey(), @[loc]).toRemotePeerInfo()
+    pm.addServicePeer(configured, WakuLightPushCodec)
+    pm.switch.peerStore[ProtoBook][discovered.peerId] = @[WakuLightPushCodec]
+
+    let
+      first = pm.selectPeer(WakuLightPushCodec)
+      second =
+        pm.selectPeer(WakuLightPushCodec, exclude = toHashSet([configured.peerId]))
+      third = pm.selectPeer(
+        WakuLightPushCodec, exclude = toHashSet([configured.peerId, discovered.peerId])
+      )
+    check:
+      first.isSome() and first.get().peerId == configured.peerId
+      second.isSome() and second.get().peerId == discovered.peerId
+      third.isNone()
 
   asyncTest "total unique peers metric counts each peer once":
     let

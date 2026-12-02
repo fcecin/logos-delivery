@@ -325,22 +325,27 @@ proc hasPeers*(pm: PeerManager, proto: string): bool =
   return pm.switch.peerStore.hasPeers(proto)
 
 proc selectPeer*(
-    pm: PeerManager, proto: string, shard: Opt[PubsubTopic] = Opt.none(PubsubTopic)
+    pm: PeerManager,
+    proto: string,
+    shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
+    exclude: HashSet[PeerId] = initHashSet[PeerId](),
 ): Opt[RemotePeerInfo] =
   ## Selects a single peer for a given protocol, checking service slots first
   ## (for non-relay protocols).
+  ## A peer of `exclude` is never selected.
   let slotted = pm.slotPeer(proto)
-  if slotted.isSome():
+  if slotted.isSome() and slotted.get().peerId notin exclude:
     trace "Got peer from service slots",
       peerId = slotted.get().peerId, multi = slotted.get().addrs, protocol = proto
     return slotted
 
   # TODO: proper heuristic here that compares peer scores and selects "best" one. For now the first peer for the given protocol is returned
   let peers = pm.selectPeers(proto, shard)
-  if peers.len > 0:
-    trace "Got peer from peerstore",
-      peerId = peers[0].peerId, multi = peers[0].addrs, protocol = proto
-    return Opt.some(peers[0])
+  for peer in peers:
+    if peer.peerId notin exclude:
+      trace "Got peer from peerstore",
+        peerId = peer.peerId, multi = peer.addrs, protocol = proto
+      return Opt.some(peer)
   trace "No peer found for protocol", protocol = proto
   return Opt.none(RemotePeerInfo)
 
