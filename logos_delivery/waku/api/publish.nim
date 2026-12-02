@@ -7,7 +7,7 @@
 ## so the messaging layer never inspects `waku.node` directly.
 {.push raises: [].}
 
-import std/tables
+import std/[sets, tables]
 import results, chronos, libp2p/crypto/rng, libp2p_mix/pool
 
 import logos_delivery/waku/waku
@@ -81,9 +81,15 @@ proc onRlnProofRejected*(self: Waku): bool =
   ## `notifyProofRejected`.
   return self.node.rlnPlugin.notifyProofRejected()
 
+proc selectLightpushPeer*(
+    self: Waku, shard: PubsubTopic, exclude: HashSet[PeerId] = initHashSet[PeerId]()
+): Opt[RemotePeerInfo] =
+  ## Selects a lightpush service peer for `shard` that is not in `exclude`.
+  return self.node.peerManager.selectPeer(WakuLightPushCodec, Opt.some(shard), exclude)
+
 proc lightpushPeerAvailable*(self: Waku, shard: PubsubTopic): bool =
   ## True if a lightpush service peer is available for `shard`.
-  return self.node.peerManager.selectPeer(WakuLightPushCodec, Opt.some(shard)).isSome()
+  return self.selectLightpushPeer(shard).isSome()
 
 proc selectMixLightpushPeer*(self: Waku, shard: PubsubTopic): Opt[RemotePeerInfo] =
   ## Selects a lightpush service peer for `shard` that mix can route to. With
@@ -132,18 +138,17 @@ proc mixLightpushSize*(
   ## one mix message.
   return lightpush.mixLightpushSize(shard, message)
 
-proc lightpushPublishToAny*(
-    self: Waku, shard: PubsubTopic, message: WakuMessage, mixify: bool = false
+proc lightpushPublishToPeer*(
+    self: Waku,
+    shard: PubsubTopic,
+    message: WakuMessage,
+    peerOpt: Opt[RemotePeerInfo],
+    mixify: bool = false,
 ): Future[WakuLightPushResult] {.async.} =
-  ## Selects a lightpush service peer for `shard` and publishes `message`
+  ## Publishes `message` on `shard` to the peer of `peerOpt`
   ## through the node's lightpush flow. With RLN mounted the flow proves
   ## `message` only if it carries no proof, so an already-proven task reuses its
   ## nonce. Returns SERVICE_NOT_AVAILABLE when no peer is available.
-  let peerOpt =
-    if mixify:
-      self.selectMixLightpushPeer(shard)
-    else:
-      self.node.peerManager.selectPeer(WakuLightPushCodec, Opt.some(shard))
   let peer = peerOpt.valueOr:
     if mixify:
       return lightpushResultServiceUnavailable(
@@ -162,3 +167,14 @@ proc lightpushPublishToAny*(
     raise exc
   except CatchableError as e:
     return lightpushResultInternalError(e.msg, PublishLocalErrorCode.OtherError)
+
+proc lightpushPublishToAny*(
+    self: Waku, shard: PubsubTopic, message: WakuMessage, mixify: bool = false
+): Future[WakuLightPushResult] {.async.} =
+  ## Selects a lightpush service peer for `shard` and publishes `message` to it.
+  let peerOpt =
+    if mixify:
+      self.selectMixLightpushPeer(shard)
+    else:
+      self.selectLightpushPeer(shard)
+  return await self.lightpushPublishToPeer(shard, message, peerOpt, mixify)
