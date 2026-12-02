@@ -5,7 +5,9 @@ import logos_delivery/api/types as api_types
 export event_broker, api_types
 
 type MessageErrorKind* {.pure.} = enum
-  NotPropagated ## No peer took the message within the delivery window.
+  NotPropagated
+    ## No peer took the message within the delivery window.
+    ## A mix attempt with no reply or no relay peers at its exit can still publish it.
   NotStored ## No Store node reported the propagated message within its window.
 
 EventBroker:

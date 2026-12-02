@@ -55,6 +55,11 @@ type DeliveryTask* = ref object
     ## No later attempt clears it.
     ## Once it is set, a `Preferred` task gets no more mix attempts.
     ## `anonymized` can be set too, when a mix attempt came first.
+  mixMayHavePublished*: bool
+    ## True when the network can have the message from a mix attempt.
+    ## An attempt sets it after no reply, a stop, or no relay peers at its exit.
+    ## Nothing clears it, and no such task takes the plain path.
+    ## A plain copy of the message shows the sender.
   propagatedAnonymously*: bool
     ## Set when an anonymous path propagated the message. No store node confirms
     ## it: the query would name the message from this node's own address.

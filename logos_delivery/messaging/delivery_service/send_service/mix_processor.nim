@@ -55,9 +55,9 @@ method isValidProcessor*(self: MixSendProcessor, task: DeliveryTask): bool {.gcs
   return true
 
 proc mixWindowElapsed(self: MixSendProcessor, task: DeliveryTask): bool =
-  ## True once `task` has spent its whole mix window, which bounds failed mix
-  ## attempts at either level. The window runs from the message timestamp, as
-  ## the delivery window does, so a new RLN proof does not start it again.
+  ## True once `task` has spent its whole mix window. The window runs from the
+  ## message timestamp, as the delivery window does, so a new RLN proof does not
+  ## start it again.
   return task.messageAge() > self.mixWindow
 
 proc mixAttemptDue(task: DeliveryTask): bool =
@@ -79,7 +79,7 @@ proc mixUnusable(self: MixSendProcessor, task: DeliveryTask): MixUnusable =
 
 proc noteMixFailure(self: MixSendProcessor, task: DeliveryTask, failure: MixFailure) =
   ## Keeps why mix could not deliver a `Required` task, for the send service to
-  ## count if the task fails. A `Preferred` task has the plain path left.
+  ## count if the task fails.
   if not self.fallbackAllowed:
     task.mixFailure = Opt.some(failure)
 
@@ -89,6 +89,7 @@ proc decideWithoutMix(
   ## Hands a `Preferred` task to the plain path at once. Fails a `Required` task
   ## with the reason, once its message is older than `MixUnusableGrace` while
   ## mix is mounted.
+  ## A `Preferred` task with the `mixMayHavePublished` mark waits for mix.
   if not self.fallbackAllowed:
     self.noteMixFailure(task, MixFailure.init(unusable))
     if unusable != MixUnusable.NotMounted and task.messageAge() <= MixUnusableGrace:
@@ -99,6 +100,13 @@ proc decideWithoutMix(
       msgHash = task.msgHash.to0xHex(), reason = unusable.reason()
     task.state = DeliveryState.FailedToDeliver
     task.errorDesc = unusable.reason()
+    return
+
+  if task.mixMayHavePublished:
+    debug "Mix cannot attempt the task, keeping it on mix",
+      msgHash = task.msgHash.to0xHex(), reason = unusable.reason()
+    task.errorDesc = unusable.reason()
+    task.state = DeliveryState.NextRoundRetry
     return
 
   if self.fellBackReason != unusable:
@@ -114,7 +122,8 @@ proc decideWithoutMix(
 proc decideTooLarge(self: MixSendProcessor, task: DeliveryTask, size, limit: int) =
   ## Fails a `Required` task at once, because no later pass can make the message
   ## fit. Hands a `Preferred` task to the plain path at once.
-  if not self.fallbackAllowed:
+  ## A task with the `mixMayHavePublished` mark fails as a `Required` task does.
+  if not self.fallbackAllowed or task.mixMayHavePublished:
     debug "Message too large for mix, failing the task",
       msgHash = task.msgHash.to0xHex(), size, limit
     self.noteMixFailure(task, MixFailure.msgSizeExceeded())
@@ -128,6 +137,42 @@ proc decideTooLarge(self: MixSendProcessor, task: DeliveryTask, size, limit: int
   recordMixFallback(MixFallbackReason.MsgSizeExceeded)
   task.errorDesc = "" # the plain path reports its own outcome
   task.state = DeliveryState.FallbackRetry
+
+func mayHavePublished(error: ErrorStatus): bool =
+  ## True when the network can have the message after this failed mix attempt.
+  case error.localErrorCode
+  of PublishLocalErrorCode.MixPublishTimedOut, PublishLocalErrorCode.ResponseReadFailed,
+      PublishLocalErrorCode.ResponseDecodeFailed,
+      PublishLocalErrorCode.ResponseRequestIdMismatch:
+    # The exit publishes before it replies.
+    return true
+  of PublishLocalErrorCode.RequestWriteFailed:
+    # The mix library also reports a failed dial of the first hop as a failed write.
+    return false
+  of PublishLocalErrorCode.None:
+    # An exit can archive the message and push it to filter clients before this reply.
+    return error.code == LightPushErrorCode.NO_PEERS_TO_RELAY
+  else:
+    return false
+
+proc decideMixFailure*(self: MixSendProcessor, task: DeliveryTask, error: ErrorStatus) =
+  ## Sets the state and the `mixMayHavePublished` mark of `task` after a failed publish.
+  self.noteMixFailure(task, MixFailure.init(error.code))
+  if error.localErrorCode.isRlnRejection():
+    task.parkForRlnProofRefresh(self.waku, error)
+    return
+  if mayHavePublished(error):
+    debug "Mix attempt may have published the message", msgHash = task.msgHash.to0xHex()
+    task.mixMayHavePublished = true
+
+  case error.code
+  of LightPushErrorCode.NO_PEERS_TO_RELAY, LightPushErrorCode.TOO_MANY_REQUESTS,
+      LightPushErrorCode.OUT_OF_RLN_PROOF, LightPushErrorCode.SERVICE_NOT_AVAILABLE,
+      LightPushErrorCode.INTERNAL_SERVER_ERROR:
+    task.state = DeliveryState.NextRoundRetry
+  else:
+    task.state = DeliveryState.FailedToDeliver
+    task.errorDesc = error.desc.get($error.code)
 
 method checkBeforeSend*(
     self: MixSendProcessor, task: DeliveryTask
@@ -157,12 +202,15 @@ proc publishUntilSeenOnNetwork(
 ): Future[Opt[WakuLightPushResult]] {.async.} =
   ## Publishes the message over mix, and stops when the network has it.
   ## Returns the result of the publish, or none when the network had the message first.
+  ## A cancel sets `mixMayHavePublished`.
   let publishFut =
     self.waku.lightpushPublishToAny(task.pubsubTopic, task.msg, mixify = true)
   let seenOnNetworkWait = task.waitSeenOnNetwork()
   try:
     discard await race(FutureBase(publishFut), FutureBase(seenOnNetworkWait))
   except CancelledError as exc:
+    # A stop ends this attempt with no reply, and the network can have its message.
+    task.mixMayHavePublished = true
     await publishFut.cancelAndWait()
     raise exc
   finally:
@@ -199,7 +247,8 @@ method sendImpl*(self: MixSendProcessor, task: DeliveryTask): Future[void] {.asy
     self.fellBackReason = MixUnusable.None
     info "Mix can carry messages again"
 
-  if self.fallbackAllowed and self.mixWindowElapsed(task):
+  if self.fallbackAllowed and not task.mixMayHavePublished and
+      self.mixWindowElapsed(task):
     debug "Mix window elapsed, handing the task to the plain send path",
       msgHash = task.msgHash.to0xHex(), messageAge = task.messageAge()
     recordMixFallback(MixFallbackReason.WindowElapsed)
@@ -234,20 +283,7 @@ method sendImpl*(self: MixSendProcessor, task: DeliveryTask): Future[void] {.asy
       return
     debug "MixSendProcessor.sendImpl failed", error = error.desc.get($error.code)
     recordMixAttempt(error.code)
-    self.noteMixFailure(task, MixFailure.init(error.code))
-
-    if error.localErrorCode.isRlnRejection():
-      task.parkForRlnProofRefresh(self.waku, error)
-      return
-
-    case error.code
-    of LightPushErrorCode.NO_PEERS_TO_RELAY, LightPushErrorCode.TOO_MANY_REQUESTS,
-        LightPushErrorCode.OUT_OF_RLN_PROOF, LightPushErrorCode.SERVICE_NOT_AVAILABLE,
-        LightPushErrorCode.INTERNAL_SERVER_ERROR:
-      task.state = DeliveryState.NextRoundRetry
-    else:
-      task.state = DeliveryState.FailedToDeliver
-      task.errorDesc = error.desc.get($error.code)
+    self.decideMixFailure(task, error)
     return
 
   if numLightpushServers > 0:

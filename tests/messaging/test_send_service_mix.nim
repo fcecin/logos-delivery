@@ -703,6 +703,23 @@ suite "SendService - anonymity level with a mounted mix":
       not task.propagatedAnonymously
       mix.fellBackFor() == MixUnusable.None # a size hand-over records no mix outage
 
+  asyncTest "a Preferred task with mixMayHavePublished too large for mix fails at once":
+    ## The size check runs before each mix attempt, so only a test makes this state.
+    for _ in 0 ..< MinMixPoolSize:
+      addMixPeer(lightpush = true)
+    check waku.mixReady()
+    let plain = PlainSendProcessor()
+    let mix = preferredMix()
+    mix.chain(plain)
+
+    let task = sizedTask("too-large-marked", mixLimit() + 1)
+    task.mixMayHavePublished = true
+    check await mix.process(task).withTimeout(FUTURE_TIMEOUT)
+    check:
+      plain.calls == 0
+      task.state == DeliveryState.FailedToDeliver
+      task.errorDesc.startsWith(MixTooLargeReason)
+
   asyncTest "a Required task waits with no exit on the shard during its grace, then fails":
     ## A full pool with no lightpush member on the shard has no exit, as in a
     ## seeded pool before identify and waku-metadata fill its books.
@@ -1446,6 +1463,166 @@ suite "SendService - anonymity level with a mounted mix":
       task.state != DeliveryState.SuccessfullyPropagated # no reply ever came
       task.anonymized # ... and it was marked anyway
 
+  asyncTest "a Preferred task with an unanswered mix attempt never takes the plain path":
+    ## The exit can have published the message of an attempt with no reply.
+    ## A plain send of that message then shows the address of this node.
+    fillPoolWithNoExit()
+    let plain = PlainSendProcessor()
+    let mix = preferredMix()
+    mix.chain(plain)
+
+    let marked = buildTask("unanswered-no-exit", chronos.seconds(5))
+    marked.mixMayHavePublished = true
+    check await mix.process(marked).withTimeout(FUTURE_TIMEOUT)
+    check:
+      marked.state == DeliveryState.NextRoundRetry
+      marked.errorDesc == MixNoExitReason
+      plain.calls == 0
+
+    # The same processor hands over a task with no such attempt.
+    let unmarked = buildTask("no-mix-attempt", chronos.seconds(5))
+    check await mix.process(unmarked).withTimeout(FUTURE_TIMEOUT)
+    check:
+      unmarked.state == DeliveryState.SuccessfullyPropagated
+      plain.calls == 1
+
+    # With an exit, the end of the mix window does not hand the task over.
+    addMixPeer(lightpush = true)
+    check waku.selectMixLightpushPeer(shard).isSome()
+    let late = buildTask("unanswered-past-mix-window", chronos.seconds(90))
+    late.mixMayHavePublished = true
+    let attempt = mix.process(late)
+    check:
+      late.tryCount == 1 # mix attempts it
+      plain.calls == 1
+    await attempt.cancelAndWait()
+
+  asyncTest "a failed mix attempt sets mixMayHavePublished only when the network can have the message":
+    ## The exit publishes before it replies.
+    ## An exit with no relay peers still archives the message and pushes it to clients.
+    let cases = [
+      (
+        PublishLocalErrorCode.MixPublishTimedOut,
+        LightPushErrorCode.SERVICE_NOT_AVAILABLE, true,
+      ),
+      (
+        PublishLocalErrorCode.ResponseReadFailed,
+        LightPushErrorCode.INTERNAL_SERVER_ERROR, true,
+      ),
+      (
+        PublishLocalErrorCode.ResponseDecodeFailed,
+        LightPushErrorCode.INTERNAL_SERVER_ERROR, true,
+      ),
+      (
+        PublishLocalErrorCode.ResponseRequestIdMismatch,
+        LightPushErrorCode.INTERNAL_SERVER_ERROR, true,
+      ),
+      (
+        PublishLocalErrorCode.RequestWriteFailed,
+        LightPushErrorCode.INTERNAL_SERVER_ERROR, false,
+      ),
+      (PublishLocalErrorCode.None, LightPushErrorCode.NO_PEERS_TO_RELAY, true),
+      (PublishLocalErrorCode.None, LightPushErrorCode.SERVICE_NOT_AVAILABLE, false),
+      (PublishLocalErrorCode.None, LightPushErrorCode.TOO_MANY_REQUESTS, false),
+      (
+        PublishLocalErrorCode.MixConnectionFailed,
+        LightPushErrorCode.SERVICE_NOT_AVAILABLE, false,
+      ),
+    ]
+    let mix = preferredMix()
+    for (localErrorCode, code, marked) in cases:
+      let id = $localErrorCode & " " & statusLabel(code)
+      checkpoint id
+      let task = buildTask(id, ZeroDuration)
+      mix.decideMixFailure(
+        task,
+        ErrorStatus(code: code, desc: Opt.some("test"), localErrorCode: localErrorCode),
+      )
+      check:
+        task.mixMayHavePublished == marked
+        task.state == DeliveryState.NextRoundRetry
+
+  asyncTest "a stop that ends a mix attempt sets mixMayHavePublished":
+    ## The exit can have published the message of an attempt that a stop ended.
+    for _ in 0 ..< MinMixPoolSize:
+      addMixPeer(lightpush = true)
+    check waku.mixReady()
+
+    let mix = preferredMix()
+    let task = buildTask("stopped-mix-attempt", chronos.seconds(5))
+    let attempt = mix.process(task)
+    check:
+      task.tryCount == 1 # the attempt started
+      not attempt.finished()
+      not task.mixMayHavePublished
+    await attempt.cancelAndWait()
+    check task.mixMayHavePublished
+
+  asyncTest "a mix attempt with no first hop does not set mixMayHavePublished":
+    ## Nothing listens at the pool address, so the dial of the first hop fails.
+    ## No packet leaves the node.
+    ## A `Preferred` task keeps its plain fallback.
+    await waku.node.start()
+    for _ in 0 ..< MinMixPoolSize:
+      addMixPeer(lightpush = true)
+    check waku.mixReady()
+
+    let mix = preferredMix()
+    let task = buildTask("no-first-hop", chronos.seconds(5))
+    check await mix.process(task).withTimeout(FUTURE_TIMEOUT_LONG)
+    check:
+      task.tryCount == 1
+      task.state == DeliveryState.NextRoundRetry
+      not task.mixMayHavePublished
+
+  asyncTest "a Preferred task with mixMayHavePublished fails with NotPropagated across a restart":
+    ## The task waits for mix until its delivery window ends.
+    ## A stop and a start of the service keep `mixMayHavePublished`.
+    fillPoolWithNoExit()
+    var errors: seq[MessageErrorEvent]
+    let listener = MessageErrorEvent
+      .listen(
+        waku.brokerCtx,
+        proc(e: MessageErrorEvent) {.async: (raises: []).} =
+          errors.add(e),
+      )
+      .expect("listen")
+    defer:
+      await MessageErrorEvent.dropListener(waku.brokerCtx, listener)
+
+    let plain = PlainSendProcessor()
+    let mix =
+      MixSendProcessor.new(waku, waku.brokerCtx, AnonymityLevel.Preferred, MixWindow)
+    mix.chain(plain)
+    let manager =
+      RateLimitManager.new(DefaultRateLimitConfig).expect("RateLimitManager.new")
+    let service = SendService
+      .new(false, waku, manager, mix, retryInterval = chronos.milliseconds(50))
+      .expect("SendService.new")
+
+    # Past the mix window, and 2 s before the end of the delivery window.
+    let task = buildTask("marked-in-service", DeliveryWindow - chronos.seconds(2))
+    task.mixMayHavePublished = true
+    service.startSendService()
+    check service.enqueue(task).isOk()
+    checkUntilTimeout:
+      task.errorDesc == MixNoExitReason # the task had a pass, and it waits for mix
+    await service.stopSendService()
+    check errors.len == 0
+    # The task is now past this window, so the restart ends it at once.
+    service.deliveryWindow = MixWindow
+    service.startSendService()
+    defer:
+      await service.stopSendService()
+
+    checkUntilTimeout:
+      errors.len == 1
+    check:
+      errors.mapIt(it.kind) == @[MessageErrorKind.NotPropagated]
+      plain.calls == 0
+      task.state == DeliveryState.FailedToDeliver
+      task.errorDesc == MixNoExitReason
+
   asyncTest "a usable mix is attempted, not decided against":
     ## A routable pool with an exit passes the pre-check. `tryCount` grows before
     ## the first await; the test then cancels the attempt.
@@ -1787,6 +1964,7 @@ suite "Mix send path - the reply budget":
     check:
       res.isErr()
       res.error.code == LightPushErrorCode.SERVICE_NOT_AVAILABLE
+      res.error.localErrorCode == PublishLocalErrorCode.MixPublishTimedOut
 
   asyncTest "a stalled first-hop dial is given up on too":
     ## A stall in the send leaves the reply future pending. The close of the
@@ -1795,6 +1973,7 @@ suite "Mix send path - the reply budget":
     check:
       res.isErr()
       res.error.code == LightPushErrorCode.SERVICE_NOT_AVAILABLE
+      res.error.localErrorCode == PublishLocalErrorCode.MixPublishTimedOut
 
 suite "Mix send path - the node's own hop":
   ## `mixReady()` is false while mix cannot encode this node's own hop: every
