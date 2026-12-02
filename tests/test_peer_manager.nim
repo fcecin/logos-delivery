@@ -2004,6 +2004,14 @@ suite "Peer Manager - failed dials and selection order":
   proc failedDials(peerId: PeerId): int =
     return node.peerManager.switch.peerStore[NumberFailedConnBook][peerId]
 
+  proc takeOutgoingSlots(): seq[ConnectionSlot] =
+    ## Takes each free outgoing connection slot of `node`.
+    let connManager = node.switch.connManager
+    var slots: seq[ConnectionSlot]
+    for _ in 0 ..< connManager.availableSlots(Direction.Out):
+      slots.add(connManager.getOutgoingSlot().tryGet())
+    return slots
+
   asyncSetup:
     let loopback = parseIpAddress("127.0.0.1")
     node = newTestWakuNode(generateSecp256k1Key(), loopback, quicEnabled = false)
@@ -2155,11 +2163,18 @@ suite "Peer Manager - failed dials and selection order":
 
   asyncTest "dialPeer() counts no failed dial for a peer outside the peer store":
     ## A failed dial must not put a peer that left the peer store back in its books.
-    let peerId = PeerId.init(generateSecp256k1Key()).tryGet()
-    let conn = await node.peerManager.dialPeer(peerId, WakuStoreCodec)
+    let peerStore = node.peerManager.switch.peerStore
+    let peer = silentPeer()
+    let dial = node.peerManager.dialPeer(peer, WakuStoreCodec)
+    checkUntilTimeout:
+      held.len == 1
+
+    peerStore.delete(peer.peerId)
+    # The dial fails when the server closes the connection.
+    await held.pop().closeWait()
     check:
-      conn.isNone()
-      not node.peerManager.switch.peerStore[NumberFailedConnBook].contains(peerId)
+      (await dial).isNone()
+      not peerStore[NumberFailedConnBook].contains(peer.peerId)
 
   asyncTest "dialPeer() clears failed dials when it connects":
     ## An edge dials its service peers only here, so nothing else clears their count.
@@ -2196,6 +2211,146 @@ suite "Peer Manager - failed dials and selection order":
     check:
       conn.isSome()
       failedDials(peerId) == 1
+
+  asyncTest "a dial with no free outgoing slot counts no failed dial":
+    ## The connection limit of this node shows nothing about the peer.
+    let pm = node.peerManager
+    let peer = unreachablePeer()
+    let slots = takeOutgoingSlots()
+    defer:
+      for slot in slots:
+        slot.release()
+
+    let conn = await pm.dialPeer(peer, WakuStoreCodec)
+    check:
+      conn.isNone()
+      failedDials(peer.peerId) == 0
+      pm.canBeConnected(peer.peerId)
+
+  asyncTest "a dial with no address counts no failed dial":
+    ## The node tried no address, so the dial shows nothing about the peer.
+    let pm = node.peerManager
+    let known = unreachablePeer(@[WakuStoreCodec])
+    pm.addPeer(known)
+
+    let conn = await pm.dialPeer(RemotePeerInfo.init(known.peerId, @[]), WakuStoreCodec)
+    check:
+      conn.isNone()
+      failedDials(known.peerId) == 0
+      pm.canBeConnected(known.peerId)
+
+  asyncTest "a dial with no address uses an open connection":
+    let pm = node.peerManager
+    let peer = server.peerInfo.toRemotePeerInfo()
+    check await pm.connectPeer(peer)
+
+    let conn =
+      await pm.dialPeer(RemotePeerInfo.init(peer.peerId, @[]), WakuFilterSubscribeCodec)
+    check conn.isSome()
+
+  asyncTest "a dial while the node is offline counts no failed dial":
+    ## With no network, a failed dial shows nothing about the peer.
+    let pm = node.peerManager
+    let peer = unreachablePeer()
+    pm.getOnlineStateObserver()(false)
+
+    let conn = await pm.dialPeer(peer, WakuStoreCodec)
+    check:
+      conn.isNone()
+      failedDials(peer.peerId) == 0
+
+  asyncTest "a dial that the node aborts counts no failed dial":
+    ## The stop of this node ends the dial, and that shows nothing about the peer.
+    let peer = silentPeer()
+    let dial = node.peerManager.dialPeer(peer, WakuStoreCodec)
+    checkUntilTimeout:
+      held.len == 1
+
+    node.switch.abortDials()
+    let ended = await dial.withTimeout(chronos.seconds(1))
+    check:
+      ended
+      dial.completed() and dial.read().isNone()
+      failedDials(peer.peerId) == 0
+
+  asyncTest "a dial waits for a dial of the same peer that holds the last slot":
+    ## libp2p gives the connection of the first dial to the second one.
+    let pm = node.peerManager
+    let peer = server.peerInfo.toRemotePeerInfo()
+    var slots = takeOutgoingSlots()
+    defer:
+      for slot in slots:
+        slot.release()
+    slots.pop().release()
+
+    let first = pm.dialPeer(peer, WakuFilterSubscribeCodec)
+    let second = pm.dialPeer(peer, WakuFilterSubscribeCodec)
+    check:
+      (await first).isSome()
+      (await second).isSome()
+
+  asyncTest "a dial waits for a cancelled dial of the same peer that holds the last slot":
+    ## libp2p ends a cancelled dial in the background, and it holds the slot until then.
+    let pm = node.peerManager
+    let peer = silentPeer()
+    var slots = takeOutgoingSlots()
+    defer:
+      for slot in slots:
+        slot.release()
+    slots.pop().release()
+
+    let first = pm.dialPeer(peer, WakuStoreCodec)
+    checkUntilTimeout:
+      held.len == 1
+    await first.cancelAndWait()
+
+    # The second dial tries the peer, and the peer gives no answer.
+    let second =
+      await pm.dialPeer(peer, WakuStoreCodec, dialTimeout = chronos.milliseconds(100))
+    check:
+      second.isNone()
+      failedDials(peer.peerId) == 1
+
+  asyncTest "a forced dial with no free outgoing slot connects":
+    ## libp2p forces the dials of a hole punch, and they wait for no free slot.
+    let peer = server.peerInfo
+    let slots = takeOutgoingSlots()
+    defer:
+      for slot in slots:
+        slot.release()
+
+    let connect = node.switch.connect(peer.peerId, peer.addrs, forceDial = true)
+    discard await connect.withTimeout(chronos.seconds(5))
+    check:
+      connect.completed()
+      node.switch.isConnected(peer.peerId)
+
+  asyncTest "a connect with no free outgoing slot counts no failed dial":
+    let pm = node.peerManager
+    let peer = unreachablePeer()
+    let slots = takeOutgoingSlots()
+    defer:
+      for slot in slots:
+        slot.release()
+
+    let connected = await pm.connectPeer(peer)
+    check:
+      not connected
+      failedDials(peer.peerId) == 0
+      pm.canBeConnected(peer.peerId)
+
+  asyncTest "a connect that the node aborts counts no failed dial":
+    let peer = silentPeer()
+    let connect = node.peerManager.connectPeer(peer)
+    checkUntilTimeout:
+      held.len == 1
+
+    node.switch.abortDials()
+    let ended = await connect.withTimeout(chronos.seconds(1))
+    check:
+      ended
+      connect.completed() and not connect.read()
+      failedDials(peer.peerId) == 0
 
 proc newRelayNodes(
     count: int, maxConnections = MaxConnections, sharded = false

@@ -15,6 +15,7 @@ import
   ../testlib/[assertions, wakucore, testasync, futures],
   ./lightpush_utils,
   ../resources/[pubsub_topics, content_topics, payloads]
+from logos_delivery/waku/waku_relay/protocol import PublishOutcome
 
 type
   FailedWriteConnectionRef = ref object of Connection
@@ -504,6 +505,48 @@ suite "Waku Lightpush Client - response size":
 
     await allFutures(clientSwitch.stop(), serverSwitch.stop())
 
+suite "Waku Lightpush Client - exchange timeout":
+  asyncTest "the exchange timeout resets the stream of a request with no reply":
+    let
+      serverSwitch = newTestSwitch()
+      clientSwitch = newTestSwitch()
+      wasReset = newFuture[bool]("stream of the request")
+    proc noReply(
+        conn: Connection, proto: string
+    ) {.async: (raises: [CancelledError]).} =
+      var buf: array[32, byte]
+      try:
+        discard await conn.readLp(int(DefaultMaxWakuMessageSize) * 2)
+        # The read after the end of the stream raises the cause of the end.
+        while (await conn.readOnce(addr buf[0], buf.len)) > 0:
+          discard
+        discard await conn.readOnce(addr buf[0], buf.len)
+        wasReset.complete(false)
+      except LPStreamResetError:
+        wasReset.complete(true)
+      except LPStreamError:
+        wasReset.complete(false)
+
+    serverSwitch.mount(
+      LPProtocol.new(codecs = @[WakuLightPushCodec], handler = noReply)
+    )
+    let client = newTestWakuLightpushClient(clientSwitch)
+    await allFutures(serverSwitch.start(), clientSwitch.start())
+
+    let res = await client.publish(
+      Opt.some(DefaultPubsubTopic),
+      fakeWakuMessage(),
+      serverSwitch.peerInfo.toRemotePeerInfo(),
+      exchangeTimeout = chronos.milliseconds(100),
+    )
+    check:
+      res.isErr()
+      res.error.localErrorCode == PublishLocalErrorCode.ResponseReadFailed
+      await wasReset.withTimeout(chronos.seconds(2))
+    check wasReset.completed() and wasReset.read()
+
+    await allFutures(clientSwitch.stop(), serverSwitch.stop())
+
 suite "Waku Lightpush error status":
   test "only an INVALID_MESSAGE reply with the RLN validator text is RlnRejectedByService":
     proc codeOfReply(code: LightPushStatusCode, desc: string): PublishLocalErrorCode =
@@ -521,6 +564,17 @@ suite "Waku Lightpush error status":
         PublishLocalErrorCode.None
       codeOfReply(LightPushErrorCode.INVALID_MESSAGE, "another rejection") ==
         PublishLocalErrorCode.None
+
+  test "the reply of a service that already has the message is SeenByService":
+    let refusal =
+      mapPubishingErrorToPushResult(PublishOutcome.DuplicateMessage, 0).error
+    let reply = LightPushResponse(
+      requestId: "1", statusCode: refusal.code, statusDesc: refusal.desc
+    )
+    check:
+      reply.toPushResult().error.localErrorCode == PublishLocalErrorCode.SeenByService
+      # The request left this node, and the message is on the network.
+      not PublishLocalErrorCode.SeenByService.notSent()
 
   test "isRlnRejection is true only for the three RLN local error codes":
     check:

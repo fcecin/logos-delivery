@@ -84,7 +84,7 @@ type DeliveryTask* = ref object
   lightpushFailed*: HashSet[PeerId]
     ## Peers that failed during the current pass through the eligible peers.
   lightpushRelayed*: HashSet[PeerId]
-    ## Peers that reported propagation and are ineligible for later resends.
+    ## Peers that have the message, so they are ineligible for later resends.
   storeMissed*: bool
     ## A Store node answered without the message. Each later Store query for
     ## this task can ask each Store node.

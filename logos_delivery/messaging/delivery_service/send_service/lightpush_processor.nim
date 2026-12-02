@@ -3,22 +3,38 @@ import chronicles, chronos, results, metrics, brokers/broker_context
 import logos_delivery/waku/waku_core, logos_delivery/waku/waku
 import logos_delivery/waku/api/publish
 import logos_delivery/messaging/messaging_metrics
+from logos_delivery/waku/node/peer_manager import DefaultDialTimeout
 
 import ./[delivery_task, send_processor]
 
 logScope:
   topics = "send service lightpush processor"
 
-const LightpushExchangeTimeout = chronos.seconds(5)
+const ResendTimeout = chronos.seconds(5)
+  ## Bounds one whole resend, from the dial to the reply.
+
+const LightpushExchangeTimeout = DefaultDialTimeout
   ## Bounds the request write and reply after the stream opens.
+  ## The node waits for a reply as long as it waits for a connection.
 
 type LightpushSendProcessor* = ref object of BaseSendProcessor
   waku: Waku
+  exchangeTimeout: Duration
+  resendTimeout: Duration
 
 proc new*(
-    T: typedesc[LightpushSendProcessor], waku: Waku, brokerCtx: BrokerContext
+    T: typedesc[LightpushSendProcessor],
+    waku: Waku,
+    brokerCtx: BrokerContext,
+    exchangeTimeout = LightpushExchangeTimeout,
+    resendTimeout = ResendTimeout,
 ): T =
-  return T(waku: waku, brokerCtx: brokerCtx)
+  return T(
+    waku: waku,
+    brokerCtx: brokerCtx,
+    exchangeTimeout: exchangeTimeout,
+    resendTimeout: resendTimeout,
+  )
 
 method isValidProcessor*(
     self: LightpushSendProcessor, task: DeliveryTask
@@ -41,6 +57,14 @@ proc selectAttemptPeer(
   task.lightpushFailed.clear()
   return self.waku.selectLightpushPeer(task.pubsubTopic, task.lightpushRelayed)
 
+proc markPropagated(task: DeliveryTask, peer: RemotePeerInfo) =
+  ## Records that `peer` has the message, so the message is on the network.
+  task.state = DeliveryState.SuccessfullyPropagated
+  if task.firstPropagatedTime.isNone():
+    task.firstPropagatedTime = Opt.some(Moment.now())
+  # A resend must reach a node that has not seen the message, so it skips this peer.
+  task.lightpushRelayed.incl(peer.peerId)
+
 method resendImpl*(
     self: LightpushSendProcessor, task: DeliveryTask
 ) {.async: (raises: [CancelledError]).} =
@@ -52,23 +76,19 @@ method resendImpl*(
     return
   task.resendCount.inc()
   try:
-    let published = await self.waku.lightpushPublishToPeer(
-      task.pubsubTopic, task.msg, peer, exchangeTimeout = LightpushExchangeTimeout
-    )
-    let relayed = published.valueOr:
+    # The end of the time cancels the publish, and that resets an open stream.
+    let publish = self.waku.lightpushPublishToPeer(task.pubsubTopic, task.msg, peer)
+    if not await publish.withTimeout(self.resendTimeout):
+      debug "Lightpush resend timed out", msgHash = task.loggedHash()
+      task.lightpushFailed.incl(peer.peerId)
+      return
+    let relayed = publish.read().valueOr:
       debug "Lightpush resend failed",
         msgHash = task.loggedHash(), error = error.desc.get($error.code)
-      if error.localErrorCode in {
-        PublishLocalErrorCode.RlnProofNotReady,
-        PublishLocalErrorCode.RlnProofBudgetExhausted,
-        PublishLocalErrorCode.RlnProofAttachmentFailed,
-        PublishLocalErrorCode.RlnProofAttachmentRejected,
-      }:
-        task.resendCount.dec()
-      elif not error.localErrorCode.isRlnRejection() and (
-        not error.localErrorCode.notSent() or
-        error.localErrorCode == PublishLocalErrorCode.DialFailure
-      ):
+      if error.localErrorCode == PublishLocalErrorCode.SeenByService:
+        # The peer has the message, so the next resend goes to another peer.
+        task.lightpushRelayed.incl(peer.peerId)
+      else:
         task.lightpushFailed.incl(peer.peerId)
       return
     if relayed == 0:
@@ -96,11 +116,17 @@ method sendImpl*(
   let wasDeanonymized = task.deanonymized
   task.deanonymized = true
   let published = await self.waku.lightpushPublishToPeer(
-    task.pubsubTopic, task.msg, peer, exchangeTimeout = LightpushExchangeTimeout
+    task.pubsubTopic, task.msg, peer, exchangeTimeout = self.exchangeTimeout
   )
   if published.isErr() and published.error.localErrorCode.notSent():
     task.deanonymized = wasDeanonymized
   let numLightpushServers = published.valueOr:
+    if error.localErrorCode == PublishLocalErrorCode.SeenByService:
+      # The service has the message, so the message is on the network.
+      debug "Lightpush service already has the message",
+        msgHash = task.msgHash.to0xHex()
+      task.markPropagated(peer)
+      return
     let errorMessage = error.desc.get($error.code)
     # Added for the logging policy
     logos_delivery_send_attempt_failures.inc(labelValues = ["lightpush"])
@@ -118,19 +144,12 @@ method sendImpl*(
       task.errorDesc = errorMessage
     else:
       task.state = DeliveryState.NextRoundRetry
-      if not error.localErrorCode.notSent() or
-          error.localErrorCode == PublishLocalErrorCode.DialFailure:
-        task.lightpushFailed.incl(peer.peerId)
+      task.lightpushFailed.incl(peer.peerId)
     return
 
   if numLightpushServers > 0:
     debug "Message propagated via Lightpush", msgHash = task.msgHash.to0xHex()
-    task.state = DeliveryState.SuccessfullyPropagated
-    if task.firstPropagatedTime.isNone():
-      task.firstPropagatedTime = Opt.some(Moment.now())
-    # A resend after a Store miss must reach a node that has not seen the
-    # message, so the peer that relayed it is demoted from the resend path.
-    task.lightpushRelayed.incl(peer.peerId)
+    task.markPropagated(peer)
     # TODO: with a simple retry processor it might be more accurate to say `Sent`
   else:
     task.lightpushFailed.incl(peer.peerId)

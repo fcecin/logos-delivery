@@ -23,6 +23,7 @@ import
     common/enr,
     common/callbacks,
     common/utils/parse_size_units,
+    node/delivery_dialer,
     node/health_monitor/online_monitor,
     node/waku_switch,
   ],
@@ -426,13 +427,16 @@ proc recordFailedDial(pm: PeerManager, peerId: PeerId) =
 
 proc recordFailedStreamDial(pm: PeerManager, peerId: PeerId) =
   ## Records a failed `dialPeer` when it shows that the node cannot connect to `peerId`.
+  # With no network, a failed dial shows nothing about the peer.
+  if not pm.online:
+    return
   # The peer refused the protocol.
   if pm.switch.isConnected(peerId):
     return
   # The peer store keeps no state of a peer that it does not have.
   if not pm.switch.peerStore.peerExists(peerId):
     return
-  # Dials of one peer at the same time count as one failed dial.
+  # A failed dial in a backoff counts nothing, so a burst of dials counts one time.
   if not pm.canBeConnected(peerId):
     return
   pm.recordFailedDial(peerId)
@@ -503,7 +507,9 @@ proc connectPeer*(
     peerStore[ConnectionBook][peerId] = Connected
     return true
 
-  pm.recordFailedDial(peerId)
+  # A dial that this node refused or ended shows nothing about the peer.
+  if res.isOk() or not (res.error of LocalDialError):
+    pm.recordFailedDial(peerId)
 
   trace "Connecting peer failed",
     peerId = peerId,
@@ -582,6 +588,11 @@ proc dialPeer(
   # A stream on an open connection is not a dial, so it clears no failed dial.
   let wasConnected = pm.switch.isConnected(peerId)
 
+  # The node has no address to try, and that shows nothing about the peer.
+  if addrs.len == 0 and not wasConnected:
+    trace "Dialing peer failed", peerId = peerId, reason = "no address", proto = proto
+    return Opt.none(Connection)
+
   # Dial Peer
   let dialFut = pm.switch.dial(peerId, addrs, proto)
 
@@ -601,7 +612,9 @@ proc dialPeer(
 
   trace "Dialing peer failed", peerId = peerId, reason = reasonFailed, proto = proto
 
-  pm.recordFailedStreamDial(peerId)
+  # A dial that this node refused or ended shows nothing about the peer.
+  if res.isOk() or not (res.error of LocalDialError):
+    pm.recordFailedStreamDial(peerId)
 
   return Opt.none(Connection)
 
