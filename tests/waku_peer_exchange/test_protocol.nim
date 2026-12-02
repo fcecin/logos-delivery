@@ -26,6 +26,20 @@ import
   ../testlib/[wakucore, wakunode, assertions, testasync],
   ./utils.nim
 
+proc newMutePeerExchangePeer(requested: AsyncEvent): Switch =
+  ## A peer exchange peer that reads a request and closes the stream with no answer.
+  proc handler(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+    try:
+      discard await conn.readLp(DefaultMaxRpcSize.int)
+    except LPStreamError:
+      return
+    requested.fire()
+    await conn.close()
+
+  let switch = newTestSwitch()
+  switch.mount(LPProtocol.new(codecs = @[WakuPeerExchangeCodec], handler = handler))
+  return switch
+
 suite "Waku Peer Exchange":
   # Some of this tests use node.wakuPeerExchange instead of just a standalone PeerExchange.
   # This is because attempts to connect the switches for two standalones PeerExchanges failed.
@@ -238,6 +252,30 @@ suite "Waku Peer Exchange":
       check:
         response.isErr
         response.error.status_code == PeerExchangeResponseStatusCode.SERVICE_UNAVAILABLE
+
+    asyncTest "Repeated requests reach a peer that is not connected":
+      let
+        switch = newTestSwitch()
+        peerManager = PeerManager.new(switch)
+        client = WakuPeerExchangeClient.new(peerManager)
+        requested = newAsyncEvent()
+        connected = newMutePeerExchangePeer(newAsyncEvent())
+        other = newMutePeerExchangePeer(requested)
+      await allFutures(switch.start(), connected.start(), other.start())
+      defer:
+        await allFutures(switch.stop(), connected.stop(), other.stop())
+      check await peerManager.connectPeer(connected.peerInfo.toRemotePeerInfo())
+      for peer in [connected, other]:
+        let peerInfo = peer.peerInfo.toRemotePeerInfo()
+        peerInfo.protocols = @[WakuPeerExchangeCodec]
+        peerManager.addPeer(peerInfo)
+
+      # The selection is random, so one request shows nothing.
+      for _ in 0 ..< 20:
+        if requested.isSet():
+          break
+        discard await client.request(1)
+      check requested.isSet()
 
     asyncTest "Pool filtering":
       let

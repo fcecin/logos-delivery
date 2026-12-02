@@ -15,6 +15,7 @@ type PublishLocalErrorCode* {.pure.} = enum
   ShardResolutionFailed
   InvalidMessage
   DuplicateMessage ## Local Relay has already seen the message.
+  SeenByService ## The Lightpush service reports that it already has the message.
   RelayMessageTooLarge
   MixRequestTooLarge
   RelayValidationFailed

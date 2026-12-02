@@ -1012,6 +1012,46 @@ suite "Messaging API, SubscriptionManager":
         .selectFilterCandidates(shard, initHashSet[PeerId](), 2, Opt.some(staticPeer))
         .mapIt(it.peerId) == @[staticPeer.peerId, peerA.peerId]
 
+  asyncTest "Subscription API, edge node selects a failed filter peer after the other filter peers":
+    let shard = PubsubTopic("/waku/2/rs/3/0")
+    let subscriber = await setupSubscriberNode(
+      defaultTestNodeConf(messaging_conf.LogosDeliveryMode.Edge)
+    )
+    defer:
+      (await subscriber.stop()).expect("Failed to stop subscriber")
+
+    # No filter peer listens, so each filter-subscribe fails at once.
+    let peerStore = subscriber.waku.node.peerManager.switch.peerStore
+    var filterPeers: seq[RemotePeerInfo]
+    for port in [1, 2]:
+      let peer = RemotePeerInfo.init(
+        PeerId.random(crypto.newRng()).get(),
+        @[MultiAddress.init("/ip4/127.0.0.1/tcp/" & $port).get()],
+        protocols = @[WakuFilterSubscribeCodec],
+      )
+      peerStore.addPeer(peer)
+      peerStore.setShardInfo(peer.peerId, @[0'u16])
+      filterPeers.add(peer)
+
+    let manager = subscriber.waku.node.subscriptionManager
+    let topics = @[ContentTopic("/waku/2/failed-filter-peer/proto")]
+    manager.edgeFilterSubStates[shard] = EdgeFilterSubState()
+    proc candidates(): seq[PeerId] =
+      manager
+        .selectFilterCandidates(
+          shard, initHashSet[PeerId](), 2, Opt.none(RemotePeerInfo)
+        )
+        .mapIt(it.peerId)
+
+    await manager.subscribeFilterPeer(filterPeers[0], shard, topics)
+    check candidates() == @[filterPeers[1].peerId]
+
+    # With each candidate failed, the edge selects from all of them again.
+    await manager.subscribeFilterPeer(filterPeers[1], shard, topics)
+    check candidates().len == 2
+    await manager.subscribeFilterPeer(filterPeers[1], shard, topics)
+    check candidates() == @[filterPeers[0].peerId]
+
   asyncTest "Subscription API, edge node skips a filternode whose known protocols miss filter":
     let shard = PubsubTopic("/waku/2/rs/3/0")
     let staticPeerId = PeerId.random(crypto.newRng()).get()
