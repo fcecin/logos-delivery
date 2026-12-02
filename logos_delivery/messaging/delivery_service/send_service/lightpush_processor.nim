@@ -1,3 +1,4 @@
+import std/sets
 import chronicles, chronos, results, metrics, brokers/broker_context
 import logos_delivery/waku/waku_core, logos_delivery/waku/waku
 import logos_delivery/waku/api/publish
@@ -25,7 +26,7 @@ method isValidProcessor*(
   return self.waku.lightpushPeerAvailable(task.pubsubTopic)
 
 method canResend*(self: LightpushSendProcessor, task: DeliveryTask): bool {.gcsafe.} =
-  return self.waku.lightpushPeerAvailable(task.pubsubTopic)
+  return self.waku.selectLightpushPeer(task.pubsubTopic, task.lightpushRelayed).isSome()
 
 method resendImpl*(
     self: LightpushSendProcessor, task: DeliveryTask
@@ -36,7 +37,8 @@ method resendImpl*(
   ## that it already saw.
   task.resendCount.inc()
   try:
-    let publish = self.waku.lightpushPublishToAny(task.pubsubTopic, task.msg)
+    let peer = self.waku.selectLightpushPeer(task.pubsubTopic, task.lightpushRelayed)
+    let publish = self.waku.lightpushPublishToPeer(task.pubsubTopic, task.msg, peer)
     if not await publish.withTimeout(ResendTimeout):
       debug "Lightpush resend timed out", msgHash = task.loggedHash()
       return
@@ -44,6 +46,7 @@ method resendImpl*(
       debug "Lightpush resend failed",
         msgHash = task.loggedHash(), error = error.desc.get($error.code)
       return
+    task.lightpushRelayed.incl(peer.get().peerId)
     debug "Message resent via Lightpush after a Store miss",
       msgHash = task.msgHash.to0xHex(), resendCount = task.resendCount
   except CancelledError as exc:
@@ -61,7 +64,9 @@ method sendImpl*(
   # A stop of the send service during the publish must leave `deanonymized` set.
   let wasDeanonymized = task.deanonymized
   task.deanonymized = true
-  let published = await self.waku.lightpushPublishToAny(task.pubsubTopic, task.msg)
+  let peer = self.waku.selectLightpushPeer(task.pubsubTopic)
+  let published =
+    await self.waku.lightpushPublishToPeer(task.pubsubTopic, task.msg, peer)
   if published.isErr() and published.error.localErrorCode.notSent():
     task.deanonymized = wasDeanonymized
   let numLightpushServers = published.valueOr:
@@ -91,6 +96,7 @@ method sendImpl*(
     task.state = DeliveryState.SuccessfullyPropagated
     if task.firstPropagatedTime.isNone():
       task.firstPropagatedTime = Opt.some(Moment.now())
+    task.lightpushRelayed.incl(peer.get().peerId)
     # TODO: with a simple retry processor it might be more accurate to say `Sent`
   else:
     # Controversial state, publish says ok but no peer. It should not happen.
