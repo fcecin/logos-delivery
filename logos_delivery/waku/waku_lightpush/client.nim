@@ -38,8 +38,13 @@ proc sendPushRequest(
     exchangeTimeout = InfiniteDuration,
 ): Future[WakuLightPushResult] {.async.} =
   let connection = conn.valueOr:
-    (await wl.peerManager.dialPeer(peer, WakuLightPushCodec)).valueOr:
+    (await wl.peerManager.dialPeerResult(peer, WakuLightPushCodec)).valueOr:
       logos_delivery_lightpush_v3_errors.inc(labelValues = [dialFailure])
+      if error == StreamDialError.NotAttempted:
+        return lighpushErrorResult(
+          LightPushErrorCode.NO_PEERS_TO_RELAY, "could not start lightpush dial",
+          PublishLocalErrorCode.DialNotAttempted,
+        )
       return lighpushErrorResult(
         LightPushErrorCode.NO_PEERS_TO_RELAY,
         dialFailure & ": " & $peer & " is not accessible",

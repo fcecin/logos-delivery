@@ -9,16 +9,30 @@ import ./[delivery_task, send_processor]
 logScope:
   topics = "send service lightpush processor"
 
+const ResendTimeout = chronos.seconds(5)
+  ## Bounds one resend, as `sendPushRequest` has no timeout of its own.
+
 const LightpushExchangeTimeout = chronos.seconds(5)
   ## Bounds the request write and reply after the stream opens.
 
 type LightpushSendProcessor* = ref object of BaseSendProcessor
   waku: Waku
+  exchangeTimeout: Duration
+  resendTimeout: Duration
 
 proc new*(
-    T: typedesc[LightpushSendProcessor], waku: Waku, brokerCtx: BrokerContext
+    T: typedesc[LightpushSendProcessor],
+    waku: Waku,
+    brokerCtx: BrokerContext,
+    exchangeTimeout = LightpushExchangeTimeout,
+    resendTimeout = ResendTimeout,
 ): T =
-  return T(waku: waku, brokerCtx: brokerCtx)
+  return T(
+    waku: waku,
+    brokerCtx: brokerCtx,
+    exchangeTimeout: exchangeTimeout,
+    resendTimeout: resendTimeout,
+  )
 
 method isValidProcessor*(
     self: LightpushSendProcessor, task: DeliveryTask
@@ -41,6 +55,12 @@ proc selectAttemptPeer(
   task.lightpushFailed.clear()
   return self.waku.selectLightpushPeer(task.pubsubTopic, task.lightpushRelayed)
 
+func givesNextAttemptToOtherPeer(code: PublishLocalErrorCode): bool =
+  ## True when the peer got the request, or when the dial did not open a stream to it.
+  return
+    not code.notSent() or
+    code in {PublishLocalErrorCode.DialNotAttempted, PublishLocalErrorCode.DialFailure}
+
 method resendImpl*(
     self: LightpushSendProcessor, task: DeliveryTask
 ) {.async: (raises: [CancelledError]).} =
@@ -52,23 +72,24 @@ method resendImpl*(
     return
   task.resendCount.inc()
   try:
-    let published = await self.waku.lightpushPublishToPeer(
-      task.pubsubTopic, task.msg, peer, exchangeTimeout = LightpushExchangeTimeout
-    )
-    let relayed = published.valueOr:
+    # The end of the time cancels the publish, and that resets an open stream.
+    let publish = self.waku.lightpushPublishToPeer(task.pubsubTopic, task.msg, peer)
+    if not await publish.withTimeout(self.resendTimeout):
+      debug "Lightpush resend timed out", msgHash = task.loggedHash()
+      task.lightpushFailed.incl(peer.peerId)
+      return
+    let relayed = publish.read().valueOr:
       debug "Lightpush resend failed",
         msgHash = task.loggedHash(), error = error.desc.get($error.code)
       if error.localErrorCode in {
-        PublishLocalErrorCode.RlnProofNotReady,
+        PublishLocalErrorCode.DialNotAttempted, PublishLocalErrorCode.RlnProofNotReady,
         PublishLocalErrorCode.RlnProofBudgetExhausted,
         PublishLocalErrorCode.RlnProofAttachmentFailed,
         PublishLocalErrorCode.RlnProofAttachmentRejected,
       }:
         task.resendCount.dec()
-      elif not error.localErrorCode.isRlnRejection() and (
-        not error.localErrorCode.notSent() or
-        error.localErrorCode == PublishLocalErrorCode.DialFailure
-      ):
+      if not error.localErrorCode.isRlnRejection() and
+          error.localErrorCode.givesNextAttemptToOtherPeer():
         task.lightpushFailed.incl(peer.peerId)
       return
     if relayed == 0:
@@ -96,11 +117,13 @@ method sendImpl*(
   let wasDeanonymized = task.deanonymized
   task.deanonymized = true
   let published = await self.waku.lightpushPublishToPeer(
-    task.pubsubTopic, task.msg, peer, exchangeTimeout = LightpushExchangeTimeout
+    task.pubsubTopic, task.msg, peer, exchangeTimeout = self.exchangeTimeout
   )
   if published.isErr() and published.error.localErrorCode.notSent():
     task.deanonymized = wasDeanonymized
   let numLightpushServers = published.valueOr:
+    if error.localErrorCode == PublishLocalErrorCode.DialNotAttempted:
+      task.tryCount.dec()
     let errorMessage = error.desc.get($error.code)
     # Added for the logging policy
     logos_delivery_send_attempt_failures.inc(labelValues = ["lightpush"])
@@ -118,8 +141,7 @@ method sendImpl*(
       task.errorDesc = errorMessage
     else:
       task.state = DeliveryState.NextRoundRetry
-      if not error.localErrorCode.notSent() or
-          error.localErrorCode == PublishLocalErrorCode.DialFailure:
+      if error.localErrorCode.givesNextAttemptToOtherPeer():
         task.lightpushFailed.incl(peer.peerId)
     return
 
