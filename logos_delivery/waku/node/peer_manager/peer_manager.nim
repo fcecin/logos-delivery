@@ -23,6 +23,7 @@ import
     common/enr,
     common/callbacks,
     common/utils/parse_size_units,
+    node/delivery_dialer,
     node/health_monitor/online_monitor,
     node/waku_switch,
   ],
@@ -503,7 +504,9 @@ proc connectPeer*(
     peerStore[ConnectionBook][peerId] = Connected
     return true
 
-  pm.recordFailedDial(peerId)
+  # A dial that this node ended shows nothing about the peer.
+  if res.isOk() or not (res.error of LocalDialError):
+    pm.recordFailedDial(peerId)
 
   trace "Connecting peer failed",
     peerId = peerId,
@@ -558,29 +561,38 @@ proc disconnectNode*(pm: PeerManager, peer: RemotePeerInfo) {.async.} =
   let peerId = peer.peerId
   await pm.disconnectNode(peerId)
 
+type StreamDialError* {.pure.} = enum
+  NotAttempted ## This node did not try an address of the peer.
+  Failed
+
 # Dialing should be used for just protocols that require a stream to write and read
 # This shall not be used to dial Relay protocols, since that would create
 # unneccesary unused streams.
-proc dialPeer(
+proc dialPeerResult(
     pm: PeerManager,
     peerId: PeerID,
     addrs: seq[MultiAddress],
     proto: string,
     dialTimeout = DefaultDialTimeout,
     source = "api",
-): Future[Opt[Connection]] {.async.} =
+): Future[Result[Connection, StreamDialError]] {.async.} =
   if peerId == pm.switch.peerInfo.peerId:
     error "could not dial self"
-    return Opt.none(Connection)
+    return err(StreamDialError.NotAttempted)
 
   if proto == WakuRelayCodec:
     error "dial shall not be used to connect to relays"
-    return Opt.none(Connection)
+    return err(StreamDialError.NotAttempted)
 
   trace "Dialing peer", wireAddr = addrs, peerId = peerId, proto = proto
 
   # A stream on an open connection is not a dial, so it clears no failed dial.
   let wasConnected = pm.switch.isConnected(peerId)
+
+  # The node has no address to try, and that shows nothing about the peer.
+  if addrs.len == 0 and not wasConnected:
+    trace "Dialing peer failed", peerId = peerId, reason = "no address", proto = proto
+    return err(StreamDialError.NotAttempted)
 
   # Dial Peer
   let dialFut = pm.switch.dial(peerId, addrs, proto)
@@ -590,7 +602,7 @@ proc dialPeer(
       let conn = dialFut.read()
       if not wasConnected:
         pm.switch.peerStore[NumberFailedConnBook][peerId] = 0
-      return Opt.some(conn)
+      return ok(conn)
     else:
       await cancelAndWait(dialFut)
 
@@ -601,17 +613,21 @@ proc dialPeer(
 
   trace "Dialing peer failed", peerId = peerId, reason = reasonFailed, proto = proto
 
-  pm.recordFailedStreamDial(peerId)
+  # A dial that this node ended shows nothing about the peer.
+  if res.isOk() or not (res.error of LocalDialError):
+    pm.recordFailedStreamDial(peerId)
 
-  return Opt.none(Connection)
+  if res.isErr() and res.error of DialNotAttemptedError:
+    return err(StreamDialError.NotAttempted)
+  return err(StreamDialError.Failed)
 
-proc dialPeer*(
+proc dialPeerResult*(
     pm: PeerManager,
     remotePeerInfo: RemotePeerInfo,
     proto: string,
     dialTimeout = DefaultDialTimeout,
     source = "api",
-): Future[Opt[Connection]] {.async.} =
+): Future[Result[Connection, StreamDialError]] {.async.} =
   # Dial a given peer and add it to the list of known peers
   # TODO: check peer validity and score before continuing. Limit number of peers to be managed.
 
@@ -622,22 +638,32 @@ proc dialPeer*(
       peerId = $remotePeerInfo.peerId, address = $remotePeerInfo.addrs, proto = proto
     pm.addPeer(remotePeerInfo)
 
-  return await pm.dialPeer(
+  return await pm.dialPeerResult(
     remotePeerInfo.peerId, remotePeerInfo.addrs, proto, dialTimeout, source
   )
 
-proc dialPeer*(
+proc dialPeerResult*(
     pm: PeerManager,
     peerId: PeerID,
     proto: string,
     dialTimeout = DefaultDialTimeout,
     source = "api",
-): Future[Opt[Connection]] {.async.} =
+): Future[Result[Connection, StreamDialError]] {.async.} =
   # Dial an existing peer by looking up it's existing addrs in the switch's peerStore
   # TODO: check peer validity and score before continuing. Limit number of peers to be managed.
 
   let addrs = pm.switch.peerStore[AddressBook][peerId]
-  return await pm.dialPeer(peerId, addrs, proto, dialTimeout, source)
+  return await pm.dialPeerResult(peerId, addrs, proto, dialTimeout, source)
+
+proc dialPeer*(
+    pm: PeerManager,
+    peer: RemotePeerInfo | PeerId,
+    proto: string,
+    dialTimeout = DefaultDialTimeout,
+    source = "api",
+): Future[Opt[Connection]] {.async.} =
+  ## `dialPeerResult` without the cause of a failure.
+  return (await pm.dialPeerResult(peer, proto, dialTimeout, source)).optValue()
 
 proc connectedPeers*(
     pm: PeerManager, protocol: string = ""

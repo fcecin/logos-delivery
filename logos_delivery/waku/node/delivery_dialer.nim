@@ -1,8 +1,9 @@
 {.push raises: [].}
 
-import std/[sequtils, strutils]
+import std/[sequtils, strutils, tables]
 import chronos, results
 import
+  libp2p/connmanager,
   libp2p/dial,
   libp2p/dialer,
   libp2p/switch,
@@ -69,10 +70,21 @@ method upgrade*(
 
 const DialCancelled = "dial cancelled: the switch is stopping"
 
+type
+  LocalDialError* = object of DialFailedError
+    ## This node ended the dial, so the failure shows nothing about the peer.
+
+  DialNotAttemptedError* = object of LocalDialError
+    ## This node did not try an address of the peer.
+
 type DeliveryDialer* = ref object of Dialer
   ## Logos Delivery dial policy layer. Replaces the switch dialer, so connect
   ## and dial go through here. Dials quic addresses before tcp, and bounds the
   ## quic handshake so tcp is still tried when quic does not answer.
+  ## libp2p reports each failure as a `DialFailedError`.
+  ## This layer gives its own type to a failure that this node caused.
+  connections: ConnManager
+  dialing: Table[PeerId, int] ## The dials in progress for each peer.
   aborted: bool
   abortEvent: AsyncEvent
 
@@ -91,6 +103,7 @@ proc install*(
       switch.ms, switch.nameResolver,
     )
   )
+  dialer.connections = switch.connManager
   dialer.abortEvent = newAsyncEvent()
   switch.dialer = dialer
 
@@ -128,6 +141,29 @@ proc finishesBeforeAbort(
     return false
   return true
 
+proc checkOutgoingSlot(
+    self: DeliveryDialer, peerId: PeerId, forceDial: bool, reuseConnection = true
+) {.raises: [DialNotAttemptedError].} =
+  ## Raises when libp2p would refuse the dial because no outgoing slot is free.
+  ## libp2p makes the same check before its first wait, so the two results agree.
+  # A dial that waits for another dial of the peer makes its check later.
+  if forceDial or self.dialing.getOrDefault(peerId) > 0:
+    return
+  if reuseConnection and self.connections.connCount(peerId) > 0:
+    return
+  if self.connections.availableSlots(Direction.Out) == 0:
+    raise newException(DialNotAttemptedError, "no free outgoing connection slot")
+
+proc dialStarted(self: DeliveryDialer, peerId: PeerId) =
+  self.dialing.mgetOrPut(peerId, 0).inc()
+
+proc dialEnded(self: DeliveryDialer, peerId: PeerId) =
+  let left = self.dialing.getOrDefault(peerId) - 1
+  if left > 0:
+    self.dialing[peerId] = left
+  else:
+    self.dialing.del(peerId)
+
 method connect*(
     self: DeliveryDialer,
     peerId: PeerId,
@@ -136,11 +172,15 @@ method connect*(
     reuseConnection = true,
     dir = Direction.Out,
 ) {.async: (raises: [DialFailedError, CancelledError]).} =
+  self.checkOutgoingSlot(peerId, forceDial, reuseConnection)
+  self.dialStarted(peerId)
+  defer:
+    self.dialEnded(peerId)
   let dial = procCall Dialer(self).connect(
     peerId, sortQuicFirst(addrs), forceDial, reuseConnection, dir
   )
   if not await self.finishesBeforeAbort(dial):
-    raise newException(DialFailedError, DialCancelled)
+    raise newException(LocalDialError, DialCancelled)
   await dial
 
 method dial*(
@@ -150,7 +190,11 @@ method dial*(
     protos: seq[string],
     forceDial = false,
 ): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
+  self.checkOutgoingSlot(peerId, forceDial)
+  self.dialStarted(peerId)
+  defer:
+    self.dialEnded(peerId)
   let dial = procCall Dialer(self).dial(peerId, sortQuicFirst(addrs), protos, forceDial)
   if not await self.finishesBeforeAbort(dial):
-    raise newException(DialFailedError, DialCancelled)
+    raise newException(LocalDialError, DialCancelled)
   return await dial
