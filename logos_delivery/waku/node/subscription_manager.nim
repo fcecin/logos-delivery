@@ -85,8 +85,9 @@ proc registerRelayHandler(
       topic: PubsubTopic, msg: WakuMessage
   ): Future[void] {.async, gcsafe.} =
     await traceHandler(topic, msg)
-    await serveHandler(topic, msg)
+    # A send waits for `MessageSeenEvent`, so emit it before `serveHandler` runs.
     await internalHandler(topic, msg)
+    await serveHandler(topic, msg)
 
     if node.legacyAppHandlers.hasKey(topic) and not node.legacyAppHandlers[topic].isNil():
       await node.legacyAppHandlers[topic](topic, msg)
