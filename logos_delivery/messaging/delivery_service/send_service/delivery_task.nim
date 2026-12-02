@@ -62,6 +62,7 @@ type DeliveryTask* = ref object
     ## Set true when this node received the message from the network while the task
     ## waits to propagate. A mix exit publishes before it replies, so a message
     ## whose reply was lost can come back before the attempt times out.
+    ## The send processors also set it when a relay refuses the message as a duplicate.
   seenOnNetworkEvent: AsyncEvent
     ## Fires when `seenOnNetwork` is set, and is nil until the first wait.
   mixFailure*: Opt[MixFailure]
@@ -138,7 +139,7 @@ proc isDeliveryTimedOut*(self: DeliveryTask, window: timer.Duration): bool =
   return self.firstPropagatedTime.isNone() and self.messageAge() > window
 
 proc markSeenOnNetwork*(self: DeliveryTask) =
-  ## Records a copy of the message from the network, and wakes `waitSeenOnNetwork`.
+  ## Records that the network has the message, and wakes `waitSeenOnNetwork`.
   self.seenOnNetwork = true
   if not self.seenOnNetworkEvent.isNil():
     self.seenOnNetworkEvent.fire()

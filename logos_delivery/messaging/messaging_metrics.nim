@@ -40,8 +40,7 @@ type
   MixAttemptResult* {.pure.} = enum
     ## Non-error outcomes of a mix send attempt.
     Propagated
-    SeenOnNetwork
-      ## A copy of the message came back before the reply, so the attempt ended.
+    SeenOnNetwork ## A copy came back, or a relay rejected the message as already seen.
 
   MixFailureKind* {.pure.} = enum
     ## Why mix could not deliver a `Required` task.
