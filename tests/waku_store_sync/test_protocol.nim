@@ -1919,6 +1919,19 @@ suite "Waku Sync: sync peer shard set":
     assert res.isOk(), res.error
     check reconciliationFailures("scope_mismatch") == mismatchesBefore
 
+  asyncTest "repeated sync sessions reach a peer that is not connected":
+    client = await newRecon(clientSwitch, @[1'u16, 2])
+    clientSwitch.addDiscovered(sameSwitch, @[1'u16, 2])
+    clientSwitch.addDiscovered(otherSwitch, @[1'u16, 2])
+    await clientSwitch.connect(sameSwitch.peerInfo.peerId, sameSwitch.peerInfo.addrs)
+
+    # The selection is random, so one session shows nothing.
+    for _ in 0 ..< 20:
+      if clientSwitch.isConnected(otherSwitch.peerInfo.peerId):
+        break
+      discard await client.storeSynchronization()
+    check clientSwitch.isConnected(otherSwitch.peerInfo.peerId)
+
   asyncTest "a configured peer with another shard set is selected and the mismatch counted":
     let peerManager = PeerManager.new(clientSwitch)
     peerManager.addServicePeer(
