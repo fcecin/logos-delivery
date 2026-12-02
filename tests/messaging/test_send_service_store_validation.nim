@@ -887,6 +887,52 @@ suite "SendService - Store validation loop":
     check await log.waitEvent(SendEvent.Sent, task)
     check pushed.len == 0
 
+  asyncTest "a lightpush send with no reply gives the next attempt to another peer":
+    var requestPeers: seq[PeerId] ## the lightpush node of each request
+    let release = newFuture[void]("the first request")
+    var lightpushNodes: seq[WakuNode]
+
+    proc handlerOf(node: PeerId): PushRequestHandler =
+      return proc(
+          peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+      ): Future[WakuLightPushResult] {.async.} =
+        requestPeers.add(node)
+        if requestPeers.len == 1:
+          # The first request gets no reply.
+          await release
+        return lightpushSuccessResult(1)
+
+    defer:
+      release.complete()
+      for lightpushNode in lightpushNodes:
+        await lightpushNode.stop()
+    waku.node.mountLightPushClient()
+    waku.node.wakuLightpushClient.pushRequestTimeout = FUTURE_TIMEOUT_SHORT
+    for _ in 0 ..< 2:
+      let lightpushNode = newTestWakuNode(generateSecp256k1Key())
+      lightpushNode.mountMetadata(TestClusterId, @[0'u16]).isOkOr:
+        raiseAssert "mountMetadata: " & error
+      discard await newTestWakuLightpushNode(
+        lightpushNode.switch, handlerOf(lightpushNode.peerInfo.peerId)
+      )
+      await lightpushNode.start()
+      lightpushNodes.add(lightpushNode)
+      let info = lightpushNode.peerInfo.toRemotePeerInfo()
+      info.protocols = @[WakuLightPushCodec]
+      waku.node.switch.peerStore.addPeer(info)
+      waku.node.switch.peerStore.setShardInfo(info.peerId, @[0'u16])
+
+    let processor = LightpushSendProcessor.new(waku, waku.brokerCtx)
+    let task = newTask("no-reply")
+    check await processor.sendImpl(task).withTimeout(FUTURE_TIMEOUT_MEDIUM)
+    check:
+      task.state == DeliveryState.NextRoundRetry
+      requestPeers.len == 1
+    await processor.sendImpl(task)
+    check:
+      task.state == DeliveryState.SuccessfullyPropagated
+      requestPeers.len == 2 and requestPeers[0] != requestPeers[1]
+
   asyncTest "a message the Store never reports is sent again at most MaxStoreMissResends times":
     let lightpushNode = newTestWakuNode(generateSecp256k1Key())
     lightpushNode.mountMetadata(TestClusterId, @[0'u16]).isOkOr:
