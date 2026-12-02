@@ -260,6 +260,30 @@ proc loadFromStorage(pm: PeerManager) {.gcsafe.} =
 
   trace "recovered peers from storage", amount = amount
 
+proc canBeConnected*(pm: PeerManager, peerId: PeerId): bool =
+  # Returns if we can try to connect to this peer, based on past failed attempts
+  # It uses an exponential backoff. Each connection attempt makes us
+  # wait more before trying again.
+  let peerStore = pm.switch.peerStore
+  let failedAttempts = peerStore[NumberFailedConnBook][peerId]
+
+  # if it never errored, we can try to connect
+  if failedAttempts == 0:
+    return true
+
+  # if there are too many failed attempts, do not reconnect
+  if failedAttempts >= pm.maxFailedAttempts:
+    return false
+
+  # If it errored we wait an exponential backoff from last connection
+  # the more failed attempts, the greater the backoff since last attempt
+  let now = Moment.init(getTime().toUnix, Second)
+  let lastFailed = peerStore[LastFailedConnBook][peerId]
+  let backoff =
+    calculateBackoff(pm.initialBackoffInSec, pm.backoffFactor, failedAttempts)
+
+  return now >= (lastFailed + backoff)
+
 proc recordFailedRequest*(pm: PeerManager, peerId: PeerId) =
   ## A client calls this for a failed request that another peer may serve.
   pm.switch.peerStore[LastFailedRequestBook][peerId] = Moment.now()
@@ -289,11 +313,16 @@ proc candidatePeers*(pm: PeerManager, proto: string): seq[RemotePeerInfo] =
   return pm.switch.peerStore.getPeersByProtocol(proto)
 
 proc selectPeers*(
-    pm: PeerManager, proto: string, shard: Opt[PubsubTopic] = Opt.none(PubsubTopic)
+    pm: PeerManager,
+    proto: string,
+    shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
+    preferConnected = true,
 ): seq[RemotePeerInfo] =
   ## Returns all peers that support the given protocol (and optionally shard),
   ## shuffled randomly. Callers can further filter or pick from this list.
   ## A peer with a failed request is after the other peers.
+  ## With `preferConnected`, a connected peer is first in each of these two groups.
+  ## A peer with no connection in a dial backoff (not `canBeConnected`) is then last.
   var peers = pm.candidatePeers(proto)
   trace "Selecting peers from peerstore",
     protocol = proto, num_peers = peers.len, address = cast[uint](pm.switch.peerStore)
@@ -306,7 +335,13 @@ proc selectPeers*(
     peers.keepItIf(it.supportsShard(shardInfo.clusterId, shardInfo.shardId))
 
   shuffle(peers)
+  if preferConnected:
+    peers.moveLastIt(not pm.switch.isConnected(it.peerId))
   peers.moveLastIt(pm.hasFailedRequest(it.peerId))
+  if preferConnected:
+    peers.moveLastIt(
+      not pm.switch.isConnected(it.peerId) and not pm.canBeConnected(it.peerId)
+    )
   return peers
 
 proc slotPeer*(pm: PeerManager, proto: string): Opt[RemotePeerInfo] =
@@ -329,6 +364,7 @@ proc selectPeer*(
     proto: string,
     shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
     exclude: HashSet[PeerId] = initHashSet[PeerId](),
+    preferConnected = true,
 ): Opt[RemotePeerInfo] =
   ## Selects a single peer for a given protocol, checking service slots first
   ## (for non-relay protocols).
@@ -340,7 +376,7 @@ proc selectPeer*(
     return slotted
 
   # TODO: proper heuristic here that compares peer scores and selects "best" one. For now the first peer for the given protocol is returned
-  let peers = pm.selectPeers(proto, shard)
+  let peers = pm.selectPeers(proto, shard, preferConnected)
   for peer in peers:
     if peer.peerId notin exclude:
       trace "Got peer from peerstore",
@@ -392,6 +428,28 @@ proc addServicePeer*(pm: PeerManager, remotePeerInfo: RemotePeerInfo, proto: str
 
 # require pre-connection
 proc pruneInRelayConns(pm: PeerManager, amount: int): Future[int] {.async.}
+
+proc recordFailedDial(pm: PeerManager, peerId: PeerId) =
+  let peerStore = pm.switch.peerStore
+  peerStore[NumberFailedConnBook][peerId] = peerStore[NumberFailedConnBook][peerId] + 1
+  peerStore[LastFailedConnBook][peerId] = Moment.init(getTime().toUnix, Second)
+  peerStore[ConnectionBook][peerId] = CannotConnect
+
+proc recordFailedStreamDial(pm: PeerManager, peerId: PeerId) =
+  ## Records a failed `dialPeer` when it shows that the node cannot connect to `peerId`.
+  # Every dial fails while the node is offline, so this one says nothing about the peer.
+  if not pm.online:
+    return
+  # The peer refused the protocol.
+  if pm.switch.isConnected(peerId):
+    return
+  # The peer store keeps no state of a peer that it does not have.
+  if not pm.switch.peerStore.peerExists(peerId):
+    return
+  # A failed dial in a backoff counts nothing, so a burst of dials counts once.
+  if not pm.canBeConnected(peerId):
+    return
+  pm.recordFailedDial(peerId)
 
 # Connects to a given node. Note that this function uses `connect` and
 # does not provide a protocol. Streams for relay (gossipsub) are created
@@ -459,9 +517,7 @@ proc connectPeer*(
     peerStore[ConnectionBook][peerId] = Connected
     return true
 
-  peerStore[NumberFailedConnBook][peerId] = peerStore[NumberFailedConnBook][peerId] + 1
-  peerStore[LastFailedConnBook][peerId] = Moment.init(getTime().toUnix, Second)
-  peerStore[ConnectionBook][peerId] = CannotConnect
+  pm.recordFailedDial(peerId)
 
   trace "Connecting peer failed",
     peerId = peerId,
@@ -537,12 +593,18 @@ proc dialPeer(
 
   trace "Dialing peer", wireAddr = addrs, peerId = peerId, proto = proto
 
+  # A stream on an open connection is not a dial, so it clears no failed dial.
+  let wasConnected = pm.switch.isConnected(peerId)
+
   # Dial Peer
   let dialFut = pm.switch.dial(peerId, addrs, proto)
 
   let res = catch:
     if await dialFut.withTimeout(dialTimeout):
-      return Opt.some(dialFut.read())
+      let conn = dialFut.read()
+      if not wasConnected:
+        pm.switch.peerStore[NumberFailedConnBook][peerId] = 0
+      return Opt.some(conn)
     else:
       await cancelAndWait(dialFut)
 
@@ -552,6 +614,8 @@ proc dialPeer(
   let reasonFailed = if res.isOk: "timed out" else: res.error.msg
 
   trace "Dialing peer failed", peerId = peerId, reason = reasonFailed, proto = proto
+
+  pm.recordFailedStreamDial(peerId)
 
   return Opt.none(Connection)
 
@@ -588,30 +652,6 @@ proc dialPeer*(
 
   let addrs = pm.switch.peerStore[AddressBook][peerId]
   return await pm.dialPeer(peerId, addrs, proto, dialTimeout, source)
-
-proc canBeConnected*(pm: PeerManager, peerId: PeerId): bool =
-  # Returns if we can try to connect to this peer, based on past failed attempts
-  # It uses an exponential backoff. Each connection attempt makes us
-  # wait more before trying again.
-  let peerStore = pm.switch.peerStore
-  let failedAttempts = peerStore[NumberFailedConnBook][peerId]
-
-  # if it never errored, we can try to connect
-  if failedAttempts == 0:
-    return true
-
-  # if there are too many failed attempts, do not reconnect
-  if failedAttempts >= pm.maxFailedAttempts:
-    return false
-
-  # If it errored we wait an exponential backoff from last connection
-  # the more failed attempts, the greater the backoff since last attempt
-  let now = Moment.init(getTime().toUnix, Second)
-  let lastFailed = peerStore[LastFailedConnBook][peerId]
-  let backoff =
-    calculateBackoff(pm.initialBackoffInSec, pm.backoffFactor, failedAttempts)
-
-  return now >= (lastFailed + backoff)
 
 proc connectedPeers*(
     pm: PeerManager, protocol: string = ""
