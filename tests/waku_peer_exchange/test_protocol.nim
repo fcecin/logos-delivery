@@ -28,7 +28,7 @@ import
 
 proc newMutePeerExchangePeer(requested: AsyncEvent): Switch =
   ## A peer exchange peer that reads a request and closes the stream with no answer.
-  proc hold(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+  proc handler(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
     try:
       discard await conn.readLp(DefaultMaxRpcSize.int)
     except LPStreamError:
@@ -37,7 +37,7 @@ proc newMutePeerExchangePeer(requested: AsyncEvent): Switch =
     await conn.close()
 
   let switch = newTestSwitch()
-  switch.mount(LPProtocol.new(codecs = @[WakuPeerExchangeCodec], handler = hold))
+  switch.mount(LPProtocol.new(codecs = @[WakuPeerExchangeCodec], handler = handler))
   return switch
 
 suite "Waku Peer Exchange":

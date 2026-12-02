@@ -48,10 +48,10 @@ proc sendPushRequest(
 
   var receivedReply = false
   defer:
-    # A timed-out request must release the stream without waiting for the peer.
     if receivedReply:
-      await connection.close()
+      await connection.closeWithEOF()
     else:
+      # A timed-out request must release the stream without waiting for the peer.
       await connection.reset()
 
   var requestWritten = false
@@ -64,8 +64,6 @@ proc sendPushRequest(
 
   var buffer: seq[byte]
   try:
-    if exchangeTimeout.isZero():
-      raise newException(AsyncTimeoutError, "lightpush exchange timed out")
     buffer = await exchange().wait(exchangeTimeout)
     receivedReply = true
   except LPStreamError, AsyncTimeoutError:

@@ -511,6 +511,8 @@ proc subscribeFilterPeer(
 
   try:
     if not await self.sendChunkedFilterRpc(peer, shard, contentTopics, FilterSubscribe):
+      self.edgeFilterSubStates.withValue(shard, state):
+        state.failedPeers.incl(peer.peerId)
       self.countStaticFilterPeerFailure(peer.peerId, shard)
       return
 
@@ -666,6 +668,14 @@ proc selectFilterCandidates(
 
   # Remove all already used in this shard or being filter-subscribed for it
   allCandidates.keepItIf(it.peerId notin exclude)
+
+  # A filter peer that failed is a candidate again when no other candidate is left.
+  self.edgeFilterSubStates.withValue(shard, state):
+    let notFailed = allCandidates.filterIt(it.peerId notin state.failedPeers)
+    if notFailed.len > 0:
+      allCandidates = notFailed
+    else:
+      state.failedPeers.clear()
 
   # Collect peer IDs already tracked on other shards
   var trackedOnOther = initHashSet[PeerId]()

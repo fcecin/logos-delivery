@@ -31,7 +31,8 @@ method write(
     conn: StalledWriteConnectionRef, data: sink seq[byte]
 ): Future[void] {.async: (raises: [CancelledError, LPStreamError]).} =
   try:
-    await sleepAsync(chronos.seconds(30))
+    # The write ends only when the caller cancels it.
+    await Future[void].Raising([CancelledError]).init("stalled write")
   except CancelledError as exc:
     conn.writeCancelled = true
     raise exc
@@ -511,7 +512,7 @@ suite "Waku Lightpush Client - exchange timeout":
       serverSwitch = newTestSwitch()
       clientSwitch = newTestSwitch()
       wasReset = newFuture[bool]("stream of the request")
-    proc noReply(
+    proc unresponsiveHandler(
         conn: Connection, proto: string
     ) {.async: (raises: [CancelledError]).} =
       var buf: array[32, byte]
@@ -528,7 +529,7 @@ suite "Waku Lightpush Client - exchange timeout":
         wasReset.complete(false)
 
     serverSwitch.mount(
-      LPProtocol.new(codecs = @[WakuLightPushCodec], handler = noReply)
+      LPProtocol.new(codecs = @[WakuLightPushCodec], handler = unresponsiveHandler)
     )
     let client = newTestWakuLightpushClient(clientSwitch)
     await allFutures(serverSwitch.start(), clientSwitch.start())

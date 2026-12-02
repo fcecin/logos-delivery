@@ -15,5 +15,8 @@ type EdgeFilterSubState* = object
     ## `edgeFilterSubStates`. Each tick of `edgeFilterConnectionLoop` that finds
     ## that shard with fewer than `HealthyThreshold` peers resets it, and so
     ## does `stopEdgeFilterLoops`.
+  failedPeers*: HashSet[PeerId]
+    ## The filter peers that failed a filter-subscribe for the shard of this state.
+    ## `selectFilterCandidates` clears it when each candidate is in it.
 
 {.pop.}

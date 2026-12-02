@@ -315,8 +315,6 @@ procSuite "Waku Rendezvous":
     await allFutures(connected.start(), other.start(), node.start())
     defer:
       await allFutures(node.stop(), connected.stop(), other.stop())
-    # The relay connectivity loop must not connect the other peer.
-    node.peerManager.stop()
     check await node.peerManager.connectPeer(connected.peerInfo.toRemotePeerInfo())
     node.addMuteRendezvousPeer(connected)
     node.addMuteRendezvousPeer(other)

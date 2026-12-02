@@ -52,8 +52,7 @@ proc selectAttemptPeer(
   if peer.isSome() or task.lightpushFailed.len == 0:
     return peer
 
-  # A transient failure gets the other peers a turn. Start a new pass when
-  # every eligible peer has failed.
+  # Every eligible peer failed this message, so a new pass can select them again.
   task.lightpushFailed.clear()
   return self.waku.selectLightpushPeer(task.pubsubTopic, task.lightpushRelayed)
 
@@ -82,16 +81,15 @@ method resendImpl*(
       debug "Lightpush resend timed out", msgHash = task.loggedHash()
       task.lightpushFailed.incl(peer.peerId)
       return
-    let relayed = publish.read().valueOr:
-      debug "Lightpush resend failed",
-        msgHash = task.loggedHash(), error = error.desc.get($error.code)
+    publish.read().isOkOr:
       if error.localErrorCode == PublishLocalErrorCode.SeenByService:
         # The peer has the message, so the next resend goes to another peer.
+        debug "Lightpush service already has the message",
+          msgHash = task.msgHash.to0xHex()
         task.lightpushRelayed.incl(peer.peerId)
-      else:
-        task.lightpushFailed.incl(peer.peerId)
-      return
-    if relayed == 0:
+        return
+      debug "Lightpush resend failed",
+        msgHash = task.loggedHash(), error = error.desc.get($error.code)
       task.lightpushFailed.incl(peer.peerId)
       return
     task.lightpushRelayed.incl(peer.peerId)
@@ -133,6 +131,9 @@ method sendImpl*(
     debug "Lightpush send attempt failed",
       msgHash = task.loggedHash(), tryCount = task.tryCount, error = errorMessage
 
+    # The next attempt goes to another peer when the node has one.
+    task.lightpushFailed.incl(peer.peerId)
+
     if error.localErrorCode.isRlnRejection():
       task.parkForRlnProofRefresh(self.waku, error)
       return
@@ -144,7 +145,6 @@ method sendImpl*(
       task.errorDesc = errorMessage
     else:
       task.state = DeliveryState.NextRoundRetry
-      task.lightpushFailed.incl(peer.peerId)
     return
 
   if numLightpushServers > 0:
@@ -152,7 +152,6 @@ method sendImpl*(
     task.markPropagated(peer)
     # TODO: with a simple retry processor it might be more accurate to say `Sent`
   else:
-    task.lightpushFailed.incl(peer.peerId)
     # Controversial state, publish says ok but no peer. It should not happen.
     debug "Lightpush publish returned zero peers, the task waits for a retry",
       msgHash = task.loggedHash()
