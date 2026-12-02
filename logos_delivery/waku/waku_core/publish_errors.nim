@@ -29,6 +29,7 @@ type PublishLocalErrorCode* {.pure.} = enum
   RlnRejectedByService ## The Lightpush service reports an RLN rejection.
   RlnRefreshScheduled
   MixConnectionFailed
+  DialNotAttempted ## This node could not start the dial.
   DialFailure
   RequestWriteFailed ## The service may have received part or all of the request.
   ResponseReadFailed
@@ -61,7 +62,8 @@ func notSent*(code: PublishLocalErrorCode): bool =
       PublishLocalErrorCode.RlnProofBudgetExhausted,
       PublishLocalErrorCode.RlnProofAttachmentFailed,
       PublishLocalErrorCode.RlnRejectedLocally,
-      PublishLocalErrorCode.MixConnectionFailed, PublishLocalErrorCode.DialFailure,
+      PublishLocalErrorCode.MixConnectionFailed, PublishLocalErrorCode.DialNotAttempted,
+      PublishLocalErrorCode.DialFailure,
     }
 
 func isRlnRejection*(code: PublishLocalErrorCode): bool =

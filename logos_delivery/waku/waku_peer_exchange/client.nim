@@ -98,7 +98,9 @@ proc request*(
 proc request*(
     wpx: WakuPeerExchangeClient, numPeers = DefaultPXNumPeersReq
 ): Future[WakuPeerExchangeResult[PeerExchangeResponse]] {.async: (raises: []).} =
-  let peerOpt = wpx.peerManager.selectPeer(WakuPeerExchangeCodec)
+  # Each request selects again, so keep all automatic candidates in rotation.
+  let peerOpt =
+    wpx.peerManager.selectPeer(WakuPeerExchangeCodec, preferConnected = false)
   if peerOpt.isNone():
     logos_delivery_px_client_errors.inc(labelValues = [peerNotFoundFailure])
     debug "Peer exchange request could not be made as no peer exchange peers found"

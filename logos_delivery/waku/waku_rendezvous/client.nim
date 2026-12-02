@@ -57,7 +57,7 @@ proc requestAll*(
 
   let namespace = computeMixNamespace(self.clusterId)
 
-  # Get a random WakuRDV peer
+  # A request needs an open connection, so a connected peer is first.
   let rpi = self.peerManager.selectPeer(WakuRendezVousCodec).valueOr:
     return err("could not get a peer supporting WakuRendezVousCodec")
 

@@ -1,7 +1,7 @@
 {.used.}
 
 import std/[sequtils, sets]
-import chronos, testutils/unittests, results, stew/byteutils
+import chronos, testutils/unittests, results, stew/byteutils, libp2p/connmanager
 
 import
   logos_delivery/waku/waku,
@@ -520,6 +520,14 @@ suite "SendService - Store validation loop":
     service.startSendService()
     return service
 
+  proc takeOutgoingSlots(): seq[ConnectionSlot] =
+    ## Takes each free outgoing connection slot of `waku`.
+    let connManager = waku.node.switch.connManager
+    var slots: seq[ConnectionSlot]
+    for _ in 0 ..< connManager.availableSlots(Direction.Out):
+      slots.add(connManager.getOutgoingSlot().tryGet())
+    return slots
+
   proc sendAged(
       service: SendService,
       id: string,
@@ -971,9 +979,11 @@ suite "SendService - Store validation loop":
       WakuLightPushCodec, @[healthy.peerInfo.toRemotePeerInfo()]
     )
 
-    let processor = LightpushSendProcessor.new(waku, waku.brokerCtx)
+    let processor = LightpushSendProcessor.new(
+      waku, waku.brokerCtx, exchangeTimeout = chronos.milliseconds(500)
+    )
     let task = newTask("stalled-initial-lightpush")
-    check await processor.sendImpl(task).withTimeout(chronos.seconds(8))
+    check await processor.sendImpl(task).withTimeout(chronos.seconds(3))
     check:
       task.state == DeliveryState.NextRoundRetry
       stalledRequests == 1
@@ -982,6 +992,187 @@ suite "SendService - Store validation loop":
       task.state == DeliveryState.SuccessfullyPropagated
       healthyRequests == 1
       stalledRequests == 1
+
+  asyncTest "a stalled lightpush resend gives the next resend to another peer":
+    let stalled = newTestWakuNode(generateSecp256k1Key())
+    let healthy = newTestWakuNode(generateSecp256k1Key())
+    let release = newFuture[void]("release stalled lightpush")
+    var stalledRequests, healthyRequests: int
+
+    proc stalledHandler(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      stalledRequests.inc()
+      await release
+      return lightpushSuccessResult(1)
+
+    proc healthyHandler(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      healthyRequests.inc()
+      return lightpushSuccessResult(1)
+
+    for server in [stalled, healthy]:
+      server.mountMetadata(TestClusterId, @[0'u16]).isOkOr:
+        raiseAssert "mountMetadata: " & error
+    discard await newTestWakuLightpushNode(stalled.switch, stalledHandler)
+    discard await newTestWakuLightpushNode(healthy.switch, healthyHandler)
+    await stalled.start()
+    defer:
+      release.complete()
+      await stalled.stop()
+    await healthy.start()
+    defer:
+      await healthy.stop()
+
+    waku.node.mountLightPushClient()
+    waku.node.peerManager.addServicePeer(
+      stalled.peerInfo.toRemotePeerInfo(), WakuLightPushCodec
+    )
+    waku.node.peerManager.setExclusivePeers(
+      WakuLightPushCodec, @[healthy.peerInfo.toRemotePeerInfo()]
+    )
+
+    let resender = LightpushSendProcessor.new(
+      waku, waku.brokerCtx, resendTimeout = chronos.milliseconds(500)
+    )
+    let service = startedService(ScriptedProc(resender: resender))
+    defer:
+      await service.stopSendService()
+    allowAnswer.complete()
+
+    let task = await service.sendAged("stalled-resend", stored = false)
+    checkUntilTimeout:
+      stalled.peerInfo.peerId in task.lightpushFailed
+    task.lastStoreQueryTime = Opt.some(Moment.now() - chronos.seconds(10))
+    checkUntilTimeout:
+      healthyRequests == 1
+    check:
+      stalledRequests == 1
+      task.resendCount == 2
+
+  asyncTest "the resend timeout ends a resend that waits for its proof":
+    ## The proof comes before the dial, so no timeout of the exchange ends this wait.
+    let server = newTestWakuNode(generateSecp256k1Key())
+    server.mountMetadata(TestClusterId, @[0'u16]).isOkOr:
+      raiseAssert "mountMetadata: " & error
+    var requests, proofCalls: int
+    proc pushHandler(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      requests.inc()
+      return lightpushSuccessResult(1)
+
+    let noProof = newFuture[void]("no proof")
+    proc generate(message: WakuMessage): Future[Result[seq[byte], RlnError]] {.async.} =
+      proofCalls.inc()
+      await noProof
+      return ok(@[1'u8])
+
+    discard await newTestWakuLightpushNode(server.switch, pushHandler)
+    await server.start()
+    defer:
+      await server.stop()
+    waku.node.mountLightPushClient()
+    waku.node.peerManager.addServicePeer(
+      server.peerInfo.toRemotePeerInfo(), WakuLightPushCodec
+    )
+    waku.node.rlnPlugin = Opt.some(RlnPlugin(generateProof: generate))
+
+    let processor = LightpushSendProcessor.new(
+      waku, waku.brokerCtx, resendTimeout = chronos.milliseconds(100)
+    )
+    let task = newTask("stalled-proof")
+    let ended = await processor.resend(task).withTimeout(chronos.seconds(3))
+    check:
+      ended
+      proofCalls == 1
+      requests == 0
+      task.resendCount == 1
+
+  asyncTest "a full outbound connection pool preserves the peer and the resend budget":
+    let peer = storeNode.peerInfo.toRemotePeerInfo()
+    var requests = 0
+    proc pushHandler(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      requests.inc()
+      return lightpushSuccessResult(1)
+
+    discard await newTestWakuLightpushNode(storeNode.switch, pushHandler)
+    waku.node.mountLightPushClient()
+    let pm = waku.node.peerManager
+    pm.addServicePeer(peer, WakuLightPushCodec)
+    let processor = LightpushSendProcessor.new(waku, waku.brokerCtx)
+    let task = newTask("no-outbound-slot")
+    var slots = takeOutgoingSlots()
+    defer:
+      for slot in slots:
+        slot.release()
+
+    await processor.sendImpl(task)
+    await processor.resend(task)
+    check:
+      task.state == DeliveryState.NextRoundRetry
+      task.tryCount == 0
+      not task.deanonymized
+      task.resendCount == 0
+      pm.switch.peerStore[NumberFailedConnBook][peer.peerId] == 0
+      pm.canBeConnected(peer.peerId)
+      requests == 0
+
+    slots.pop().release()
+    await processor.sendImpl(task)
+    check:
+      task.state == DeliveryState.SuccessfullyPropagated
+      requests == 1
+    let next = newTask("reuse-last-slot")
+    await processor.sendImpl(next)
+    check:
+      pm.switch.connManager.availableSlots(Direction.Out) == 0
+      next.state == DeliveryState.SuccessfullyPropagated
+      requests == 2
+
+  asyncTest "a send with no free outgoing slot gives the next attempt to a connected peer":
+    ## The service slot peer has priority, and the node cannot dial it.
+    let healthy = newTestWakuNode(generateSecp256k1Key())
+    healthy.mountMetadata(TestClusterId, @[0'u16]).isOkOr:
+      raiseAssert "mountMetadata: " & error
+    var requests = 0
+    proc pushHandler(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      requests.inc()
+      return lightpushSuccessResult(1)
+
+    discard await newTestWakuLightpushNode(healthy.switch, pushHandler)
+    await healthy.start()
+    defer:
+      await healthy.stop()
+    waku.node.mountLightPushClient()
+    let pm = waku.node.peerManager
+    let slotted = RemotePeerInfo.init(
+      PeerId.init(generateSecp256k1Key()).tryGet(),
+      @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()],
+    )
+    pm.addServicePeer(slotted, WakuLightPushCodec)
+    pm.setExclusivePeers(WakuLightPushCodec, @[healthy.peerInfo.toRemotePeerInfo()])
+    check await pm.connectPeer(healthy.peerInfo.toRemotePeerInfo())
+    let slots = takeOutgoingSlots()
+    defer:
+      for slot in slots:
+        slot.release()
+
+    let processor = LightpushSendProcessor.new(waku, waku.brokerCtx)
+    let task = newTask("slot-peer-not-dialed")
+    await processor.sendImpl(task)
+    check:
+      task.state == DeliveryState.NextRoundRetry
+      requests == 0
+    await processor.sendImpl(task)
+    check:
+      task.state == DeliveryState.SuccessfullyPropagated
+      requests == 1
 
   asyncTest "a local proof shortage retries without rotating the lightpush peer":
     let server = newTestWakuNode(generateSecp256k1Key())
