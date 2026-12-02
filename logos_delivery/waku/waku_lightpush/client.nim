@@ -16,9 +16,14 @@ import
 logScope:
   topics = "waku lightpush client"
 
+const PushRequestTimeout = DefaultDialTimeout
+  ## The limit for the write of a request and the read of its reply together.
+  ## The node waits for a reply as long as it waits for a connection.
+
 type WakuLightPushClient* = ref object
   rng*: crypto.Rng
   peerManager*: PeerManager
+  pushRequestTimeout*: Duration = PushRequestTimeout
 
 proc new*(T: type WakuLightPushClient, peerManager: PeerManager, rng: crypto.Rng): T =
   WakuLightPushClient(peerManager: peerManager, rng: rng)
@@ -50,27 +55,35 @@ proc sendPushRequest(
         PublishLocalErrorCode.DialFailure,
       )
 
+  var receivedReply = false
   defer:
-    await connection.closeWithEOF()
+    if receivedReply:
+      await connection.closeWithEOF()
+    else:
+      # `closeWithEOF` waits for the peer, and this peer gave no reply.
+      await connection.reset()
 
-  try:
+  var requestWritten = false
+  proc exchange(): Future[seq[byte]] {.
+      async: (raises: [CancelledError, LPStreamError])
+  .} =
     await connection.writeLP(req.encode())
-  except LPStreamError:
-    debug "Failed to write request to peer", error = getCurrentExceptionMsg()
-    return lightpushResultInternalError(
-      "Failed to write request to peer: " & getCurrentExceptionMsg(),
-      PublishLocalErrorCode.RequestWriteFailed,
-    )
+    requestWritten = true
+    return await connection.readLp(DefaultMaxPushResponseSize)
 
   var buffer: seq[byte]
   try:
-    buffer = await connection.readLp(DefaultMaxPushResponseSize)
-  except LPStreamError:
-    debug "Failed to read response from peer", error = getCurrentExceptionMsg()
-    return lightpushResultInternalError(
-      "Failed to read response from peer: " & getCurrentExceptionMsg(),
-      PublishLocalErrorCode.ResponseReadFailed,
-    )
+    buffer = await exchange().wait(wl.pushRequestTimeout)
+    receivedReply = true
+  except LPStreamError, AsyncTimeoutError:
+    let (phase, code) =
+      if requestWritten:
+        ("read response from", PublishLocalErrorCode.ResponseReadFailed)
+      else:
+        ("write request to", PublishLocalErrorCode.RequestWriteFailed)
+    let detail = getCurrentExceptionMsg()
+    debug "Lightpush request failed", phase = phase, error = detail
+    return lightpushResultInternalError("Failed to " & phase & " peer: " & detail, code)
 
   let response = LightpushResponse.decode(buffer).valueOr:
     debug "Failed to decode response"
