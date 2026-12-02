@@ -1,7 +1,7 @@
 {.used.}
 
 import
-  std/[sequtils, strutils, times, sugar, net],
+  std/[sequtils, sets, strutils, times, sugar, net],
   results,
   testutils/unittests,
   chronos,
@@ -1612,6 +1612,112 @@ procSuite "Peer Manager":
       not pm.switch.peerStore.peers.anyIt(it.peerId == peers[2].peerId)
       not pm.switch.peerStore.peers.anyIt(it.peerId == peers[3].peerId)
       not pm.switch.peerStore.peers.anyIt(it.peerId == peers[4].peerId)
+
+  proc newTestPeerManager(switchMaxConnections = 20): PeerManager =
+    ## A peer manager on a switch that is not started.
+    return PeerManager.new(
+      switch = SwitchBuilder
+        .new()
+        .withRng(crypto.newRng())
+        .withMplex()
+        .withNoise()
+        .withPeerStore(25)
+        .withMaxConnections(switchMaxConnections)
+        .build(),
+      storage = nil,
+      maxConnections = 20,
+    )
+
+  proc unreachablePeer(): RemotePeerInfo =
+    ## A peer whose address accepts no dial, so each dial to it fails.
+    return parsePeerInfo(
+        "/ip4/127.0.0.1/tcp/1/p2p/" & $PeerId.random(crypto.newRng()).get()
+      )
+      .get()
+
+  test "prunePeerStore() keeps a configured node with no connection":
+    let pm = newTestPeerManager()
+    proc peerOnShard(): RemotePeerInfo =
+      ## A peer with an ENR that has relay shard 0, so the prune sorts it by shard.
+      let node = newTestWakuNode(
+        generateSecp256k1Key(), clusterId = 0, subscribeShards = @[0'u16]
+      )
+      var info = node.switch.peerInfo.toRemotePeerInfo()
+      info.enr = Opt.some(node.enr)
+      return info
+
+    # One configured peer and one unconfigured peer for each pass of the prune.
+    let configuredFailed = unreachablePeer()
+    let failed = unreachablePeer()
+    let configured = unreachablePeer()
+    let other = unreachablePeer()
+    let configuredOnShard = peerOnShard()
+    let otherOnShard = peerOnShard()
+    for p in [failed, other, otherOnShard]:
+      pm.addPeer(p)
+    for p in [configuredFailed, configured, configuredOnShard]:
+      pm.addConfiguredNode(p)
+    for p in [configuredFailed, failed]:
+      pm.switch.peerStore[NumberFailedConnBook][p.peerId] = pm.maxFailedAttempts
+
+    # A capacity of 0 makes the prune take every peer that it may take.
+    pm.switch.peerStore.setCapacity(0)
+    pm.prunePeerStore()
+
+    check pm.switch.peerStore.peers.mapIt(it.peerId).toHashSet() ==
+      [configured.peerId, configuredOnShard.peerId].toHashSet()
+
+  asyncTest "dialConfiguredNodes() dials a configured node with no connection":
+    let pm = newTestPeerManager()
+    let configured = unreachablePeer()
+    let configuredInBackoff = unreachablePeer()
+    let other = unreachablePeer()
+    pm.addPeer(other)
+    for p in [configured, configuredInBackoff]:
+      pm.addConfiguredNode(p)
+    # A failed dial a moment ago puts the node in its backoff.
+    pm.switch.peerStore[NumberFailedConnBook][configuredInBackoff.peerId] = 1
+    pm.switch.peerStore[LastFailedConnBook][configuredInBackoff.peerId] =
+      Moment.init(getTime().toUnix, Second)
+    pm.switch.peerStore.setCapacity(0)
+
+    await pm.dialConfiguredNodes()
+
+    check:
+      pm.switch.peerStore[NumberFailedConnBook][configured.peerId] == 1
+      pm.switch.peerStore[NumberFailedConnBook][configuredInBackoff.peerId] == 1
+      pm.switch.peerStore[NumberFailedConnBook][other.peerId] == 0
+
+  asyncTest "dialConfiguredNodes() dials no configured node while the peer store has room":
+    let pm = newTestPeerManager()
+    let configured = unreachablePeer()
+    pm.addConfiguredNode(configured)
+
+    await pm.dialConfiguredNodes()
+
+    check pm.switch.peerStore[NumberFailedConnBook][configured.peerId] == 0
+
+  asyncTest "dialConfiguredNodes() dials no configured node while this node is offline":
+    let pm = newTestPeerManager()
+    let configured = unreachablePeer()
+    pm.addConfiguredNode(configured)
+    pm.getOnlineStateObserver()(false)
+    pm.switch.peerStore.setCapacity(0)
+
+    await pm.dialConfiguredNodes()
+
+    check pm.switch.peerStore[NumberFailedConnBook][configured.peerId] == 0
+
+  asyncTest "dialConfiguredNodes() dials no more configured nodes than the switch has free slots":
+    let pm = newTestPeerManager(switchMaxConnections = 1)
+    let nodes = newSeqWith(3, unreachablePeer())
+    for node in nodes:
+      pm.addConfiguredNode(node)
+    pm.switch.peerStore.setCapacity(0)
+
+    await pm.dialConfiguredNodes()
+
+    check nodes.countIt(pm.switch.peerStore[NumberFailedConnBook][it.peerId] == 1) == 1
 
   asyncTest "canBeConnected() returns correct value":
     let pm = PeerManager.new(

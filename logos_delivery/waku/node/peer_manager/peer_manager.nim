@@ -124,6 +124,9 @@ type PeerManager* = ref object
     ## Time a new peer gets to open a stream before pruning may pick it.
   idleConnTimeout*: chronos.Duration
     ## Connection age from which `pruneIdleConns` closes a peer that holds no stream.
+  configuredNodes*: HashSet[PeerId]
+    ## Peers that the operator or the app configured, for example with `--mixnode`.
+    ## An ID stays when its peer leaves the peer store.
 
 #~~~~~~~~~~~~~~~~~~~#
 # Helper Functions  #
@@ -185,6 +188,11 @@ proc addPeer*(
     remotePeerInfo.connectedness = NotConnected
 
     pm.storage.insertOrReplace(remotePeerInfo)
+
+proc addConfiguredNode*(pm: PeerManager, peer: RemotePeerInfo) =
+  ## `prunePeerStore` keeps the node, and `dialConfiguredNodes` checks that it is alive.
+  pm.addPeer(peer)
+  pm.configuredNodes.incl(peer.peerId)
 
 proc getPeer*(pm: PeerManager, peerId: PeerId): RemotePeerInfo =
   return pm.switch.peerStore.getPeer(peerId)
@@ -1141,6 +1149,21 @@ proc manageRelayPeers*(pm: PeerManager) {.async.} =
     trace "Connecting to Peers", peerIds = $uniquePeers[i ..< stop]
     await pm.connectToNodes(uniquePeers[i ..< stop])
 
+proc dialConfiguredNodes*(pm: PeerManager) {.async.} =
+  ## Dials each configured node with no connection when the peer store is over capacity.
+  ## A dead node fails its dials, so the prune of failed dials deletes it.
+  ## A dial that fails at this node must not add to the failed dials of a node.
+  let peerStore = pm.switch.peerStore
+  if not pm.online or peerStore[AddressBook].book.len <= peerStore.getCapacity():
+    return
+  let toDial = peerStore.getDisconnectedPeers().filterIt(
+      it.peerId in pm.configuredNodes and pm.canBeConnected(it.peerId)
+    )
+  await pm.connectToNodes(
+    toDial[0 ..< min(toDial.len, pm.switch.connManager.availableSlots(Direction.Out))],
+    source = "static",
+  )
+
 proc prunePeerStore*(pm: PeerManager) =
   let peerStore = pm.switch.peerStore
   let numPeers = peerStore[AddressBook].book.len
@@ -1163,6 +1186,8 @@ proc prunePeerStore*(pm: PeerManager) =
     peersToPrune.incl(peerId)
 
   var notConnected = peerStore.getDisconnectedPeers().mapIt(it.peerId)
+  # Only failed dials delete a configured node, see `dialConfiguredNodes`.
+  notConnected.keepItIf(it notin pm.configuredNodes)
 
   # Always pick random non-connected peers
   shuffle(notConnected)
@@ -1223,6 +1248,7 @@ proc prunePeerStore*(pm: PeerManager) =
 proc prunePeerStoreLoop(pm: PeerManager) {.async.} =
   trace "Starting prune peerstore loop"
   while pm.started:
+    await pm.dialConfiguredNodes()
     pm.prunePeerStore()
     let prunedEnrs = pm.switch.peerStore.pruneStaleEnrs()
     if prunedEnrs > 0:

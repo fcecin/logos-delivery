@@ -1,6 +1,6 @@
 {.used.}
 
-import std/[os, sequtils, strutils]
+import std/[os, sequtils, sets, strutils]
 import testutils/unittests, chronos, results, metrics
 import libp2p/[crypto/crypto, peerid, multiaddress]
 import libp2p/nameresolving/nameresolver
@@ -663,6 +663,14 @@ suite "Waku Mix - bootstrap nodes":
     )
 
     check node.getMixNodePoolSize() == MinMixPoolSize
+    await node.stop()
+
+  asyncTest "a bootstrap node is a configured node":
+    let entry = mixBootnode("/ip4/127.0.0.1/tcp/1")
+    let node = await mountWith(@[entry])
+
+    check parsePeerInfo(entry.multiAddr).tryGet().peerId in
+      node.peerManager.configuredNodes
     await node.stop()
 
   asyncTest "a node skips its own entry in the bootstrap list":

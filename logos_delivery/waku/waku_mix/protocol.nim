@@ -180,6 +180,10 @@ proc selectHopAddress(
 proc addPeer*(mix: WakuMix, node: MixPubInfo): Result[void, string] =
   ## Adds a mix node to the pool and to the peer manager.
   ## Stores nothing when no path can use the node.
+  ## Refuses this node's own peer ID.
+  if node.peerId == mix.switch.peerInfo.peerId:
+    # Mix could draw this node as a hop or an exit and route a packet to itself.
+    return err("Mix peer is this node")
   var addrs = @[node.multiAddr]
   if mix.selectHopAddress(node, addrs).isNone():
     # A path can still use a stored address, so the write keeps it.
@@ -189,7 +193,7 @@ proc addPeer*(mix: WakuMix, node: MixPubInfo): Result[void, string] =
     addrs.add(usable)
 
   mix.nodePool.add(node)
-  mix.peerManager.addPeer(
+  mix.peerManager.addConfiguredNode(
     RemotePeerInfo.init(
       node.peerId,
       addrs,
@@ -238,7 +242,7 @@ proc processBootNodes(
     count.inc()
     added.add((peerId, node.multiAddr))
 
-    peermgr.addPeer(
+    peermgr.addConfiguredNode(
       RemotePeerInfo.init(
         peerId, @[multiAddr], publicKey = peerPubKey, mixPubKey = Opt.some(node.pubKey)
       )
