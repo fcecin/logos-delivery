@@ -16,12 +16,25 @@ import
   ./lightpush_utils,
   ../resources/[pubsub_topics, content_topics, payloads]
 
-type FailedWriteConnectionRef = ref object of Connection
+type
+  FailedWriteConnectionRef = ref object of Connection
+  StalledWriteConnectionRef = ref object of Connection
+    writeCancelled: bool
 
 method write(
     conn: FailedWriteConnectionRef, data: sink seq[byte]
 ): Future[void] {.async: (raises: [CancelledError, LPStreamError]).} =
   raise newException(LPStreamError, "test write failure")
+
+method write(
+    conn: StalledWriteConnectionRef, data: sink seq[byte]
+): Future[void] {.async: (raises: [CancelledError, LPStreamError]).} =
+  try:
+    # The write ends only when the caller cancels it.
+    await Future[void].Raising([CancelledError]).init("stalled write")
+  except CancelledError as exc:
+    conn.writeCancelled = true
+    raise exc
 
 suite "Waku Lightpush Client":
   var
@@ -573,3 +586,71 @@ suite "Waku Lightpush Client failed requests":
     check:
       res.isErr()
       not client.peerManager.hasFailedRequest(server.peerId)
+
+suite "Waku Lightpush Client request timeout":
+  var
+    serverSwitch {.threadvar.}: Switch
+    clientSwitch {.threadvar.}: Switch
+    client {.threadvar.}: WakuLightPushClient
+    wasReset {.threadvar.}: Future[bool]
+
+  proc unresponsiveHandler(
+      conn: Connection, proto: string
+  ) {.async: (raises: [CancelledError]).} =
+    var buf: array[32, byte]
+    try:
+      discard await conn.readLp(int(DefaultMaxWakuMessageSize) * 2)
+      # The read after the end of the stream raises the cause of the end.
+      while (await conn.readOnce(addr buf[0], buf.len)) > 0:
+        discard
+      discard await conn.readOnce(addr buf[0], buf.len)
+      wasReset.complete(false)
+    except LPStreamResetError:
+      wasReset.complete(true)
+    except LPStreamError:
+      wasReset.complete(false)
+
+  asyncSetup:
+    wasReset = newFuture[bool]("stream of the request")
+    serverSwitch = newTestSwitch()
+    serverSwitch.mount(
+      LPProtocol.new(codecs = @[WakuLightPushCodec], handler = unresponsiveHandler)
+    )
+    clientSwitch = newTestSwitch()
+    client = newTestWakuLightpushClient(clientSwitch)
+    client.pushRequestTimeout = FUTURE_TIMEOUT_SHORT
+    await allFutures(serverSwitch.start(), clientSwitch.start())
+
+  asyncTeardown:
+    await allFutures(clientSwitch.stop(), serverSwitch.stop())
+
+  asyncTest "the request timeout ends a stalled request write":
+    let conn = StalledWriteConnectionRef(
+      peerId: serverSwitch.peerInfo.peerId, isClosed: true, isEof: true
+    )
+    let publish =
+      client.publish(Opt.some(DefaultPubsubTopic), fakeWakuMessage(), Connection(conn))
+    check await publish.withTimeout(FUTURE_TIMEOUT)
+    if not publish.completed():
+      return
+    let res = publish.read()
+    check:
+      conn.writeCancelled
+      res.isErr() and
+        res.error.localErrorCode == PublishLocalErrorCode.RequestWriteFailed
+
+  asyncTest "the request timeout resets the stream of a request with no reply":
+    let publish = client.publish(
+      Opt.some(DefaultPubsubTopic),
+      fakeWakuMessage(),
+      serverSwitch.peerInfo.toRemotePeerInfo(),
+    )
+    check await publish.withTimeout(FUTURE_TIMEOUT_MEDIUM)
+    if not publish.completed():
+      return
+    let res = publish.read()
+    check:
+      res.isErr() and
+        res.error.localErrorCode == PublishLocalErrorCode.ResponseReadFailed
+    check await wasReset.withTimeout(FUTURE_TIMEOUT)
+    check wasReset.completed() and wasReset.read()
