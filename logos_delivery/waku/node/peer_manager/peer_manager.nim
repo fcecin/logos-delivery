@@ -88,6 +88,9 @@ const
   # Max peers that we allow from the same IP
   DefaultColocationLimit* = 5
 
+  # How long a failed request keeps a peer after the others in `selectPeers`
+  FailedRequestBackoff* = chronos.minutes(5)
+
 type ConnectionChangeHandler* = proc(
   peerId: PeerId, peerEvent: PeerEventKind
 ): Future[void] {.gcsafe, raises: [Defect].}
@@ -99,6 +102,8 @@ type PeerManager* = ref object
   initialBackoffInSec*: int
   backoffFactor*: int
   maxFailedAttempts*: int
+  failedRequestBackoff*: timer.Duration = FailedRequestBackoff
+    ## see `FailedRequestBackoff`, shorter in tests
   storage*: PeerStorage
   serviceSlots*: Table[string, RemotePeerInfo]
   exclusivePeers*: Table[string, seq[RemotePeerInfo]]
@@ -255,6 +260,27 @@ proc loadFromStorage(pm: PeerManager) {.gcsafe.} =
 
   trace "recovered peers from storage", amount = amount
 
+proc recordFailedRequest*(pm: PeerManager, peerId: PeerId) =
+  ## A client calls this for a failed request that another peer may serve.
+  pm.switch.peerStore[LastFailedRequestBook][peerId] = Moment.now()
+
+proc hasFailedRequest*(pm: PeerManager, peerId: PeerId): bool =
+  ## True for `failedRequestBackoff` after `recordFailedRequest`.
+  let failedAt = pm.switch.peerStore[LastFailedRequestBook]
+  return
+    failedAt.contains(peerId) and
+    Moment.now() - failedAt[peerId] < pm.failedRequestBackoff
+
+template moveLastIt(peers: var seq[RemotePeerInfo], pred: untyped) =
+  ## Moves each peer `it` of `pred` after the others and keeps the order in each group.
+  var first, last: seq[RemotePeerInfo]
+  for it {.inject.} in peers:
+    if pred:
+      last.add(it)
+    else:
+      first.add(it)
+  peers = first & last
+
 proc candidatePeers*(pm: PeerManager, proto: string): seq[RemotePeerInfo] =
   ## Copies of the exclusive peers of `proto` when set, otherwise the peer
   ## store's peers that support it. Unordered and not filtered by shard.
@@ -267,6 +293,7 @@ proc selectPeers*(
 ): seq[RemotePeerInfo] =
   ## Returns all peers that support the given protocol (and optionally shard),
   ## shuffled randomly. Callers can further filter or pick from this list.
+  ## A peer with a failed request is after the other peers.
   var peers = pm.candidatePeers(proto)
   trace "Selecting peers from peerstore",
     protocol = proto, num_peers = peers.len, address = cast[uint](pm.switch.peerStore)
@@ -279,6 +306,7 @@ proc selectPeers*(
     peers.keepItIf(it.supportsShard(shardInfo.clusterId, shardInfo.shardId))
 
   shuffle(peers)
+  peers.moveLastIt(pm.hasFailedRequest(it.peerId))
   return peers
 
 proc slotPeer*(pm: PeerManager, proto: string): Opt[RemotePeerInfo] =
