@@ -300,3 +300,28 @@ procSuite "Waku Rendezvous":
 
     let stopping = node.stop()
     check await stopping.join().withTimeout(5.seconds)
+
+  asyncTest "Repeated registrations reach a rendezvous peer that is not connected":
+    let
+      clusterId = 10.uint16
+      node = newTestWakuNode(generateSecp256k1Key(), clusterId = clusterId)
+      requested = newAsyncEvent()
+      release = newAsyncEvent()
+      connected = newMuteRendezvousPeer(newAsyncEvent(), release)
+      other = newMuteRendezvousPeer(requested, release)
+    # Each peer ends a request at once.
+    release.fire()
+    await node.mountRendezvous(clusterId)
+    await allFutures(connected.start(), other.start(), node.start())
+    defer:
+      await allFutures(node.stop(), connected.stop(), other.stop())
+    check await node.peerManager.connectPeer(connected.peerInfo.toRemotePeerInfo())
+    node.addMuteRendezvousPeer(connected)
+    node.addMuteRendezvousPeer(other)
+
+    # The selection is random, so one registration shows nothing.
+    for _ in 0 ..< 20:
+      if requested.isSet():
+        break
+      discard await node.wakuRendezvous.advertiseAll()
+    check requested.isSet()

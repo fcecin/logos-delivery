@@ -679,7 +679,7 @@ proc selectFilterCandidates(
     if self.node.peerManager.hasFailedRequest(peer.peerId):
       trackedOnOther.excl(peer.peerId)
 
-  # Prefer peers we already have a connection to first, preserving shuffle
+  # Prefer peers we already have a connection to first, preserving the order
   var candidates =
     allCandidates.filterIt(it.peerId in trackedOnOther) &
     allCandidates.filterIt(it.peerId notin trackedOnOther)

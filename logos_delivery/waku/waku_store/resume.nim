@@ -187,7 +187,8 @@ proc startStoreResume*(
   return ok()
 
 proc autoStoreResume*(self: StoreResume): Future[Result[void, string]] {.async.} =
-  let peer = self.peerManager.selectPeer(WakuStoreCodec).valueOr:
+  # A random order lets each retry reach another peer.
+  let peer = self.peerManager.selectPeer(WakuStoreCodec, preferConnected = false).valueOr:
     return err("no suitable peer found for store resume")
 
   let lastOnlineTs = self.getLastOnlineTimestamp().valueOr:
