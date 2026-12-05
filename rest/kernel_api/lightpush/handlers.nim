@@ -12,7 +12,8 @@ import
   presto/common
 
 import
-  logos_delivery/waku/node/peer_manager,
+  logos_delivery/waku/waku_core,
+  logos_delivery/waku/waku_lightpush/client,
   logos_delivery/waku/waku_lightpush/common,
   logos_delivery/waku/waku_node,
   rest/discovery_handler,
@@ -80,7 +81,9 @@ proc installLightPushRequestHandler*(
 
     var toPeer = Opt.none(RemotePeerInfo)
     if not useSelfHostedLightPush(node):
-      let aPeer = node.peerManager.selectPeer(WakuLightPushCodec).valueOr:
+      if node.wakuLightpushClient.isNil():
+        return makeRestErrorResponse(Http503, "Waku lightpush not available")
+      let aPeer = node.wakuLightpushClient.selectPeer().valueOr:
         let handler = discHandler.valueOr:
           return makeRestErrorResponse(Http503, NoPeerNoDiscoError)
 

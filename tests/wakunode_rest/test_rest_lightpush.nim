@@ -942,3 +942,54 @@ suite "Waku v2 Rest API - lightpush":
     if not responseFut.completed():
       return
     check responseFut.read().status == 503
+
+  asyncTest "A push selects a connected lightpush peer over unreachable peers - POST /lightpush/v3/message":
+    # Given a REST lightpush client connected to one working peer alongside unreachable peers
+    let restLightPushTest = await RestLightPushTest.init()
+    defer:
+      await restLightPushTest.shutdown()
+
+    let simpleHandler = proc(
+        topic: PubsubTopic, msg: WakuMessage
+    ): Future[void] {.async, gcsafe.} =
+      await sleepAsync(0.milliseconds)
+
+    restLightPushTest.consumerNode.subscribe(
+      (kind: PubsubSub, topic: DefaultPubsubTopic), simpleHandler
+    ).isOkOr:
+      assert false, "Failed to subscribe to relay: " & $error
+    restLightPushTest.serviceNode.subscribe(
+      (kind: PubsubSub, topic: DefaultPubsubTopic), simpleHandler
+    ).isOkOr:
+      assert false, "Failed to subscribe to relay: " & $error
+    checkUntilTimeout:
+      restLightPushTest.serviceNode.hasGossipsubPeer(
+        DefaultPubsubTopic, restLightPushTest.consumerNode.peerInfo.peerId
+      )
+
+    # Drop the static service slot so selection must rank discovered peers.
+    restLightPushTest.pushNode.peerManager.serviceSlots.del(WakuLightPushCodec)
+    let servicePeer = restLightPushTest.serviceNode.peerInfo.toRemotePeerInfo()
+    servicePeer.protocols = @[WakuLightPushCodec]
+    restLightPushTest.pushNode.switch.peerStore.addPeer(servicePeer)
+    check await restLightPushTest.pushNode.peerManager.connectPeer(servicePeer)
+    for _ in 0 ..< 4:
+      let unreachable = RemotePeerInfo.init(
+        PeerId.init(generateSecp256k1Key()).tryGet(),
+        @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()],
+        protocols = @[WakuLightPushCodec],
+      )
+      restLightPushTest.pushNode.switch.peerStore.addPeer(unreachable)
+
+    # When pushing 8 messages through REST
+    for i in 0 ..< 8:
+      let message: RelayWakuMessage = fakeWakuMessage(
+          contentTopic = DefaultContentTopic, payload = toBytes("CONNECTED-" & $i)
+        )
+        .toRelayWakuMessage()
+      let response = await restLightPushTest.restClient.sendPushRequest(
+        PushRequest(pubsubTopic: Opt.some(DefaultPubsubTopic), message: message)
+      )
+      check:
+        response.status == 200
+        response.data.relayPeerCount == Opt.some(1.uint32)

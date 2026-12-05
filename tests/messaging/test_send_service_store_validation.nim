@@ -19,7 +19,7 @@ import
 import ../testlib/[futures, testasync, wakunodeconf, wakucore, wakunode]
 import ../waku_store/store_utils
 import ../waku_lightpush/lightpush_utils
-import logos_delivery/waku/waku_lightpush/common
+import logos_delivery/waku/waku_lightpush/[client, common]
 import logos_delivery/waku/node/waku_node/lightpush
 
 ## Store-based reliability asks a store node for a propagated message's hash, in
@@ -814,6 +814,49 @@ suite "SendService - Store validation loop":
     task.lastStoreQueryTime = Opt.some(Moment.now() - chronos.seconds(10))
     check await log.waitEvent(SendEvent.Sent, task)
 
+  asyncTest "a lightpush send goes to the connected lightpush peer":
+    ## A dial to a peer that does not answer can take most of the delivery window,
+    ## so a send must not select such a peer while a connected peer works.
+    let lightpushNode = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
+    lightpushNode.mountMetadata(TestClusterId, @[0'u16]).isOkOr:
+      raiseAssert "mountMetadata: " & error
+    proc pushHandler(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      return lightpushSuccessResult(1)
+
+    # A node that serves lightpush advertises its shard.
+    # So the client still selects this node after a connection to it.
+    lightpushNode.wakuLightPush =
+      await newTestWakuLightpushNode(lightpushNode.switch, pushHandler)
+    await lightpushNode.start()
+    defer:
+      await lightpushNode.stop()
+    waku.node.mountLightPushClient()
+    let peerStore = waku.node.switch.peerStore
+    let connected = lightpushNode.peerInfo.toRemotePeerInfo()
+    connected.protocols = @[WakuLightPushCodec]
+    peerStore.addPeer(connected)
+    peerStore.setShardInfo(connected.peerId, @[0'u16])
+    check await waku.node.peerManager.connectPeer(connected)
+    for _ in 0 ..< 3:
+      # Nothing listens at this address, so a dial to it fails at once.
+      let unreachable = RemotePeerInfo.init(
+        PeerId.init(generateSecp256k1Key()).tryGet(),
+        @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()],
+        protocols = @[WakuLightPushCodec],
+      )
+      peerStore.addPeer(unreachable)
+      peerStore.setShardInfo(unreachable.peerId, @[0'u16])
+
+    let processor = LightpushSendProcessor.new(waku, waku.brokerCtx)
+    var states: seq[DeliveryState]
+    for i in 0 ..< 8:
+      let task = newTask("to-connected-" & $i)
+      await processor.sendImpl(task)
+      states.add(task.state)
+    check states == repeat(DeliveryState.SuccessfullyPropagated, 8)
+
   asyncTest "a lightpush resend that does not answer does not stop the Store rounds":
     ## A resend waits for a lightpush peer that does not answer. A second task that
     ## the Store reports must get `Sent` in the next round, not after the resend
@@ -1037,3 +1080,117 @@ suite "SendService - Store validation loop":
     check (service.enqueue(task)).isOk()
     check await pushStarted.withTimeout(chronos.seconds(5))
     check await service.stopSendService().withTimeout(chronos.seconds(3))
+
+  asyncTest "a lightpush send rotates away from a silent connected peer to a healthy peer within DeliveryWindow":
+    ## When a connected peer never replies, `pushRequestTimeout` ends the first
+    ## attempt, records the failure, and `SendService` delivers on the retry to a
+    ## healthy connected peer.
+    let silentNode = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
+    let healthyNode = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
+    for node in [silentNode, healthyNode]:
+      node.mountMetadata(TestClusterId, @[0'u16]).isOkOr:
+        raiseAssert "mountMetadata: " & error
+
+    let pushStarted = newFuture[void]("push started")
+    let releasePush = newFuture[void]("release push")
+    proc silentHandler(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      if not pushStarted.finished():
+        pushStarted.complete()
+      await releasePush
+      return lightpushSuccessResult(1)
+
+    var healthyRequests = 0
+    proc healthyHandler(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      healthyRequests.inc()
+      return lightpushSuccessResult(1)
+
+    silentNode.wakuLightPush =
+      await newTestWakuLightpushNode(silentNode.switch, silentHandler)
+    healthyNode.wakuLightPush =
+      await newTestWakuLightpushNode(healthyNode.switch, healthyHandler)
+    await allFutures(silentNode.start(), healthyNode.start())
+    defer:
+      if not releasePush.finished():
+        releasePush.complete()
+      await allFutures(silentNode.stop(), healthyNode.stop())
+
+    waku.node.mountLightPushClient()
+    waku.node.wakuLightpushClient.pushRequestTimeout = chronos.milliseconds(200)
+    let peerStore = waku.node.switch.peerStore
+    let silentPeer = silentNode.peerInfo.toRemotePeerInfo()
+    silentPeer.protocols = @[WakuLightPushCodec]
+    peerStore.addPeer(silentPeer)
+    peerStore.setShardInfo(silentPeer.peerId, @[0'u16])
+    check await waku.node.peerManager.connectPeer(silentPeer)
+
+    let service = startedService(LightpushSendProcessor.new(waku, waku.brokerCtx))
+    defer:
+      await service.stopSendService()
+
+    let task = newTask("rotate-from-silent")
+    check (service.enqueue(task)).isOk()
+    # Ensure the first attempt lands on the silent peer, then bring up the healthy peer.
+    check await pushStarted.withTimeout(chronos.seconds(5))
+    let healthyPeer = healthyNode.peerInfo.toRemotePeerInfo()
+    healthyPeer.protocols = @[WakuLightPushCodec]
+    peerStore.addPeer(healthyPeer)
+    peerStore.setShardInfo(healthyPeer.peerId, @[0'u16])
+    check await waku.node.peerManager.connectPeer(healthyPeer)
+
+    check await log.waitEvent(SendEvent.Propagated, task)
+    check healthyRequests == 1
+
+  asyncTest "a lightpush resend timeout against a silent connected peer demotes the peer":
+    ## Because `resendImpl` passes `resendTimeout` directly to `WakuLightPushClient`
+    ## instead of wrapping it in an outer `withTimeout`, a silent connected peer
+    ## times out inside the client and gets demoted out of the preferred tier.
+    let silentNode = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
+    silentNode.mountMetadata(TestClusterId, @[0'u16]).isOkOr:
+      raiseAssert "mountMetadata: " & error
+    let releasePush = newFuture[void]("release push")
+    proc silentHandler(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      await releasePush
+      return lightpushSuccessResult(1)
+
+    silentNode.wakuLightPush =
+      await newTestWakuLightpushNode(silentNode.switch, silentHandler)
+    await silentNode.start()
+    defer:
+      if not releasePush.finished():
+        releasePush.complete()
+      await silentNode.stop()
+
+    waku.node.mountLightPushClient()
+    let peerStore = waku.node.switch.peerStore
+    let silentPeer = silentNode.peerInfo.toRemotePeerInfo()
+    silentPeer.protocols = @[WakuLightPushCodec]
+    peerStore.addPeer(silentPeer)
+    peerStore.setShardInfo(silentPeer.peerId, @[0'u16])
+    check await waku.node.peerManager.connectPeer(silentPeer)
+
+    let unreachable = RemotePeerInfo.init(
+      PeerId.init(generateSecp256k1Key()).tryGet(),
+      @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()],
+      protocols = @[WakuLightPushCodec],
+    )
+    peerStore.addPeer(unreachable)
+    peerStore.setShardInfo(unreachable.peerId, @[0'u16])
+
+    let shard = PubsubTopic("/waku/2/rs/3/0")
+    check waku.node.wakuLightpushClient.selectPeer(Opt.some(shard)).get().peerId ==
+      silentPeer.peerId
+
+    let processor = LightpushSendProcessor.new(waku, waku.brokerCtx)
+    processor.resendTimeout = chronos.milliseconds(150)
+    let task = newTask("resend-silent-demotes")
+    check await processor.resendImpl(task).withTimeout(chronos.seconds(3))
+    # After the timeout records a failure and sets `FallbackTier.NotConnected`,
+    # selection rotates away from `silentPeer`.
+    check waku.node.wakuLightpushClient.selectPeer(Opt.some(shard)).get().peerId ==
+      unreachable.peerId

@@ -2,7 +2,7 @@
 
 import
   results,
-  std/[strscans, strutils],
+  std/[sequtils, strscans, strutils, tables],
   testutils/unittests,
   chronos,
   metrics,
@@ -789,3 +789,217 @@ suite "Waku Lightpush Client request timeout":
       return
     let res = publish.read()
     check res.isOk() and res.get() == 1'u32
+
+suite "Waku Lightpush Client peer selection":
+  var
+    clientSwitch {.threadvar.}: Switch
+    client {.threadvar.}: WakuLightPushClient
+    serverSwitches {.threadvar.}: seq[Switch]
+    refuseCode {.threadvar.}: Table[PeerId, LightPushStatusCode]
+
+  proc addServer(
+      connected: bool, shards: seq[PubsubTopic] = @[]
+  ): Future[RemotePeerInfo] {.async.} =
+    ## Starts a lightpush server and adds it to the peer store of the client.
+    let serverSwitch = newTestSwitch()
+    let serverId = serverSwitch.peerInfo.peerId
+    let handler = proc(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      refuseCode.withValue(serverId, code):
+        return lighpushErrorResult(code[], "refused", PublishLocalErrorCode.None)
+      return lightpushSuccessResult(1)
+    discard await newTestWakuLightpushNode(serverSwitch, handler)
+    await serverSwitch.start()
+    serverSwitches.add(serverSwitch)
+    let server = serverSwitch.peerInfo.toRemotePeerInfo()
+    server.protocols = @[WakuLightPushCodec]
+    clientSwitch.peerStore.addPeer(server)
+    if shards.len > 0:
+      clientSwitch.peerStore[ShardBook][server.peerId] =
+        shards.mapIt(RelayShard.parse(it).tryGet().shardId)
+    if connected:
+      check await client.peerManager.connectPeer(server)
+    return server
+
+  proc addPeerAt(address: string, shards: seq[PubsubTopic] = @[]): RemotePeerInfo =
+    ## Adds a lightpush peer with no connection to the peer store of the client.
+    let peer = RemotePeerInfo.init(
+      PeerId.init(generateSecp256k1Key()).tryGet(),
+      @[MultiAddress.init(address).tryGet()],
+      protocols = @[WakuLightPushCodec],
+    )
+    clientSwitch.peerStore.addPeer(peer)
+    if shards.len > 0:
+      clientSwitch.peerStore[ShardBook][peer.peerId] =
+        shards.mapIt(RelayShard.parse(it).tryGet().shardId)
+    return peer
+
+  proc addUnreachablePeer(shards: seq[PubsubTopic] = @[]): RemotePeerInfo =
+    ## Nothing listens at the address of the peer, so a dial to it fails at once.
+    return addPeerAt("/ip4/127.0.0.1/tcp/1", shards)
+
+  proc publishTo(peer: RemotePeerInfo): Future[WakuLightPushResult] =
+    return client.publish(Opt.some(DefaultPubsubTopic), fakeWakuMessage(), peer)
+
+  proc selectMany(
+      count: int, shard: Opt[PubsubTopic] = Opt.none(PubsubTopic)
+  ): seq[PeerId] =
+    var selected: seq[PeerId]
+    for _ in 0 ..< count:
+      let peer = client.selectPeer(shard).valueOr:
+        continue
+      selected.add(peer.peerId)
+    return selected
+
+  proc selectAndPublish(
+      count: int, shard: Opt[PubsubTopic] = Opt.none(PubsubTopic)
+  ): Future[seq[PeerId]] {.async.} =
+    var selected: seq[PeerId]
+    for _ in 0 ..< count:
+      let peer = client.selectPeer(shard).valueOr:
+        continue
+      selected.add(peer.peerId)
+      discard await publishTo(peer)
+    return selected
+
+  asyncSetup:
+    serverSwitches = @[]
+    refuseCode = initTable[PeerId, LightPushStatusCode]()
+    clientSwitch = newTestSwitch()
+    client = newTestWakuLightpushClient(clientSwitch)
+    await clientSwitch.start()
+
+  asyncTeardown:
+    await allFutures(serverSwitches.mapIt(it.stop()) & @[clientSwitch.stop()])
+
+  asyncTest "selectPeer prefers connected peer and alternates after server failure":
+    let server = await addServer(connected = true)
+    let unreachable = addUnreachablePeer()
+    check selectMany(20) == repeat(server.peerId, 20)
+
+    refuseCode[server.peerId] = LightPushErrorCode.NO_PEERS_TO_RELAY
+    let selected = await selectAndPublish(4)
+    check selected ==
+      @[server.peerId, unreachable.peerId, server.peerId, unreachable.peerId]
+
+  asyncTest "publish clears failure record on acceptance":
+    let server = await addServer(connected = true)
+    discard addUnreachablePeer()
+    refuseCode[server.peerId] = LightPushErrorCode.NO_PEERS_TO_RELAY
+    discard await publishTo(server)
+    refuseCode.del(server.peerId)
+    check (await publishTo(server)).isOk()
+    check selectMany(20) == repeat(server.peerId, 20)
+
+  asyncTest "4xx client/message rejections do not demote a healthy connected peer":
+    let server = await addServer(connected = true)
+    discard addUnreachablePeer()
+    for code in [
+      LightPushErrorCode.BAD_REQUEST, LightPushErrorCode.PAYLOAD_TOO_LARGE,
+      LightPushErrorCode.INVALID_MESSAGE,
+    ]:
+      refuseCode[server.peerId] = code
+      let res = await publishTo(server)
+      check:
+        res.isErr()
+        res.error.code == code
+        selectMany(20) == repeat(server.peerId, 20)
+
+  asyncTest "4xx rejection from a freshly dialed peer clears its pre-dial marker":
+    let server = await addServer(connected = false)
+    discard addUnreachablePeer()
+    refuseCode[server.peerId] = LightPushErrorCode.INVALID_MESSAGE
+    let res = await publishTo(server)
+    check:
+      res.isErr()
+      res.error.code == LightPushErrorCode.INVALID_MESSAGE
+      # Now connected and not marked failed: must be selected over unreachable peers.
+      selectMany(20) == repeat(server.peerId, 20)
+
+  asyncTest "non-positive explicit timeout does not demote a healthy connected peer":
+    let server = await addServer(connected = true)
+    discard addUnreachablePeer()
+    let res = await client.publish(
+      Opt.some(DefaultPubsubTopic),
+      fakeWakuMessage(),
+      server,
+      timeout = Opt.some(ZeroDuration),
+    )
+    check:
+      res.isErr()
+      res.error.code == LightPushErrorCode.SERVICE_NOT_AVAILABLE
+      selectMany(20) == repeat(server.peerId, 20)
+
+  asyncTest "publish timeout demotes a silent connected peer":
+    proc silentHandler(
+        conn: Connection, proto: string
+    ) {.async: (raises: [CancelledError]).} =
+      try:
+        discard await conn.readLp(int(DefaultMaxWakuMessageSize) * 2)
+        await sleepAsync(FUTURE_TIMEOUT_LONG)
+      except LPStreamError:
+        discard
+
+    let silentSwitch = newTestSwitch()
+    silentSwitch.mount(
+      LPProtocol.new(codecs = @[WakuLightPushCodec], handler = silentHandler)
+    )
+    await silentSwitch.start()
+    serverSwitches.add(silentSwitch)
+    let silentPeer = silentSwitch.peerInfo.toRemotePeerInfo()
+    silentPeer.protocols = @[WakuLightPushCodec]
+    clientSwitch.peerStore.addPeer(silentPeer)
+    check await client.peerManager.connectPeer(silentPeer)
+
+    let healthy = await addServer(connected = true)
+    client.pushRequestTimeout = FUTURE_TIMEOUT_SHORT
+    let timedOut = await publishTo(silentPeer)
+    check timedOut.isErr() and
+      timedOut.error.localErrorCode == PublishLocalErrorCode.ResponseReadFailed
+    check selectMany(20) == repeat(healthy.peerId, 20)
+
+  asyncTest "publish records a peer with no connection before the dial completes":
+    let accepted = newAsyncEvent()
+    var held: seq[StreamTransport]
+    proc mute(server: StreamServer, client: StreamTransport) {.async: (raises: []).} =
+      held.add(client)
+      accepted.fire()
+
+    let listener = createStreamServer(initTAddress("127.0.0.1:0"), mute, {ReuseAddr})
+    listener.start()
+    defer:
+      for transport in held:
+        await transport.closeWait()
+      listener.stop()
+      await listener.closeWait()
+    let dialed = addPeerAt("/ip4/127.0.0.1/tcp/" & $listener.localAddress().port)
+    let other = addUnreachablePeer()
+
+    let publish = publishTo(dialed)
+    check await accepted.wait().withTimeout(FUTURE_TIMEOUT)
+    check selectMany(20) == repeat(other.peerId, 20)
+    await publish.cancelAndWait()
+
+  asyncTest "publish on a caller connection writes no failure record":
+    ## A mix path can fail at a hop, so its error does not show that the peer failed.
+    let server = await addServer(connected = true)
+    discard addUnreachablePeer()
+    refuseCode[server.peerId] = LightPushErrorCode.NO_PEERS_TO_RELAY
+    let conn = (await client.peerManager.dialPeer(server, WakuLightPushCodec)).valueOr:
+      check false
+      return
+    let refused = await client.publishWithConn(
+      DefaultPubsubTopic, fakeWakuMessage(), conn, server.peerId
+    )
+    check refused.isErr()
+    check selectMany(20) == repeat(server.peerId, 20)
+
+  asyncTest "publishToAny uses connected peer before unreachable peers":
+    let server = await addServer(connected = true)
+    for _ in 0 ..< 3:
+      discard addUnreachablePeer()
+    for _ in 0 ..< 8:
+      let res = await client.publishToAny(DefaultPubsubTopic, fakeWakuMessage())
+      check res.isOk()
+    check selectMany(5) == repeat(server.peerId, 5)
