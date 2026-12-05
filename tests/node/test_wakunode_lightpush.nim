@@ -2,7 +2,7 @@
 
 import
   results,
-  std/strutils,
+  std/[sequtils, strutils],
   testutils/unittests,
   chronos,
   std/strformat,
@@ -23,6 +23,7 @@ import
     rln/rln_plugin,
   ],
   ../testlib/[wakucore, wakunode, testasync],
+  ../waku_lightpush/lightpush_utils,
   ../resources/payloads,
   ../waku_rln_relay/[rln/waku_rln_relay_utils, utils_onchain]
 
@@ -768,6 +769,43 @@ suite "Waku Lightpush message delivery":
       check:
         res.isErr()
         res.error.localErrorCode == localErrorCode
+
+  asyncTest "a publish with no peer goes to the connected lightpush peer":
+    ## A dial to a peer that does not answer can take most of the delivery window of a send.
+    let
+      lightNode = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
+      serviceNode = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
+    proc pushHandler(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      return lightpushSuccessResult(1)
+
+    serviceNode.wakuLightPush =
+      await newTestWakuLightpushNode(serviceNode.switch, pushHandler)
+    await allFutures(serviceNode.start(), lightNode.start())
+    defer:
+      await allFutures(lightNode.stop(), serviceNode.stop())
+    lightNode.mountLightPushClient()
+    check await lightNode.peerManager.connectPeer(
+      serviceNode.peerInfo.toRemotePeerInfo()
+    )
+    for _ in 0 ..< 3:
+      # Nothing listens at this address, so a dial to it fails at once.
+      lightNode.switch.peerStore.addPeer(
+        RemotePeerInfo.init(
+          PeerId.init(generateSecp256k1Key()).tryGet(),
+          @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()],
+          protocols = @[WakuLightPushCodec],
+        )
+      )
+
+    var published: seq[bool]
+    for _ in 0 ..< 8:
+      let res = await lightNode.lightpushPublish(
+        Opt.some(DefaultPubsubTopic), fakeWakuMessage()
+      )
+      published.add(res.isOk())
+    check published == repeat(true, 8)
 
 suite "Waku Lightpush mounting behavior":
   asyncTest "fails to mount when relay is not mounted":

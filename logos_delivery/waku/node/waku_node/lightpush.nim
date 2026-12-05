@@ -354,7 +354,7 @@ proc lightpushPublish*(
     if not node.wakuLightPush.isNil():
       RemotePeerInfo.init(node.peerId())
     else:
-      node.peerManager.selectPeer(WakuLightPushCodec).valueOr:
+      node.wakuLightpushClient.selectPeer().valueOr:
         let msg = "no suitable remote peers"
         debug "Failed to publish message", msg = msg
         return lighpushErrorResult(
