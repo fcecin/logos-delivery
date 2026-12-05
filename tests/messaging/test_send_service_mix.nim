@@ -1797,6 +1797,75 @@ suite "Mix send path - the reply budget":
       res.isErr()
       res.error.code == LightPushErrorCode.SERVICE_NOT_AVAILABLE
 
+  asyncTest "publishOverMix keeps its own timeout when pushRequestTimeout is shorter":
+    waku.node.wakuLightpushClient.pushRequestTimeout = ReplyBudget div 2
+    let res = await givesUpOn(stallInSend = false)
+    check:
+      res.isErr()
+      res.error.code == LightPushErrorCode.SERVICE_NOT_AVAILABLE
+      res.error.localErrorCode == PublishLocalErrorCode.MixPublishTimedOut
+
+  asyncTest "publishOverMix with InfiniteDuration resets the connection on cancel":
+    let conn = newStubMixConn()
+    let publishFut = waku.node.publishOverMix(
+      Connection(conn),
+      PubsubTopic("/waku/2/rs/3/0"),
+      fakeWakuMessage(contentTopic = "/test/1/anonymity/proto"),
+      replyTimeout = InfiniteDuration,
+    )
+    check:
+      conn.writes.len == 1
+      not publishFut.finished()
+
+    await publishFut.cancelAndWait()
+    check:
+      publishFut.cancelled()
+      conn.wasResetLocally()
+      conn.replyReceivedFut.finished()
+
+  asyncTest "lightpushPublish forwards an explicit timeout to publishOverMix":
+    let fake = newFakeTcpServer(closeAtOnce = false)
+    defer:
+      await fake.stop()
+    let mixKeys = generateKeyPair().expect("mix key pair")
+    (await waku.node.mountMix(3'u16, mixKeys.privateKey, @[], allowAllAddresses = true)).expect(
+      "mountMix"
+    )
+    check (await waku.start()).isOk()
+
+    var exitPeer: RemotePeerInfo
+    for i in 0 .. MinMixPoolSize:
+      let peerId = PeerId.init(generateSecp256k1Key()).tryGet()
+      let keyPair = generateKeyPair().expect("mix key pair")
+      let peer = RemotePeerInfo.init(
+        peerId,
+        @[MultiAddress.init("/ip4/127.0.0.1/tcp/" & $fake.port()).tryGet()],
+        protocols = @[MixProtocolID, WakuLightPushCodec],
+        mixPubKey = Opt.some(keyPair.publicKey),
+      )
+      waku.node.peerManager.addTestMixPeer(peer)
+      exitPeer = peer
+
+    # Positive finite timeout far shorter than MixReplyTimeout (5 s).
+    let started = Moment.now()
+    let publishFut = waku.node.lightpushPublish(
+      Opt.some(PubsubTopic("/waku/2/rs/3/0")),
+      fakeWakuMessage(contentTopic = "/test/1/anonymity/proto"),
+      Opt.some(exitPeer),
+      mixify = true,
+      timeout = Opt.some(chronos.milliseconds(200)),
+    )
+    check await publishFut.withTimeout(chronos.seconds(2))
+    if not publishFut.completed():
+      return
+    let elapsed = Moment.now() - started
+    let res = publishFut.read()
+    check:
+      elapsed < MixReplyTimeout
+      res.isErr()
+      res.error.code == LightPushErrorCode.SERVICE_NOT_AVAILABLE
+      res.error.localErrorCode == PublishLocalErrorCode.MixPublishTimedOut
+
 suite "Mix send path - the node's own hop":
   ## `mixReady()` is false while mix cannot encode this node's own hop: every
   ## reply path and cover packet would fail at build time.

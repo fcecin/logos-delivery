@@ -43,6 +43,9 @@ proc convertErrorKindToHttpStatus(statusCode: LightPushStatusCode): HttpCode =
   return toHttpCode(statusCode.int).get(Http500)
 
 proc makeRestResponse(status: HttpCode, response: PushResponse): RestApiResponse =
+  if status.toInt() >= 500:
+    error "Lightpush REST request failed",
+      status = status.toInt(), error = response.statusDesc.get($status.toInt())
   let restResp = RestApiResponse.jsonResponse(response, status = status).valueOr:
     error "An error occurred while building the json response: ", error = error
     return RestApiResponse.internalServerError(
@@ -88,26 +91,25 @@ proc installLightPushRequestHandler*(
           return makeRestErrorResponse(Http503, NoPeerNoneFoundError)
       toPeer = Opt.some(aPeer)
 
-    var pushFut = node.lightpushPublish(req.pubsubTopic, msg, toPeer)
-
-    if not await pushFut.withTimeout(FutTimeoutForPushRequestProcessing):
-      error "Failed to request a message push due to timeout!"
-      return makeRestErrorResponse(Http503, "Push request timed out")
-
-    var pushResult = pushFut.value()
+    var pushResult = await node.lightpushPublish(
+      req.pubsubTopic,
+      msg,
+      toPeer,
+      timeout = Opt.some(FutTimeoutForPushRequestProcessing),
+    )
 
     # Retry once after lightpushPublish calls the proof refresh hook.
     if pushResult.isErr() and
         pushResult.error.localErrorCode == PublishLocalErrorCode.RlnRefreshScheduled:
-      pushFut = node.lightpushPublish(req.pubsubTopic, msg, toPeer)
-      if not await pushFut.withTimeout(FutTimeoutForPushRequestProcessing):
-        error "Failed to request a message push due to timeout!"
-        return makeRestErrorResponse(Http503, "Push request timed out")
-      pushResult = pushFut.value()
+      pushResult = await node.lightpushPublish(
+        req.pubsubTopic,
+        msg,
+        toPeer,
+        timeout = Opt.some(FutTimeoutForPushRequestProcessing),
+      )
 
     let relayPeerCount = pushResult.valueOr:
-      return makeRestResponse(
-        convertErrorKindToHttpStatus(error.code), PushResponse(statusDesc: error.desc)
-      )
+      let status = convertErrorKindToHttpStatus(error.code)
+      return makeRestResponse(status, PushResponse(statusDesc: error.desc))
     return
       makeRestResponse(Http200, PushResponse(relayPeerCount: Opt.some(relayPeerCount)))
