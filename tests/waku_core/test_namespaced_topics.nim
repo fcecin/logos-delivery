@@ -1,6 +1,6 @@
 {.used.}
 
-import results, testutils/unittests
+import std/[sequtils, strutils], results, testutils/unittests
 import logos_delivery/waku/waku_core/topics
 
 suite "Waku Message - Content topics namespacing":
@@ -172,6 +172,29 @@ suite "Waku Message - Pub-sub topics namespacing":
     check:
       shard.clusterId == 16
       shard.shardId == 42
+
+  test "Parse static sharding pub-sub topic string - Invalid string: no slash after the prefix":
+    ## Given
+    let topics = ["/waku/2/rs", "/waku/2/rsX16/42"]
+
+    ## When
+    let shards = topics.mapIt(RelayShard.parse(it))
+
+    ## Then
+    check:
+      shards.allIt(it.isErr())
+      shards.allIt(it.tryError().kind == ParsingErrorKind.InvalidFormat)
+
+  test "Parse static sharding pub-sub topic string - Invalid string: each truncation before the shard id":
+    ## Given
+    let topic = "/waku/2/rs/16/42"
+
+    ## When
+    let shards =
+      toSeq(0 .. topic.rfind('/') + 1).mapIt(RelayShard.parse(topic[0 ..< it]))
+
+    ## Then
+    check shards.allIt(it.isErr())
 
   test "Parse pub-sub topic string - Invalid string: invalid protocol version":
     ## Given

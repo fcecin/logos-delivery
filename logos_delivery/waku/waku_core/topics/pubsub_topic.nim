@@ -42,12 +42,13 @@ const
 proc parseStaticSharding*(
     T: type RelayShard, topic: PubsubTopic
 ): ParsingResult[RelayShard] =
-  if not topic.startsWith(StaticShardingPubsubTopicPrefix):
+  const prefix = StaticShardingPubsubTopicPrefix & "/"
+  if not topic.startsWith(prefix):
     return err(
       ParsingError.invalidFormat("must start with " & StaticShardingPubsubTopicPrefix)
     )
 
-  let parts = topic[11 ..< topic.len].split("/")
+  let parts = topic[prefix.len ..< topic.len].split("/")
   if parts.len != 2:
     return err(ParsingError.invalidFormat("invalid topic structure"))
 
