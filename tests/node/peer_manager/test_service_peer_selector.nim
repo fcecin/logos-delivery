@@ -1,6 +1,6 @@
 {.used.}
 
-import std/[sequtils], results, chronos, testutils/unittests, libp2p/crypto/crypto
+import std/[sequtils, sets], results, chronos, testutils/unittests, libp2p/crypto/crypto
 import libp2p/protocols/protocol
 
 import
@@ -255,3 +255,16 @@ suite "ServicePeerSelector":
       selectMany(10, Opt.some(shard0)) == repeat(peer0.peerId, 10)
       selectMany(10, Opt.some(shard1)) == repeat(peer1.peerId, 10)
       selector.selectPeer(Opt.some(shard2)).isNone()
+
+  asyncTest "selectPeer and hasPeer skip excluded peers including the service slot":
+    let slotted = addUnconnectedPeer()
+    peerManager.addServicePeer(slotted, TestCodec)
+    let discovered = await addServer(connected = true)
+    let exclSlot = toHashSet([slotted.peerId])
+    let exclAll = toHashSet([slotted.peerId, discovered.peerId])
+    check:
+      selector.hasPeer(exclude = exclSlot)
+      not selector.hasPeer(exclude = exclAll)
+      selector.selectPeer().get().peerId == slotted.peerId
+      selector.selectPeer(exclude = exclSlot).get().peerId == discovered.peerId
+      selector.selectPeer(exclude = exclAll).isNone()

@@ -1,6 +1,7 @@
 {.push raises: [].}
 
-import std/[algorithm, sequtils, tables], chronicles, chronos, results, libp2p/peerid
+import
+  std/[algorithm, sequtils, sets, tables], chronicles, chronos, results, libp2p/peerid
 import ../../waku_core, ./peer_manager
 
 logScope:
@@ -204,27 +205,39 @@ proc rankPeers(
   return ranked
 
 proc hasPeer*(
-    self: ServicePeerSelector, shard: Opt[PubsubTopic] = Opt.none(PubsubTopic)
+    self: ServicePeerSelector,
+    shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
+    exclude: HashSet[PeerId] = default(HashSet[PeerId]),
 ): bool =
-  ## True when at least one service peer (slot or candidate) exists for `shard`.
-  if self.peerManager.slotPeer(self.codec).isSome():
+  ## True when at least one unexcluded service peer (slot or candidate) exists
+  ## for `shard`.
+  let slotted = self.peerManager.slotPeer(self.codec)
+  if slotted.isSome() and slotted.get().peerId notin exclude:
     return true
-  return self.peerManager.selectPeers(self.codec, shard).len > 0
+  let candidates = self.peerManager.selectPeers(self.codec, shard)
+  if exclude.len == 0:
+    return candidates.len > 0
+  return candidates.anyIt(it.peerId notin exclude)
 
 proc selectPeer*(
-    self: var ServicePeerSelector, shard: Opt[PubsubTopic] = Opt.none(PubsubTopic)
+    self: var ServicePeerSelector,
+    shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
+    exclude: HashSet[PeerId] = default(HashSet[PeerId]),
 ): Opt[RemotePeerInfo] =
-  ## Returns the service slot peer when set, otherwise the highest-ranked peer
-  ## for `shard`: unfailed connected peers first (random among ties), then
-  ## alternating between failed connected peers (oldest failure first) and
-  ## not-connected peers (unfailed first, then oldest failure first).
+  ## Returns the service slot peer when set and not in `exclude`, otherwise the
+  ## highest-ranked unexcluded peer for `shard`: unfailed connected peers first
+  ## (random among ties), then alternating between failed connected peers
+  ## (oldest failure first) and not-connected peers (unfailed first, then oldest
+  ## failure first).
   let slotted = self.peerManager.slotPeer(self.codec)
-  if slotted.isSome():
+  if slotted.isSome() and slotted.get().peerId notin exclude:
     trace "Selected slotted service peer",
       peerId = shortLog(slotted.get().peerId), codec = self.codec
     return slotted
   self.deleteStaleFailures()
-  let candidates = self.peerManager.selectPeers(self.codec, shard)
+  var candidates = self.peerManager.selectPeers(self.codec, shard)
+  if exclude.len > 0:
+    candidates.keepItIf(it.peerId notin exclude)
   let ranked = self.rankPeers(candidates)
   if ranked.len > 0:
     trace "Selected ranked service peer",
