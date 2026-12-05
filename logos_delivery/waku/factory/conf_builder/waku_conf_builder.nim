@@ -105,7 +105,7 @@ type WakuConfBuilder* = object
   clusterId: Opt[uint16]
   shardingConf: Opt[ShardingConfKind]
   numShardsInCluster: Opt[uint16]
-  autoshardingShards: Opt[seq[uint16]]
+  autoshardingShards: Opt[ShardIds]
   extraListenShards: Opt[seq[uint16]]
   subscribeShards: Opt[seq[uint16]]
   protectedShards: Opt[seq[ProtectedShard]]
@@ -214,7 +214,7 @@ proc withNumShardsInCluster*(b: var WakuConfBuilder, numShardsInCluster: uint16)
   b.numShardsInCluster = Opt.some(numShardsInCluster)
 
 proc withAutoshardingShards*(b: var WakuConfBuilder, shards: seq[uint16]) =
-  b.autoshardingShards = Opt.some(shards)
+  b.autoshardingShards = Opt.some(ShardIds.init(shards))
 
 proc withExtraListenShards*(b: var WakuConfBuilder, shards: seq[uint16]) =
   b.extraListenShards = Opt.some(shards)
@@ -367,7 +367,7 @@ proc nodeKey(
 proc buildShardingConf(
     bShardingConfKind: Opt[ShardingConfKind],
     bNumShardsInCluster: Opt[uint16],
-    bAutoshardingShards: Opt[seq[uint16]],
+    bAutoshardingShards: Opt[ShardIds],
     bSubscribeShards: Opt[seq[uint16]],
 ): Result[(ShardingConf, seq[uint16]), string] =
   case bShardingConfKind.get(DefaultShardingConfKind)
@@ -382,12 +382,22 @@ proc buildShardingConf(
             "autosharding-shards must hold num-shards-in-network: (" &
               $bNumShardsInCluster.get() & ") values, got: " & $shards.len
           )
-        if shards.deduplicate().len != shards.len:
+        if shards.hasDuplicates():
           return err("autosharding-shards must not repeat a shard: " & $shards)
         ShardingConf.autoSharding(shards)
       else:
         ShardingConf.autoSharding(bNumShardsInCluster.get(DefaultNumShardsInCluster))
-    ok((shardingConf, bSubscribeShards.get(shardingConf.shards)))
+    if bSubscribeShards.isSome():
+      return ok((shardingConf, bSubscribeShards.get()))
+    # The default subscribes to all the shards. Refuse a count that the
+    # validation refuses, before the code makes the list of all the ids.
+    if shardingConf.shards.len > MaxAllowedSubscribedShard:
+      return err(
+        "too many shards: " & $shardingConf.shards.len &
+          " to subscribe to by default, the maximum supported is " &
+          $MaxAllowedSubscribedShard & ". Give the shards to subscribe to."
+      )
+    ok((shardingConf, toSeq(shardingConf.shards)))
 
 proc resolveSubscribeShards(
     shardingConf: ShardingConf,
@@ -508,13 +518,13 @@ proc applyNetworkPresetConf(builder: var WakuConfBuilder) =
   of AutoSharding:
     if builder.autoshardingShards.isSome():
       notice "autosharding-shards replaces the network preset's shards",
-        preset = networkPresetConf.shardingConf.shards,
-        used = builder.autoshardingShards.get()
+        preset = $networkPresetConf.shardingConf.shards,
+        used = $builder.autoshardingShards.get()
     elif builder.numShardsInCluster.isSome():
-      checkSetPresetValueToField(
-        builder.numShardsInCluster, networkPresetConf.shardingConf.numShards,
-        "Num Shards In Cluster overrides network conf preset",
-      )
+      let numShards = builder.numShardsInCluster.get()
+      if numShards.int != networkPresetConf.shardingConf.numShards:
+        warn "Num Shards In Cluster overrides network conf preset",
+          used = numShards, discarded = networkPresetConf.shardingConf.numShards
     else:
       builder.autoshardingShards = Opt.some(networkPresetConf.shardingConf.shards)
   of StaticSharding:
@@ -725,7 +735,7 @@ proc build*(
   let protectedShards = builder.protectedShards.get(@[])
 
   info "Sharding configuration: ",
-    shardingConf = $shardingConf, subscribeShards = $subscribeShards
+    shardingConf = $shardingConf, subscribeShards = $ShardIds.init(subscribeShards)
 
   let maxMessageSizeBytes =
     case builder.maxMessageSize.kind
