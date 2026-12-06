@@ -739,6 +739,13 @@ proc mountMix*(
   if keyRotation and mixnodes.len > 0:
     warn "Ignoring configured mix nodes: with mix key rotation, mix keys come from discovery",
       ignored = mixnodes.len
+  let proofSize =
+    if spamProtection.isSome():
+      spamProtection.get().proofSize
+    else:
+      0
+  if proofSize < 0 or proofSize > int(high(uint16)):
+    return err("Mix proof size is outside the advertised uint16 range")
   let configured =
     if keyRotation:
       newSeq[MixNodePubInfo]()
@@ -763,6 +770,7 @@ proc mountMix*(
   catchRes.isOkOr:
     return err(error.msg)
 
+  node.peerManager.mixProofSize = Opt.some(uint16(proofSize))
   if dropped > 0:
     warn "Dropped mix nodes that cannot be resolved", dropped = dropped
 
@@ -789,7 +797,7 @@ proc advertiseRecordAfter(
     error "Failed to collect this node's record; the advertised one stays",
       error = error
     return
-  let advert = assembleAdvert(parts).valueOr:
+  let advert = assembleAdvert(parts, node.peerManager.mixProofSize).valueOr:
     error "Failed to put this node's record together; the advertised one stays",
       error = error
     return
