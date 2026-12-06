@@ -95,6 +95,9 @@ type ConnectionChangeHandler* = proc(
 type PeerManager* = ref object
   brokerCtx: BrokerContext
   switch*: Switch
+  mixProofSize*: Opt[uint16]
+    ## Proof length required by the mounted Mix protocol. None means the
+    ## node has no mounted Mix protocol. Zero means Mix accepts bare packets.
   wakuMetadata*: WakuMetadata
   initialBackoffInSec*: int
   backoffFactor*: int

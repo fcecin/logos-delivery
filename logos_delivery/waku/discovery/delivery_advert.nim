@@ -15,6 +15,9 @@ import
   logos_delivery/waku/waku_enr/capabilities
 
 const
+  MixProofProfileServiceId* = "/mix/proof-size/1.0.0"
+    ## The exact proof length, encoded as a big-endian uint16. Zero means bare Sphinx.
+
   AdvertFormatVersion* = 1'u8
     ## Bumped whenever the layout changes, so a reader can refuse a payload it
     ## does not understand instead of misreading it.
@@ -115,7 +118,7 @@ func advertisedMixKey*(services: openArray[DiscoveredService]): Opt[Curve25519Ke
 func disclaimsMix*(services: openArray[DiscoveredService]): bool =
   ## Whether a record listing these services says that its peer is no mix
   ## node: its delivery payload is one this version reads and claims not both
-  ## Relay and Mix. Discovery uses evaluateMixHopEligibility for the full eligibility decision.
+  ## Relay and Mix. Discovery uses evaluateMixHopEligibility for the full decision.
   ##
   ## A record without a delivery payload, or with one this version cannot read,
   ## says nothing. Nor does a payload that claims Mix but comes without a key:
@@ -150,8 +153,16 @@ type
     else:
       discard
 
+func encodeMixProofProfile*(proofSize: uint16): DiscoveredService =
+  ## Encode `proofSize` in a `MixProofProfileServiceId` entry.
+  ## The separate entry keeps the `LogosDeliveryServiceId` payload readable
+  ## by earlier versions.
+  DiscoveredService(id: MixProofProfileServiceId, data: @(proofSize.toBytesBE()))
+
 func evaluateMixHopEligibility*(
-    services: openArray[DiscoveredService], ownClusterId: uint16
+    services: openArray[DiscoveredService],
+    ownClusterId: uint16,
+    ownProofSize = Opt.none(uint16),
 ): MixHopEligibility =
   ## Evaluate the first readable `LogosDeliveryServiceId` entry in `services`,
   ## as `advertisedServing` does. Return `Remove` if its cluster differs from
@@ -161,6 +172,10 @@ func evaluateMixHopEligibility*(
   ## `Curve25519KeySize` bytes. Return `Ignore` if the delivery entry is
   ## unreadable or a qualifying delivery entry has no usable key.
   ## `observeMixRecord` applies the result in sequence order.
+  ##
+  ## When `ownProofSize` is set, `Admit` also requires exactly one
+  ## `MixProofProfileServiceId` entry with that size. Return `Remove` if the
+  ## entry is absent, duplicated, malformed or has a different size.
   for service in services:
     if service.id != LogosDeliveryServiceId:
       continue
@@ -172,10 +187,25 @@ func evaluateMixHopEligibility*(
         not caps.supportsCapability(Capabilities.Mix):
       return MixHopEligibility(kind: Remove)
 
+    var key = Opt.none(Curve25519Key)
     for entry in services:
       if entry.id == MixProtocolID and entry.data.len == Curve25519KeySize:
-        return MixHopEligibility(kind: Admit, key: intoCurve25519Key(entry.data))
-    break
+        key = Opt.some(intoCurve25519Key(entry.data))
+        break
+    if key.isNone():
+      break
+    if ownProofSize.isSome():
+      var profileSeen = false
+      for entry in services:
+        if entry.id != MixProofProfileServiceId:
+          continue
+        if profileSeen or entry.data.len != 2 or
+            uint16.fromBytesBE(entry.data) != ownProofSize.get():
+          return MixHopEligibility(kind: Remove)
+        profileSeen = true
+      if not profileSeen:
+        return MixHopEligibility(kind: Remove)
+    return MixHopEligibility(kind: Admit, key: key.get())
   MixHopEligibility(kind: Ignore)
 
 func revokesMixKey*(eligibility: MixHopEligibility): bool =

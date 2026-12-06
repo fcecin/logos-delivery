@@ -145,7 +145,9 @@ proc admitPeers(self: ExternalServiceDiscovery, peers: seq[DiscoveredPeer]) =
       continue
     let
       info = peer.toRemotePeerInfo(self.ownClusterId)
-      eligibility = evaluateMixHopEligibility(peer.services, self.ownClusterId)
+      eligibility = evaluateMixHopEligibility(
+        peer.services, self.ownClusterId, peerManager.mixProofSize
+      )
       key = peerManager.switch.peerStore.observeMixRecord(
         peerId, peer.seqNo, eligibility, info.isOk()
       )
