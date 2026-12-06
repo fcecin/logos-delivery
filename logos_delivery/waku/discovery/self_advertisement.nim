@@ -53,7 +53,9 @@ func advertisesMix*(conf: WakuConf): bool =
   ## edge node mounts mix to send through it and is no hop for others.
   conf.mixConf.isSome() and conf.wakuFlags.supportsCapability(Capabilities.Relay)
 
-proc selfAdvertisementData*(conf: WakuConf, shards: seq[uint16]): seq[byte] =
+proc encodeDeliveryAdvert*(
+    clusterId: uint16, capabilities: CapabilitiesBitfield, shards: seq[uint16] = @[]
+): seq[byte] =
   ## The payload published alongside the advertisement: base64 of a compact
   ## binary record, at most `MaxAdvertLen` bytes on the wire.
   ##
@@ -72,10 +74,6 @@ proc selfAdvertisementData*(conf: WakuConf, shards: seq[uint16]): seq[byte] =
   ## string used to be included and is not: it is the single largest field, it
   ## is not a selection criterion, and it does not fit the budget.
   ##
-  ## The Mix bit is set only when `advertisesMix`: a reader takes this node's
-  ## mix key on the strength of it. `assembleAdvert` clears it for a record
-  ## that lists no mix key.
-  ##
   ## Base64 rather than the raw bytes, even though the plugin ABI carries
   ## `data` as a length-counted byte array and the in-process backend would
   ## take binary happily. The plugin-hosted path reaches its provider over
@@ -86,11 +84,9 @@ proc selfAdvertisementData*(conf: WakuConf, shards: seq[uint16]): seq[byte] =
   ## other, so the encoding belongs here, once, rather than on one path only.
   var raw = newSeq[byte](AdvertHeaderLen)
   raw[0] = AdvertFormatVersion
-  raw[1] = byte(conf.clusterId shr 8)
-  raw[2] = byte(conf.clusterId and 0xff)
-  raw[3] = byte(conf.wakuFlags)
-  if not conf.advertisesMix():
-    raw[3] = raw[3] and not byte(1'u8 shl ord(Capabilities.Mix))
+  raw[1] = byte(clusterId shr 8)
+  raw[2] = byte(clusterId and 0xff)
+  raw[3] = byte(capabilities)
 
   for shard in shards:
     let idx = int(shard)
@@ -105,6 +101,15 @@ proc selfAdvertisementData*(conf: WakuConf, shards: seq[uint16]): seq[byte] =
       raw[AdvertHeaderLen + byteIdx] or byte(1'u8 shl (idx mod 8))
 
   return cast[seq[byte]](base64.encode(raw))
+
+proc selfAdvertisementData*(conf: WakuConf, shards: seq[uint16]): seq[byte] =
+  ## Encode the delivery capabilities for `conf` and the current `shards`.
+  ## Clear the Mix flag when `advertisesMix` is false. `assembleAdvert`
+  ## also clears the flag if the record has no Mix key.
+  var caps = byte(conf.wakuFlags)
+  if not conf.advertisesMix():
+    caps = caps and not byte(1'u8 shl ord(Capabilities.Mix))
+  encodeDeliveryAdvert(conf.clusterId, CapabilitiesBitfield(caps), shards)
 
 type SelfAdvert* = object
   ## This node's record as it is advertised: the delivery payload, and the

@@ -9,6 +9,11 @@ type WakuPeerRecord* {.proto3.} = object
   seqNo* {.fieldNumber: 2, pint.}: uint64
   addresses* {.fieldNumber: 3, ext.}: seq[MultiAddress]
   mixKey* {.fieldNumber: 4.}: string
+  deliveryAdvert* {.fieldNumber: 5.}: seq[byte]
+    ## The `LogosDeliveryServiceId` payload with the signed cluster and capabilities.
+  mixProofProfile* {.fieldNumber: 6.}: seq[byte]
+    ## The `MixProofProfileServiceId` payload. Two zero bytes mean no proof.
+    ## An empty field means the record supplies no profile.
 
 proc payloadDomain*(T: typedesc[WakuPeerRecord]): string =
   $multiCodec("libp2p-custom-peer-record")
@@ -33,6 +38,14 @@ proc validateDecoded(record: WakuPeerRecord): ProtobufResult[void] =
   ok()
 
 protobufCodec(WakuPeerRecord, validateDecoded)
+
+proc checkValid*(signed: SignedPayload[WakuPeerRecord]): Result[void, EnvelopeError] =
+  ## Validation hook called by `SignedPayload.decode`. Check that
+  ## `signed.data.peerId` belongs to `signed.envelope.publicKey`, because
+  ## the registrar returns records signed by other peers.
+  if not signed.data.peerId.match(signed.envelope.publicKey):
+    return err(EnvelopeError.init(EnvelopeInvalidSignature, "peerId mismatch"))
+  ok()
 
 proc checkWakuPeerRecord*(
     _: WakuPeerRecord, spr: seq[byte], peerId: PeerId
