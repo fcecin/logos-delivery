@@ -124,8 +124,9 @@ proc processRecords*(
       continue
     let
       info = remotePeerInfoFrom(record, self.ownClusterId)
-      eligibility =
-        evaluateMixHopEligibility(record.discoveredServices(), self.ownClusterId)
+      eligibility = evaluateMixHopEligibility(
+        record.discoveredServices(), self.ownClusterId, self.peerManager.mixProofSize
+      )
       key = self.peerManager.switch.peerStore.observeMixRecord(
         record.peerId, record.seqNo, eligibility, info.isSome()
       )

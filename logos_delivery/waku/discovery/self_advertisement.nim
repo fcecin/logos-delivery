@@ -126,7 +126,9 @@ func mixAdvertPart*(mixKey: Curve25519Key): GetSelfAdvert =
   ## This node's current mix key, as the `/mix/1.0.0` service of the record.
   GetSelfAdvert(service: DiscoveredService(id: MixProtocolID, data: @mixKey))
 
-func assembleAdvert*(parts: openArray[GetSelfAdvert]): Result[SelfAdvert, string] =
+func assembleAdvert*(
+    parts: openArray[GetSelfAdvert], mixProofSize = Opt.none(uint16)
+): Result[SelfAdvert, string] =
   ## The record these parts make. The delivery part is the record: without it
   ## the node advertises nothing, whatever else is provided.
   ##
@@ -139,6 +141,8 @@ func assembleAdvert*(parts: openArray[GetSelfAdvert]): Result[SelfAdvert, string
   ## mounts mix: with Mix RLN, while it holds no usable Mix membership and so
   ## cannot prove a hop. The record then claims no Mix. A mix key is listed only
   ## in a record that claims Mix (`advertisesMix`).
+  ## Include the mounted Mix protocol's proof size when the advert carries
+  ## a Mix key. Zero identifies a hop that accepts packets without a proof.
   var advert = SelfAdvert()
   for part in parts:
     if part.service.id != LogosDeliveryServiceId:
@@ -168,6 +172,8 @@ func assembleAdvert*(parts: openArray[GetSelfAdvert]): Result[SelfAdvert, string
       if service.id != MixProtocolID:
         kept.add(service)
     advert.extraServices = kept
+  if claimsMix and hasMixKey and mixProofSize.isSome():
+    advert.extraServices.add(encodeMixProofProfile(mixProofSize.get()))
   return ok(advert)
 
 proc advertiseSelf*(

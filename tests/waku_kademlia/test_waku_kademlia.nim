@@ -116,6 +116,23 @@ suite "Waku Kademlia service discovery":
       check advertisedMixKey(services(MixNodeCaps, "/foo/1.0.0", validKeyBytes()))
         .isNone()
 
+    test "a mounted Mix protocol requires an exact advertised proof size":
+      let
+        localProofSize = Opt.some(301'u16)
+        advert = services(MixNodeCaps, MixProtocolID, validKeyBytes())
+        matching = encodeMixProofProfile(301)
+        bare = encodeMixProofProfile(0)
+      check:
+        evaluateMixHopEligibility(advert & @[matching], 0, localProofSize)
+          .getEligibleMixKey()
+          .isSome()
+        evaluateMixHopEligibility(advert & @[bare], 0, localProofSize).revokesMixKey()
+        evaluateMixHopEligibility(advert & @[matching], 0, Opt.some(0'u16))
+          .revokesMixKey()
+        evaluateMixHopEligibility(advert, 0, localProofSize).revokesMixKey()
+        evaluateMixHopEligibility(advert & @[matching, matching], 0, localProofSize)
+          .revokesMixKey()
+
   suite "disclaimsMix":
     proc delivery(caps: CapabilitiesBitfield): DiscoveredService =
       DiscoveredService(id: LogosDeliveryServiceId, data: deliveryPayload(caps))
