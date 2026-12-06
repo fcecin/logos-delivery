@@ -2,9 +2,9 @@
 
 import std/[os, sequtils, strutils]
 import testutils/unittests, chronos, results, metrics
-import libp2p/[crypto/crypto, peerid, multiaddress]
+import libp2p/[crypto/crypto, peerid, multiaddress, stream/connection]
 import libp2p/nameresolving/nameresolver
-import libp2p_mix, libp2p_mix/[curve25519, mix_metrics]
+import libp2p_mix, libp2p_mix/[curve25519, mix_metrics, mix_protocol, serialization]
 
 import
   logos_delivery/waku/[
@@ -44,6 +44,38 @@ proc mountTestMix(node: WakuNode) {.async.} =
 
 proc mixHealth(node: WakuNode): ProtocolHealth =
   NodeHealthMonitor.new(node).getSyncProtocolHealthInfo(WakuProtocol.MixProtocol)
+
+suite "Waku Mix - receive diagnostics":
+  asyncTest "keeps the stream open after a short hop frame":
+    let
+      node =
+        newTestWakuNode(generateSecp256k1Key(), parseIpAddress("127.0.0.1"), Port(0))
+      sender = newTestSwitch()
+      wrongSize = ["Intermediate/Exit", "WRONG_PACKET_SIZE"]
+      before = logos_delivery_mix_hop_packets_received.value()
+    mix_messages_error.inc(0, wrongSize)
+    let errorsBefore = mix_messages_error.value(wrongSize)
+    await node.mountTestMix()
+    await node.start()
+    await sender.start()
+    defer:
+      await sender.stop()
+      await node.stop()
+    let conn = await sender.dial(
+      node.switch.peerInfo.peerId, node.switch.peerInfo.addrs, MixProtocolID
+    )
+    defer:
+      await conn.close()
+    await conn.writeLp(newSeq[byte](PacketSize - 1))
+    checkUntilTimeout:
+      mix_messages_error.value(wrongSize) == errorsBefore + 1
+    await conn.writeLp(newSeq[byte](PacketSize - 2))
+    checkUntilTimeout:
+      mix_messages_error.value(wrongSize) == errorsBefore + 2
+    await conn.writeLp(newSeq[byte](PacketSize + 1))
+    checkUntilTimeout:
+      mix_messages_error.value(wrongSize) == errorsBefore + 3
+    check logos_delivery_mix_hop_packets_received.value() == before + 3
 
 suite "Waku Mix - the node's own hop":
   asyncTest "the hop follows the bound port once the node starts":

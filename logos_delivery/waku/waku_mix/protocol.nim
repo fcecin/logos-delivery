@@ -13,8 +13,10 @@ import
   libp2p_mix/multiaddr as mix_multiaddr,
   libp2p_mix/delay_strategy,
   libp2p_mix/spam_protection,
+  libp2p_mix/serialization,
   libp2p_mix/tag_manager,
   libp2p/[multiaddress, peerid, peeraddrpolicy, wire],
+  libp2p/[protocols/protocol, stream/connection, stream/lpstream],
   eth/common/keys
 from libp2p/protocols/service_discovery/types import Default_E
 
@@ -22,7 +24,8 @@ import
   logos_delivery/waku/node/peer_manager,
   logos_delivery/waku/waku_core,
   logos_delivery/waku/waku_enr,
-  logos_delivery/waku/node/peer_manager/waku_peer_store
+  logos_delivery/waku/node/peer_manager/waku_peer_store,
+  ./protocol_metrics
 
 logScope:
   topics = "waku mix"
@@ -62,6 +65,7 @@ type
   WakuMix* = ref object of MixProtocol
     peerManager*: PeerManager
     clusterId: uint16
+    wireSize: int
     ring: Opt[MixKeyRing]
     hopMissing: bool
       ## `true` when the last hop derivation found no address the encoder accepts.
@@ -76,6 +80,69 @@ type
   MixNodePubInfo* = object
     multiAddr*: string
     pubKey*: Curve25519Key
+
+type MixReceiveStream = ref object of Connection
+  ## Wrap the `Connection` used by the Mix handler. An oversized frame
+  ## raises `MaxSizeError` from `readLp` before the packet handler runs.
+  ## This wrapper counts the frame and logs the length from `msgLen`.
+  inner: Connection
+  wireSize: int
+
+method atEof(stream: MixReceiveStream): bool =
+  ## EOF hook for the Mix receive loop. Read the EOF state from `inner`.
+  stream.inner.atEof()
+
+method close(
+    stream: MixReceiveStream
+): Future[void] {.async: (raises: [], raw: true).} =
+  ## Close hook for the Mix receive loop. Close the underlying `inner` stream.
+  stream.inner.close()
+
+proc recordWrongMixSize(peerId: PeerId, got: uint64, expected: int) =
+  warn "Wrong Mix packet size", peerId, got, expected
+  mix_messages_error.inc(labelValues = ["Intermediate/Exit", "WRONG_PACKET_SIZE"])
+
+method readLp(
+    stream: MixReceiveStream, maxSize: int
+): Future[seq[byte]] {.async: (raises: [CancelledError, LPStreamError]).} =
+  ## Override of `Connection.readLp` called by `MixProtocol`'s receive loop.
+  ## Delegate framing and the size limit to `inner.readLp(maxSize)`.
+  ## If `maxSize` differs from `wireSize`, pass benchmark metadata through.
+  ##
+  ## Count packet frames in `logos_delivery_mix_hop_packets_received` before
+  ## Mix processes them. For `MaxSizeError`, count the frame from its length
+  ## prefix before the read allocates a buffer. Re-raise `MaxSizeError`
+  ## because the oversized frame's body is still unread.
+  if maxSize != stream.wireSize:
+    return await stream.inner.readLp(maxSize)
+
+  let packet =
+    try:
+      await stream.inner.readLp(maxSize)
+    except MaxSizeError as exc:
+      logos_delivery_mix_hop_packets_received.inc()
+      recordWrongMixSize(stream.peerId, exc.msgLen, maxSize)
+      raise exc
+
+  logos_delivery_mix_hop_packets_received.inc()
+  return packet
+
+method handleMixMessages*(
+    mix: WakuMix,
+    fromPeerId: PeerId,
+    receivedBytes: sink seq[byte],
+    metadataBytes: sink seq[byte],
+) {.async: (raises: [LPStreamError, CancelledError]).} =
+  ## Packet hook called by `MixProtocol` after `readLp` returns a full frame.
+  ## Drop a short `receivedBytes` before Sphinx decoding. The receive loop
+  ## can continue because `readLp` consumed the entire frame. Delegate
+  ## correctly sized frames to the base `MixProtocol.handleMixMessages`.
+  if receivedBytes.len != mix.wireSize:
+    recordWrongMixSize(fromPeerId, uint64(receivedBytes.len), mix.wireSize)
+    return
+  await procCall handleMixMessages(
+    MixProtocol(mix), fromPeerId, receivedBytes, metadataBytes
+  )
 
 const RoutableMixTransport = mapOr(
   TCP_IP4,
@@ -303,6 +370,9 @@ proc new*(
   var m = WakuMix(
     peerManager: peermgr,
     clusterId: clusterId,
+    wireSize:
+      PacketSize + (if spamProtection.isSome(): spamProtection.get().proofSize
+      else: 0),
     ring: ring,
     hopAddressPolicy: hopAddressPolicy,
   )
@@ -321,6 +391,16 @@ proc new*(
     hopAddressPolicy = hopAddressPolicy,
     keyRing = ring,
   )
+
+  let
+    readMix = LPProtocol(m).handler
+    wireSize = m.wireSize
+  LPProtocol(m).handler = proc(
+      conn: Connection, proto: string
+  ) {.async: (raises: [CancelledError]).} =
+    await readMix(
+      MixReceiveStream(inner: conn, peerId: conn.peerId, wireSize: wireSize), proto
+    )
 
   processBootNodes(bootnodes, peermgr, m)
 
