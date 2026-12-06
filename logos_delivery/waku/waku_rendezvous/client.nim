@@ -6,12 +6,15 @@ import
   chronos,
   chronicles,
   libp2p/protocols/rendezvous,
+  libp2p_mix/mix_protocol,
   libp2p/crypto/curve25519,
   libp2p/switch
 
 import metrics except collect
 
 import
+  logos_delivery/waku/discovery/delivery_advert,
+  logos_delivery/waku/discovery/peer_discovery_interface,
   logos_delivery/waku/node/peer_manager,
   logos_delivery/waku/waku_core/peers,
   logos_delivery/waku/waku_core/codecs,
@@ -74,9 +77,34 @@ proc requestAll*(
       logos_delivery_rendezvous_peer_found.inc()
     if record.peerId == self.switch.peerInfo.peerId:
       continue
-    # Rendezvous carries addresses and a bare key. Only a delivery
-    # advertisement can establish eligibility for a discovered hop.
-    self.peerManager.addPeer(RemotePeerInfo.init(record.peerId, record.addresses))
+    # Nodes that use Rendezvous alone need it to supply Mix hops. A
+    # registration in `computeMixNamespace` tells us where the registrar
+    # filed it. The signed `deliveryAdvert` and `mixProofProfile` tell us
+    # whether the peer can join our Mix pool.
+    #
+    # Build the `services` entries so `evaluateMixHopEligibility` applies
+    # the same checks as on Kademlia records. A legacy record with only
+    # `mixKey` still supplies addresses. Its Mix decision is `Ignore`.
+    var services =
+      @[DiscoveredService(id: LogosDeliveryServiceId, data: record.deliveryAdvert)]
+    let key = mixPubKeyFromHex(record.mixKey)
+    if key.isSome():
+      services.add(DiscoveredService(id: MixProtocolID, data: @(key.get())))
+    if record.mixProofProfile.len > 0:
+      services.add(
+        DiscoveredService(id: MixProofProfileServiceId, data: record.mixProofProfile)
+      )
+
+    let
+      eligibility = evaluateMixHopEligibility(
+        services, self.clusterId, self.peerManager.mixProofSize
+      )
+      localRecord = advertisedServing(services, self.clusterId).isOk()
+    discard self.switch.peerStore.observeMixRecord(
+      record.peerId, record.seqNo, eligibility, localRecord
+    )
+    if localRecord:
+      self.peerManager.addPeer(RemotePeerInfo.init(record.peerId, record.addresses))
 
   trace "Waku rendezvous client request finished"
 

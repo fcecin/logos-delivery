@@ -7,13 +7,17 @@ import
   testutils/unittests,
   libp2p/builders,
   libp2p/crypto/curve25519,
-  libp2p/protocols/rendezvous
+  libp2p/protocols/rendezvous,
+  libp2p/signed_envelope,
+  libp2p_mix/pool
+from libp2p_mix/curve25519 import generateKeyPair
 
 import
   logos_delivery/waku/waku_core/peers,
   logos_delivery/waku/waku_core/codecs,
   logos_delivery/waku/waku_core,
   logos_delivery/waku/node/waku_node,
+  logos_delivery/waku/node/waku_node/relay,
   logos_delivery/waku/node/peer_manager/peer_manager,
   logos_delivery/waku/waku_rendezvous/protocol,
   logos_delivery/waku/waku_rendezvous/common,
@@ -99,13 +103,36 @@ suite "WakuPeerRecord codec":
       res.isOk()
       res.get().mixKey == ""
 
+  test "a signed record must identify its signer":
+    let
+      key = generateSecp256k1Key()
+      address = MultiAddress.init("/ip4/127.0.0.1/tcp/60000").get()
+      record = WakuPeerRecord.init(
+        PeerId.init(generateSecp256k1Key()).get(), addresses = @[address], mixKey = ""
+      )
+      signed = SignedPayload[WakuPeerRecord].init(key, record).get()
+    check SignedPayload[WakuPeerRecord].decode(signed.encode()).isErr()
+
 procSuite "Waku Rendezvous":
-  asyncTest "Simple remote test":
+  asyncTest "learns a compatible Mix hop through a registrar":
     let
       clusterId = 10.uint16
       node1 = newTestWakuNode(generateSecp256k1Key(), clusterId = clusterId)
       node2 = newTestWakuNode(generateSecp256k1Key(), clusterId = clusterId)
       node3 = newTestWakuNode(generateSecp256k1Key(), clusterId = clusterId)
+
+    let mixKey = generateKeyPair().expect("Mix key pair")
+    require (
+      await node1.mountMix(clusterId, mixKey.privateKey, @[], allowAllAddresses = true)
+    ).isOk()
+    require (await node1.mountRelay()).isOk()
+    let clientMixKey = generateKeyPair().expect("client Mix key pair")
+    require (
+      await node3.mountMix(
+        clusterId, clientMixKey.privateKey, @[], allowAllAddresses = true
+      )
+    ).isOk()
+    await node3.mountRendezvousClient(clusterId)
 
     await allFutures(
       [
@@ -115,6 +142,8 @@ procSuite "Waku Rendezvous":
       ]
     )
     await allFutures([node1.start(), node2.start(), node3.start()])
+    defer:
+      await allFutures([node1.stop(), node2.stop(), node3.stop()])
 
     let peerInfo1 = node1.switch.peerInfo.toRemotePeerInfo()
     let peerInfo2 = node2.switch.peerInfo.toRemotePeerInfo()
@@ -147,7 +176,19 @@ procSuite "Waku Rendezvous":
     check:
       records.len == 1
       records[0].peerId == peerInfo1.peerId
-      #records[0].mixKey == node1.mixPubKeyHex().get("")
+      records[0].mixKey == node1.mixPubKeyHex().get()
+      records[0].mixProofProfile == @[0'u8, 0'u8]
+
+    node3.peerManager.mixProofSize = Opt.some(301'u16)
+    require (await node3.wakuRendezvousClient.requestAll()).isOk()
+    check peerInfo1.peerId notin node3.switch.peerStore[MixPubKeyBook]
+
+    node3.peerManager.mixProofSize = Opt.some(0'u16)
+    # Use a fresh client to request the same advert without a discovery cookie.
+    let client =
+      WakuRendezVousClient.new(node3.switch, node3.peerManager, clusterId).get()
+    require (await client.requestAll()).isOk()
+    check node3.switch.peerStore[MixPubKeyBook][peerInfo1.peerId] == mixKey.publicKey
 
   asyncTest "Rendezvous advertises configured shards before relay is active":
     ## Given: A node with configured shards but no relay subscriptions yet
