@@ -353,12 +353,44 @@ suite "Waku Kademlia service discovery":
         wk.processRecords(@[buildExtendedPeerRecord(pid, @[testAddr(61600)])], "test")
       check wk.protocol.switch.peerStore.storedMixKey(pid).isSome()
 
-    test "a peer learned another way keeps the stored key":
+    test "a foreign-cluster advert revokes only older mix eligibility":
       let
-        peerStore = PeerStore.new(nil, capacity = 50)
         pid = randomPeerId()
-      peerStore.addPeer(remotePeerInfoFrom(mixNodeRecord(pid), 0).get())
+        wk = kad_utils.newTestKademlia(newTestSwitch())
+        peerStore = wk.protocol.switch.peerStore
+        foreign = ServiceInfo(
+          id: LogosDeliveryServiceId,
+          data: Opt.some(
+            cast[seq[byte]](base64.encode(
+              @[AdvertFormatVersion, 0'u8, 1'u8, byte(MixNodeCaps)]
+            ))
+          ),
+        )
+      var localRecord = mixNodeRecord(pid)
+      localRecord.seqNo = 10
+      var foreignRecord = buildExtendedPeerRecord(pid, @[testAddr(61600)], @[foreign])
+      foreignRecord.seqNo = 9
 
+      discard wk.processRecords(@[localRecord], "test")
+      check wk.processRecords(@[foreignRecord], "test").len == 0
+      check peerStore.storedMixKey(pid).isSome()
+
+      foreignRecord.seqNo = 11
+      check wk.processRecords(@[foreignRecord], "test").len == 0
+      discard wk.processRecords(@[localRecord], "test")
+      check peerStore.storedMixKey(pid).isNone()
+      check peerStore.peerExists(pid)
+
+    test "ordinary peer updates cannot write the mix key":
+      let
+        pid = randomPeerId()
+        wk = kad_utils.newTestKademlia(newTestSwitch())
+        peerStore = wk.protocol.switch.peerStore
+        record = mixNodeRecord(pid)
+      peerStore.addPeer(remotePeerInfoFrom(record, 0).get())
+      check peerStore.storedMixKey(pid).isNone()
+
+      discard wk.processRecords(@[record], "test")
       peerStore.addPeer(
         RemotePeerInfo.init(
           pid, @[testAddr(61600)], protocols = @[LogosDeliveryServiceId]

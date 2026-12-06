@@ -21,7 +21,7 @@ import
     waku_mix,
     waku_mix/protocol_metrics,
   ],
-  ../testlib/[wakucore, wakunode, testasync]
+  ../testlib/[mix_peers, wakucore, wakunode, testasync]
 
 ## Mix's own hop closes every reply path this node asks for. On every address
 ## commit the node sets it to the first address mix can encode: a direct address
@@ -350,7 +350,7 @@ suite "Waku Mix - pool size":
     ## The pool reads the peer store.
     let peerId = PeerId.init(generateSecp256k1Key()).tryGet()
     let mixKeys = generateKeyPair().expect("mix key pair")
-    node.peerManager.addPeer(
+    node.peerManager.addTestMixPeer(
       RemotePeerInfo.init(
         peerId,
         @[MultiAddress.init(address).tryGet()],
@@ -540,7 +540,7 @@ suite "Waku Mix - hop address policy":
     ## Stores a mix key and its address in the peer store, as discovery does.
     let peerId = PeerId.init(generateSecp256k1Key()).tryGet()
     let mixKeys = generateKeyPair().expect("mix key pair")
-    node.peerManager.addPeer(
+    node.peerManager.addTestMixPeer(
       RemotePeerInfo.init(
         peerId,
         @[MultiAddress.init(address).tryGet()],

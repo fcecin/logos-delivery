@@ -96,7 +96,8 @@ proc remotePeerInfoFrom*(
     return Opt.none(RemotePeerInfo)
   let protocols = deduplicate(record.services.mapIt(it.id) & codecs)
 
-  let mixPubKey = advertisedMixKey(record.discoveredServices())
+  let mixPubKey = evaluateMixHopEligibility(record.discoveredServices(), ownClusterId)
+    .getEligibleMixKey()
   if mixPubKey.isSome():
     trace "Successfully extracted mix pub key",
       peerId = record.peerId, keyHex = byteutils.toHex(mixPubKey.get())
@@ -115,23 +116,24 @@ proc remotePeerInfoFrom*(
 proc processRecords*(
     self: WakuKademlia, records: seq[ExtendedPeerRecord], source: string
 ): seq[RemotePeerInfo] =
+  ## Call `observeMixRecord` before `addPeer`. A foreign-cluster record can
+  ## revoke an older key even when `remotePeerInfoFrom` returns `None`.
   var discovered: seq[RemotePeerInfo]
   for record in records:
-    let peerInfo = remotePeerInfoFrom(record, self.ownClusterId).valueOr:
+    if record.peerId == self.peerManager.switch.peerInfo.peerId:
+      continue
+    let
+      info = remotePeerInfoFrom(record, self.ownClusterId)
+      eligibility =
+        evaluateMixHopEligibility(record.discoveredServices(), self.ownClusterId)
+      key = self.peerManager.switch.peerStore.observeMixRecord(
+        record.peerId, record.seqNo, eligibility, info.isSome()
+      )
+    let peerInfo = info.valueOr:
       continue
 
-    # An older record than the one that last told this peer's mix key neither
-    # sets nor removes it.
-    let disclaims = disclaimsMix(record.discoveredServices())
-    let admitted =
-      (peerInfo.mixPubKey.isSome() or disclaims) and
-      self.peerManager.switch.peerStore.admitMixRecord(peerInfo.peerId, record.seqNo)
-    if not admitted:
-      reset(peerInfo.mixPubKey)
-
+    peerInfo.mixPubKey = key
     self.peerManager.addPeer(peerInfo, PeerOrigin.Kademlia)
-    if admitted and disclaims:
-      self.peerManager.switch.peerStore.removeMixPubKey(peerInfo.peerId)
 
     debug "Peer added via service discovery",
       source,
