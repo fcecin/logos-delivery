@@ -4,11 +4,18 @@ import results, libp2p/crypto/crypto
 {.push raises: [].}
 
 import
-  chronicles, chronos, libp2p/protocols/protocol, stew/byteutils, brokers/broker_context
+  std/sets,
+  chronicles,
+  chronos,
+  libp2p/peerid,
+  libp2p/protocols/protocol,
+  stew/byteutils,
+  brokers/broker_context
 
 import
   logos_delivery/waku/[
     node/peer_manager,
+    node/peer_manager/service_peer_selector,
     waku_core,
     waku_core/rpc_exchange,
     api/events/filter_subscribe_events,
@@ -34,6 +41,7 @@ type WakuFilterClient* = ref object of LPProtocol
   filterRequestTimeout*: Duration = FilterRequestTimeout
     ## Mutable for tests; callers can also override the total dial + RPC budget
     ## per call via `timeout`.
+  selector: ServicePeerSelector
 
 func generateRequestId(rng: crypto.Rng): string =
   var bytes: array[10, byte]
@@ -68,7 +76,7 @@ proc mapExchangeError(peerId: PeerId, error: RpcExchangeError): FilterSubscribeR
       return err(FilterSubscribeError.serviceUnavailable(desc))
     return err(FilterSubscribeError.badResponse(desc))
 
-proc sendSubscribeRequest(
+proc sendSubscribeRequestImpl(
     wfc: WakuFilterClient,
     servicePeer: RemotePeerInfo,
     filterSubscribeRequest: FilterSubscribeRequest,
@@ -158,6 +166,70 @@ proc sendSubscribeRequest(
     return err(FilterSubscribeError.parse(response.statusCode, cause = cause))
 
   return ok()
+
+func isClientError(kind: FilterSubscribeErrorKind): bool =
+  ## Errors caused by the request or missing subscription rather than the
+  ## service peer's health. These must not demote a healthy connected peer.
+  return
+    kind in {FilterSubscribeErrorKind.BAD_REQUEST, FilterSubscribeErrorKind.NOT_FOUND}
+
+proc sendSubscribeRequest(
+    wfc: WakuFilterClient,
+    servicePeer: RemotePeerInfo,
+    filterSubscribeRequest: FilterSubscribeRequest,
+    timeout: Opt[Duration] = Opt.none(Duration),
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
+  # Already-expired caller budget fails before dialing and must not demote the peer.
+  if timeout.isSome() and timeout.get() <= ZeroDuration:
+    return
+      await wfc.sendSubscribeRequestImpl(servicePeer, filterSubscribeRequest, timeout)
+
+  # Only SUBSCRIBE and SUBSCRIBER_PING measure whether a peer can serve filter
+  # traffic; best-effort UNSUBSCRIBE / UNSUBSCRIBE_ALL must neither clear nor
+  # write peer health or fallback turn-taking state.
+  let isSubscribe =
+    filterSubscribeRequest.filterSubscribeType == FilterSubscribeType.SUBSCRIBE
+  let tracksHealth =
+    isSubscribe or
+    filterSubscribeRequest.filterSubscribeType == FilterSubscribeType.SUBSCRIBER_PING
+  if not tracksHealth:
+    return
+      await wfc.sendSubscribeRequestImpl(servicePeer, filterSubscribeRequest, timeout)
+
+  let mark = wfc.selector.recordAttemptStart(servicePeer.peerId)
+  let res =
+    await wfc.sendSubscribeRequestImpl(servicePeer, filterSubscribeRequest, timeout)
+  let outcome =
+    if res.isOk():
+      # A successful ping only proves an existing subscription is alive, not that
+      # the peer can accept new SUBSCRIBE requests (e.g. max criteria on another shard).
+      if isSubscribe: AttemptOutcome.Succeeded else: AttemptOutcome.Neutral
+    elif isClientError(res.error.kind):
+      AttemptOutcome.Neutral
+    else:
+      AttemptOutcome.Failed
+  wfc.selector.recordAttemptOutcome(mark, outcome)
+  return res
+
+proc selectPeers*(
+    wfc: WakuFilterClient,
+    shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
+    exclude: HashSet[PeerId] = default(HashSet[PeerId]),
+    prefer: HashSet[PeerId] = default(HashSet[PeerId]),
+): seq[RemotePeerInfo] =
+  ## Selects filter service peers for `shard`, excluding `exclude` and
+  ## prioritizing `prefer` among unfailed connected peers. Does not prepend the
+  ## service slot peer. See `ServicePeerSelector.selectPeers`.
+  return wfc.selector.selectPeers(shard, exclude, prefer)
+
+proc selectPeer*(
+    wfc: WakuFilterClient,
+    shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
+    exclude: HashSet[PeerId] = default(HashSet[PeerId]),
+): Opt[RemotePeerInfo] =
+  ## Selects the filter peer for the next request, skipping `exclude`.
+  ## See `ServicePeerSelector.selectPeer`.
+  return wfc.selector.selectPeer(shard, exclude)
 
 proc ping*(
     wfc: WakuFilterClient, servicePeer: RemotePeerInfo, timeout = chronos.seconds(0)
@@ -275,7 +347,11 @@ proc initProtocolHandler(wfc: WakuFilterClient) =
 proc new*(T: type WakuFilterClient, peerManager: PeerManager, rng: crypto.Rng): T =
   let brokerCtx = globalBrokerContext()
   let wfc = WakuFilterClient(
-    brokerCtx: brokerCtx, rng: rng, peerManager: peerManager, pushHandlers: @[]
+    brokerCtx: brokerCtx,
+    rng: rng,
+    peerManager: peerManager,
+    pushHandlers: @[],
+    selector: ServicePeerSelector.init(peerManager, WakuFilterSubscribeCodec),
   )
   wfc.initProtocolHandler()
   return wfc

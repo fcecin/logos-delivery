@@ -14,7 +14,6 @@ import
 import
   logos_delivery/waku/waku_core,
   logos_delivery/waku/waku_node,
-  logos_delivery/waku/node/peer_manager,
   logos_delivery/waku/waku_filter_v2,
   logos_delivery/waku/waku_filter_v2/client as filter_protocol_client,
   logos_delivery/waku/waku_filter_v2/common as filter_protocol_type,
@@ -163,6 +162,9 @@ const NoPeerNoDiscoError = FilterSubscribeError.serviceUnavailable(
 const NoPeerNoneFoundError =
   FilterSubscribeError.serviceUnavailable("No suitable service peer & none discovered")
 
+const FilterClientNotMountedError =
+  FilterSubscribeError.serviceUnavailable("Filter client is not mounted")
+
 proc filterPostPutSubscriptionRequestHandler(
     node: WakuNode,
     contentBody: Option[ContentBody],
@@ -179,7 +181,10 @@ proc filterPostPutSubscriptionRequestHandler(
       FilterSubscribeError.badRequest(fmt("Failed to decode request: {error}")),
     )
 
-  let peer = node.peerManager.selectPeer(WakuFilterSubscribeCodec).valueOr:
+  if node.wakuFilterClient.isNil():
+    return makeRestResponse(req.requestId, FilterClientNotMountedError)
+
+  let peer = node.wakuFilterClient.selectPeer().valueOr:
     let handler = discHandler.valueOr:
       return makeRestResponse(req.requestId, NoPeerNoDiscoError)
 
@@ -254,7 +259,10 @@ proc installFilterDeleteSubscriptionsHandler(
         FilterSubscribeError.badRequest(fmt("Failed to decode request: {error}")),
       )
 
-    let peer = node.peerManager.selectPeer(WakuFilterSubscribeCodec).valueOr:
+    if node.wakuFilterClient.isNil():
+      return makeRestResponse(req.requestId, FilterClientNotMountedError)
+
+    let peer = node.wakuFilterClient.selectPeer().valueOr:
       let handler = discHandler.valueOr:
         return makeRestResponse(req.requestId, NoPeerNoDiscoError)
 
@@ -298,7 +306,10 @@ proc installFilterDeleteAllSubscriptionsHandler(
         FilterSubscribeError.badRequest(fmt("Failed to decode request: {error}")),
       )
 
-    let peer = node.peerManager.selectPeer(WakuFilterSubscribeCodec).valueOr:
+    if node.wakuFilterClient.isNil():
+      return makeRestResponse(req.requestId, FilterClientNotMountedError)
+
+    let peer = node.wakuFilterClient.selectPeer().valueOr:
       let handler = discHandler.valueOr:
         return makeRestResponse(req.requestId, NoPeerNoDiscoError)
 
@@ -329,7 +340,10 @@ proc installFilterPingSubscriberHandler(
     ## Checks if a node has valid subscription or not.
     debug "get", ROUTE_FILTER_SUBSCRIBER_PING, requestId
 
-    let peer = node.peerManager.selectPeer(WakuFilterSubscribeCodec).valueOr:
+    if node.wakuFilterClient.isNil():
+      return makeRestResponse(requestId.get(), FilterClientNotMountedError)
+
+    let peer = node.wakuFilterClient.selectPeer().valueOr:
       let handler = discHandler.valueOr:
         return makeRestResponse(requestId.get(), NoPeerNoDiscoError)
 

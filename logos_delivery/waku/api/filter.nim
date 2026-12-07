@@ -10,7 +10,6 @@ import
     waku_core/subscription/push_handler,
     node/waku_node,
     node/waku_node/filter,
-    node/peer_manager,
     waku_filter_v2/client,
     waku_filter_v2/common,
   ]
@@ -30,7 +29,7 @@ proc filterSubscribe*(
 
   self.node.wakuFilterClient.registerPushHandler(pushHandler)
 
-  let peer = self.node.peerManager.selectPeer(WakuFilterSubscribeCodec).valueOr:
+  let peer = self.node.wakuFilterClient.selectPeer().valueOr:
     return err("could not find peer with WakuFilterSubscribeCodec when subscribing")
 
   (
@@ -49,7 +48,7 @@ proc filterUnsubscribe*(
   if self.node.wakuFilterClient.isNil():
     return err("wakuFilterClient is not mounted")
 
-  let peer = self.node.peerManager.selectPeer(WakuFilterSubscribeCodec).valueOr:
+  let peer = self.node.wakuFilterClient.selectPeer().valueOr:
     return err("could not find peer with WakuFilterSubscribeCodec when unsubscribing")
 
   (
@@ -68,7 +67,7 @@ proc filterUnsubscribeAll*(
   if self.node.wakuFilterClient.isNil():
     return err("wakuFilterClient is not mounted")
 
-  let peer = self.node.peerManager.selectPeer(WakuFilterSubscribeCodec).valueOr:
+  let peer = self.node.wakuFilterClient.selectPeer().valueOr:
     return
       err("could not find peer with WakuFilterSubscribeCodec when unsubscribing all")
 

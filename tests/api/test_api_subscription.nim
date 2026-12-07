@@ -2,7 +2,8 @@
 
 import results, std/[sequtils, net, sets, tables]
 import chronos, metrics, testutils/unittests, stew/byteutils
-import libp2p/[peerid, peerinfo, peerstore, multiaddress, crypto/crypto]
+import
+  libp2p/[peerid, peerinfo, peerstore, multiaddress, crypto/crypto, stream/connection]
 import brokers/broker_context
 import ../testlib/[wakucore, wakunode, wakunodeconf, testasync, short_intervals]
 import logos_delivery/messaging/messaging_client
@@ -24,7 +25,9 @@ import
     waku_filter_v2/rpc,
     waku_filter_v2/rpc_codec,
     waku_filter_v2/subscriptions,
+    waku_filter_v2/rpc_codec,
     waku_lightpush/common,
+    api/filter,
     api/events/peer_events,
   ]
 import tools/confutils/cli_args
@@ -1343,3 +1346,232 @@ suite "Messaging API, SubscriptionManager":
     let sm = subscriber.waku.node.subscriptionManager
     check await sm.stopEdgeFilterLoops().withTimeout(chronos.seconds(2))
     check await pingReset.wait().withTimeout(chronos.seconds(2))
+
+  asyncTest "Subscription API, edge node selects a connected filter peer before unreachable peers on its first shard":
+    let shard = PubsubTopic("/waku/2/rs/3/0")
+    let connectedNode = await newFilterServiceNode(shard)
+    defer:
+      await connectedNode.stop()
+
+    let subscriber = await setupSubscriberNode(
+      defaultTestNodeConf(messaging_conf.LogosDeliveryMode.Edge)
+    )
+    defer:
+      (await subscriber.stop()).expect("Failed to stop subscriber")
+
+    let peerStore = subscriber.waku.node.switch.peerStore
+    let connected = connectedNode.peerInfo.toRemotePeerInfo()
+    connected.protocols = @[WakuFilterSubscribeCodec]
+    peerStore.addPeer(connected)
+    peerStore.setShardInfo(connected.peerId, @[0'u16])
+    check await subscriber.waku.node.peerManager.connectPeer(connected)
+
+    for _ in 0 ..< 4:
+      let unreachable = RemotePeerInfo.init(
+        PeerId.init(generateSecp256k1Key()).tryGet(),
+        @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()],
+        protocols = @[WakuFilterSubscribeCodec],
+      )
+      peerStore.addPeer(unreachable)
+      peerStore.setShardInfo(unreachable.peerId, @[0'u16])
+
+    let sm = subscriber.waku.node.subscriptionManager
+    var firstPicks: seq[PeerId]
+    for _ in 0 ..< 20:
+      let candidates = sm.selectFilterCandidates(
+        shard, initHashSet[PeerId](), 1, Opt.none(RemotePeerInfo)
+      )
+      check candidates.len == 1
+      firstPicks.add(candidates[0].peerId)
+    check firstPicks == repeat(connected.peerId, 20)
+
+  asyncTest "Subscription API, tracked peer on another shard is not hoisted ahead of healthy peers after a failure":
+    let shard0 = PubsubTopic("/waku/2/rs/3/0")
+    let shard1 = PubsubTopic("/waku/2/rs/3/1")
+    let nodeA = await newFilterServiceNode(shard0)
+    nodeA.serveShard(shard1)
+    let nodeB = await newFilterServiceNode(shard1)
+    defer:
+      await allFutures(nodeA.stop(), nodeB.stop())
+
+    let subscriber = await setupSubscriberNode(
+      defaultTestNodeConf(messaging_conf.LogosDeliveryMode.Edge)
+    )
+    defer:
+      (await subscriber.stop()).expect("Failed to stop subscriber")
+
+    let peerStore = subscriber.waku.node.switch.peerStore
+    let peerA = nodeA.peerInfo.toRemotePeerInfo()
+    peerA.protocols = @[WakuFilterSubscribeCodec]
+    peerStore.addPeer(peerA)
+    peerStore.setShardInfo(peerA.peerId, @[0'u16, 1'u16])
+    check await subscriber.waku.node.peerManager.connectPeer(peerA)
+
+    let peerB = nodeB.peerInfo.toRemotePeerInfo()
+    peerB.protocols = @[WakuFilterSubscribeCodec]
+    peerStore.addPeer(peerB)
+    peerStore.setShardInfo(peerB.peerId, @[1'u16])
+    check await subscriber.waku.node.peerManager.connectPeer(peerB)
+
+    let sm = subscriber.waku.node.subscriptionManager
+    # Track peerA on shard0 (so peerA is in `trackedOnOther` when selecting for shard1).
+    let topic0 = ContentTopic("/waku/2/shard0/proto")
+    check subscriber.waku.node.getRelayShard(topic0) == shard0
+    (await subscriber.messagingClient.subscribe(topic0)).expect("Failed to subscribe")
+    checkUntilTimeout:
+      sm.edgeFilterPeerCount(shard0) == 1
+
+    # Before any failure, peerA is preferred on shard1 because it is tracked on shard0.
+    let beforeFail = sm.selectFilterCandidates(
+      shard1, initHashSet[PeerId](), 2, Opt.none(RemotePeerInfo)
+    )
+    check beforeFail.len == 2 and beforeFail[0].peerId == peerA.peerId
+
+    # Record a real SUBSCRIBE failure (timeout) on peerA -> shard1 picks healthy peerB first.
+    let origHandlerA = nodeA.wakuFilter.handler
+    let releaseShard1 = newAsyncEvent()
+    defer:
+      releaseShard1.fire()
+    proc silentOnShard1(
+        conn: Connection, proto: string
+    ) {.async: (raises: [CancelledError]).} =
+      try:
+        discard await conn.readLp(int(DefaultMaxSubscribeSize))
+        await releaseShard1.wait()
+      except LPStreamError:
+        discard
+
+    nodeA.wakuFilter.handler = silentOnShard1
+    subscriber.waku.node.wakuFilterClient.filterRequestTimeout =
+      chronos.milliseconds(150)
+    check (
+      await subscriber.waku.node.filterSubscribe(
+        Opt.some(shard1), @[ContentTopic("/waku/2/shard1-fail/proto")], peerA
+      )
+    ).isErr()
+    # Restore nodeA's handler and succeed on SUBSCRIBER_PING (as `edgeFilterConnectionLoop`
+    # does for shard0): ping OK must NOT clear peerA's SUBSCRIBE failure on shard1.
+    nodeA.wakuFilter.handler = origHandlerA
+    subscriber.waku.node.wakuFilterClient.filterRequestTimeout = chronos.seconds(5)
+    check (await subscriber.waku.node.wakuFilterClient.ping(peerA)).isOk()
+    for _ in 0 ..< 20:
+      let afterFail = sm.selectFilterCandidates(
+        shard1, initHashSet[PeerId](), 2, Opt.none(RemotePeerInfo)
+      )
+      check afterFail.mapIt(it.peerId) == @[peerB.peerId, peerA.peerId]
+
+  asyncTest "Waku filter API selects a connected peer over unreachable peers":
+    let shard = PubsubTopic("/waku/2/rs/3/0")
+    let connectedNode = await newFilterServiceNode(shard)
+    defer:
+      await connectedNode.stop()
+
+    let subscriber = await setupSubscriberNode(
+      defaultTestNodeConf(messaging_conf.LogosDeliveryMode.Edge)
+    )
+    defer:
+      (await subscriber.stop()).expect("Failed to stop subscriber")
+
+    let peerStore = subscriber.waku.node.switch.peerStore
+    let connected = connectedNode.peerInfo.toRemotePeerInfo()
+    connected.protocols = @[WakuFilterSubscribeCodec]
+    peerStore.addPeer(connected)
+    check await subscriber.waku.node.peerManager.connectPeer(connected)
+
+    for _ in 0 ..< 4:
+      peerStore.addPeer(
+        RemotePeerInfo.init(
+          PeerId.init(generateSecp256k1Key()).tryGet(),
+          @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()],
+          protocols = @[WakuFilterSubscribeCodec],
+        )
+      )
+
+    let dummyHandler: FilterPushHandler = proc(
+        pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[void] {.async, gcsafe, closure.} =
+      discard
+
+    # 4 iterations x 4 RPCs = 16 requests (within FilterDefaultPerPeerRateLimit
+    # of 30/min; random selection across 5 peers would fail with p = 1 - 0.2^16).
+    for i in 0 ..< 4:
+      let topic = ContentTopic("/waku/2/api-filter-" & $i & "/proto")
+      check (await subscriber.waku.filterSubscribe(shard, @[topic], dummyHandler)).isOk()
+      check (await subscriber.waku.filterUnsubscribe(shard, @[topic])).isOk()
+      check (await subscriber.waku.filterSubscribe(shard, @[topic], dummyHandler)).isOk()
+      check (await subscriber.waku.filterUnsubscribeAll()).isOk()
+
+  asyncTest "Subscription API, edge node rotates away from a silent connected filter peer to a healthy peer":
+    let shard = PubsubTopic("/waku/2/rs/3/0")
+    let subStarted = newFuture[void]("silent filter sub started")
+    let silentReset = newFuture[void]("silent filter stream reset")
+    proc silentFilterHandler(
+        conn: Connection, proto: string
+    ) {.async: (raises: [CancelledError]).} =
+      var buf: array[32, byte]
+      try:
+        discard await conn.readLp(int(DefaultMaxSubscribeSize))
+        if not subStarted.finished():
+          subStarted.complete()
+        while (await conn.readOnce(addr buf[0], buf.len)) > 0:
+          discard
+        discard await conn.readOnce(addr buf[0], buf.len)
+      except LPStreamError:
+        # QUIC surfaces a stream reset as `LPStreamError` rather than `LPStreamResetError`.
+        if not silentReset.finished():
+          silentReset.complete()
+
+    let silentNode = await newFilterServiceNode(shard)
+    silentNode.wakuFilter.handler = silentFilterHandler
+    let healthyNode = await newFilterServiceNode(shard)
+    defer:
+      await allFutures(silentNode.stop(), healthyNode.stop())
+
+    let subscriber = await setupSubscriberNode(
+      defaultTestNodeConf(messaging_conf.LogosDeliveryMode.Edge)
+    )
+    defer:
+      (await subscriber.stop()).expect("Failed to stop subscriber")
+
+    subscriber.waku.node.wakuFilterClient.filterRequestTimeout =
+      chronos.milliseconds(200)
+    let peerStore = subscriber.waku.node.switch.peerStore
+    let silentPeer = silentNode.peerInfo.toRemotePeerInfo()
+    silentPeer.protocols = @[WakuFilterSubscribeCodec]
+    peerStore.addPeer(silentPeer)
+    peerStore.setShardInfo(silentPeer.peerId, @[0'u16])
+    check await subscriber.waku.node.peerManager.connectPeer(silentPeer)
+
+    let testTopic = ContentTopic("/waku/2/filternode/proto")
+    check subscriber.waku.node.getRelayShard(testTopic) == shard
+    (await subscriber.messagingClient.subscribe(testTopic)).expect(
+      "Failed to subscribe"
+    )
+    # Ensure the first subscribe attempt lands on the silent peer, then connect the healthy peer.
+    check await subStarted.withTimeout(chronos.seconds(5))
+    let healthyPeer = healthyNode.peerInfo.toRemotePeerInfo()
+    healthyPeer.protocols = @[WakuFilterSubscribeCodec]
+    peerStore.addPeer(healthyPeer)
+    peerStore.setShardInfo(healthyPeer.peerId, @[0'u16])
+    check await subscriber.waku.node.peerManager.connectPeer(healthyPeer)
+
+    let edgePeerId = subscriber.waku.node.peerInfo.peerId
+    checkUntilTimeout:
+      edgePeerId in
+        healthyNode.wakuFilter.subscriptions.findSubscribedPeers(shard, testTopic)
+
+    # Wait for the silent peer's in-flight subscribe to time out and reset its stream.
+    check await silentReset.withTimeout(chronos.seconds(5))
+
+    let sm = subscriber.waku.node.subscriptionManager
+    checkUntilTimeout:
+      sm
+        .selectFilterCandidates(
+          shard, initHashSet[PeerId](), 2, Opt.none(RemotePeerInfo)
+        )
+        .mapIt(it.peerId) == @[healthyPeer.peerId, silentPeer.peerId]
+    for _ in 0 ..< 20:
+      let ranked = sm.selectFilterCandidates(
+        shard, initHashSet[PeerId](), 2, Opt.none(RemotePeerInfo)
+      )
+      check ranked.mapIt(it.peerId) == @[healthyPeer.peerId, silentPeer.peerId]

@@ -658,14 +658,6 @@ proc selectFilterCandidates(
 ): seq[RemotePeerInfo] =
   ## Select filter service peer candidates for a shard.
 
-  # Start with every filter server peer that can serve the shard
-  var allCandidates = self.node.peerManager.selectPeers(
-    filter_common.WakuFilterSubscribeCodec, Opt.some(shard)
-  )
-
-  # Remove all already used in this shard or being filter-subscribed for it
-  allCandidates.keepItIf(it.peerId notin exclude)
-
   # Collect peer IDs already tracked on other shards
   var trackedOnOther = initHashSet[PeerId]()
   for otherShard, otherState in self.edgeFilterSubStates.pairs:
@@ -673,12 +665,17 @@ proc selectFilterCandidates(
       for peer in otherState.peers:
         trackedOnOther.incl(peer.peerId)
 
-  # Prefer peers we already have a connection to first, preserving shuffle
-  var candidates =
-    allCandidates.filterIt(it.peerId in trackedOnOther) &
-    allCandidates.filterIt(it.peerId notin trackedOnOther)
+  # Start with every filter server peer that can serve the shard, ranked with
+  # unfailed connected peers first (preferring peers already tracked on other
+  # shards among them) and skipping peers already used or pending on it.
+  if self.node.wakuFilterClient.isNil():
+    trace "Filter client not mounted; no filter candidates", shard = shard
+    return @[]
+  var candidates = self.node.wakuFilterClient.selectPeers(
+    Opt.some(shard), exclude, prefer = trackedOnOther
+  )
 
-  # The configured filter peer comes first, as in `selectPeer`, and it is one of
+  # The configured filter peer comes first, as in `WakuFilterClient.selectPeer`, and it is one of
   # the 'needed' peers. When it is down, it keeps its place until its tries are
   # done, and then `countStaticFilterPeerFailure` wakes the loop to fill it.
   if staticPeer.isSome():

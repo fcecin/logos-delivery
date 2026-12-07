@@ -1202,3 +1202,59 @@ suite "Waku v2 Rest API - Filter V2":
     check:
       delAllFut.read().status == 503
       restFilterTest.messageCache.contentTopicCount() == 1
+
+  asyncTest "Filter REST handlers select a connected filter peer over unreachable peers":
+    # Given a REST filter client connected to one working peer alongside unreachable peers
+    let restFilterTest = await RestFilterTest.init()
+    defer:
+      await restFilterTest.shutdown()
+
+    # Drop the static service slot so selection must rank discovered peers.
+    restFilterTest.subscriberNode.peerManager.serviceSlots.del(WakuFilterSubscribeCodec)
+    let servicePeer = restFilterTest.serviceNode.peerInfo.toRemotePeerInfo()
+    servicePeer.protocols = @[WakuFilterSubscribeCodec]
+    restFilterTest.subscriberNode.switch.peerStore.addPeer(servicePeer)
+    check await restFilterTest.subscriberNode.peerManager.connectPeer(servicePeer)
+    for _ in 0 ..< 4:
+      let unreachable = RemotePeerInfo.init(
+        PeerId.init(generateSecp256k1Key()).tryGet(),
+        @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()],
+        protocols = @[WakuFilterSubscribeCodec],
+      )
+      restFilterTest.subscriberNode.switch.peerStore.addPeer(unreachable)
+
+    # When calling POST, PUT, GET ping, DELETE, and DELETE all repeatedly
+    for i in 0 ..< 4:
+      let topic = ContentTopic("/waku/2/rest-connected-" & $i & "/proto")
+      let topic2 = ContentTopic("/waku/2/rest-connected-put-" & $i & "/proto")
+      let postResp = await restFilterTest.client.filterPostSubscriptions(
+        FilterSubscribeRequest(
+          requestId: "post-" & $i,
+          contentFilters: @[topic],
+          pubsubTopic: Opt.some(DefaultPubsubTopic),
+        )
+      )
+      let putResp = await restFilterTest.client.filterPutSubscriptions(
+        FilterSubscribeRequest(
+          requestId: "put-" & $i,
+          contentFilters: @[topic2],
+          pubsubTopic: Opt.some(DefaultPubsubTopic),
+        )
+      )
+      let pingResp = await restFilterTest.client.filterSubscriberPing("ping-" & $i)
+      let delResp = await restFilterTest.client.filterDeleteSubscriptions(
+        FilterUnsubscribeRequest(
+          requestId: "del-" & $i,
+          contentFilters: @[topic],
+          pubsubTopic: Opt.some(DefaultPubsubTopic),
+        )
+      )
+      let delAllResp = await restFilterTest.client.filterDeleteAllSubscriptions(
+        FilterUnsubscribeAllRequest(requestId: "delall-" & $i)
+      )
+      check:
+        postResp.status == 200
+        putResp.status == 200
+        pingResp.status == 200
+        delResp.status == 200
+        delAllResp.status == 200

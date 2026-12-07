@@ -268,3 +268,18 @@ suite "ServicePeerSelector":
       selector.selectPeer().get().peerId == slotted.peerId
       selector.selectPeer(exclude = exclSlot).get().peerId == discovered.peerId
       selector.selectPeer(exclude = exclAll).isNone()
+
+  asyncTest "selectPeers prefer tie-breaker only prioritizes unfailed connected peers":
+    let preferred = await addServer(connected = true)
+    let healthyOther = await addServer(connected = true)
+    let disconnectedPreferred = addUnconnectedPeer()
+    let preferSet = toHashSet([preferred.peerId, disconnectedPreferred.peerId])
+
+    let beforeFail = selector.selectPeers(prefer = preferSet)
+    check beforeFail.mapIt(it.peerId) ==
+      @[preferred.peerId, healthyOther.peerId, disconnectedPreferred.peerId]
+
+    selector.recordFailure(preferred.peerId)
+    let afterFail = selector.selectPeers(prefer = preferSet)
+    check afterFail.mapIt(it.peerId) ==
+      @[healthyOther.peerId, disconnectedPreferred.peerId, preferred.peerId]
