@@ -110,17 +110,16 @@ proc convertErrorKindToHttpStatus(
   of filter_protocol_type.FilterSubscribeErrorKind.SERVICE_UNAVAILABLE:
     return Http503
 
-proc makeRestResponse(
-    requestId: string, protocolClientRes: filter_protocol_type.FilterSubscribeResult
+proc makeJsonRestResponse(
+    requestId: string,
+    httpStatus: HttpCode,
+    filterSubscriptionResponse: FilterSubscriptionResponse,
 ): RestApiResponse =
-  let filterSubscriptionResponse =
-    FilterSubscriptionResponse.convertResponse(requestId, protocolClientRes)
-
-  var httpStatus: HttpCode = Http200
-
-  if protocolClientRes.isErr():
-    httpStatus = convertErrorKindToHttpStatus(protocolClientRes.error().kind)
-      # TODO: convert status codes!
+  if httpStatus.toInt() >= 500:
+    error "Filter REST request failed",
+      requestId = requestId,
+      status = httpStatus.toInt(),
+      error = filterSubscriptionResponse.statusDesc
 
   let resp = RestApiResponse.jsonResponse(
     filterSubscriptionResponse, status = httpStatus
@@ -131,25 +130,31 @@ proc makeRestResponse(
     )
 
   return resp
+
+proc makeRestResponse(
+    requestId: string, protocolClientRes: filter_protocol_type.FilterSubscribeResult
+): RestApiResponse =
+  let filterSubscriptionResponse =
+    FilterSubscriptionResponse.convertResponse(requestId, protocolClientRes)
+  let httpStatus =
+    if protocolClientRes.isErr():
+      convertErrorKindToHttpStatus(protocolClientRes.error().kind)
+    else:
+      Http200
+  return makeJsonRestResponse(requestId, httpStatus, filterSubscriptionResponse)
 
 proc makeRestResponse(
     requestId: string, protocolClientRes: filter_protocol_type.FilterSubscribeError
 ): RestApiResponse =
   let filterSubscriptionResponse =
     FilterSubscriptionResponse.convertResponse(requestId, protocolClientRes)
-
   let httpStatus = convertErrorKindToHttpStatus(protocolClientRes.kind)
-    # TODO: convert status codes!
+  return makeJsonRestResponse(requestId, httpStatus, filterSubscriptionResponse)
 
-  let resp = RestApiResponse.jsonResponse(
-    filterSubscriptionResponse, status = httpStatus
-  ).valueOr:
-    error "An error occurred while building the json response: ", error = error
-    return RestApiResponse.internalServerError(
-      fmt("An error occurred while building the json response: {error}")
-    )
-
-  return resp
+proc makeDiscoveryInternalError(requestId: string, errMsg: string): RestApiResponse =
+  error "Filter REST discovery failed",
+    requestId = requestId, status = Http500.toInt(), error = errMsg
+  return RestApiResponse.internalServerError(errMsg)
 
 const NoPeerNoDiscoError = FilterSubscribeError.serviceUnavailable(
   "No suitable service peer & no discovery method"
@@ -179,21 +184,17 @@ proc filterPostPutSubscriptionRequestHandler(
       return makeRestResponse(req.requestId, NoPeerNoDiscoError)
 
     let peerOp = (await handler()).valueOr:
-      return RestApiResponse.internalServerError($error)
+      return makeDiscoveryInternalError(req.requestId, $error)
 
     peerOp.valueOr:
       return makeRestResponse(req.requestId, NoPeerNoneFoundError)
 
-  let subFut = node.filterSubscribe(req.pubsubTopic, req.contentFilters, peer)
-
-  if not await subFut.withTimeout(futTimeoutForSubscriptionProcessing):
-    error "Failed to subscribe to contentFilters due to timeout!"
-    return makeRestResponse(
-      req.requestId,
-      FilterSubscribeError.serviceUnavailable("Subscription request timed out"),
-    )
-
-  let subRes = subFut.read()
+  let subRes = await node.filterSubscribe(
+    req.pubsubTopic,
+    req.contentFilters,
+    peer,
+    timeout = Opt.some(futTimeoutForSubscriptionProcessing),
+  )
   if subRes.isOk():
     # Successfully subscribed to all content filters
     for cTopic in req.contentFilters:
@@ -258,23 +259,17 @@ proc installFilterDeleteSubscriptionsHandler(
         return makeRestResponse(req.requestId, NoPeerNoDiscoError)
 
       let peerOp = (await handler()).valueOr:
-        return RestApiResponse.internalServerError($error)
+        return makeDiscoveryInternalError(req.requestId, $error)
 
       peerOp.valueOr:
         return makeRestResponse(req.requestId, NoPeerNoneFoundError)
 
-    let unsubFut = node.filterUnsubscribe(req.pubsubTopic, req.contentFilters, peer)
-
-    if not await unsubFut.withTimeout(futTimeoutForSubscriptionProcessing):
-      error "Failed to unsubscribe from contentFilters due to timeout!"
-      return makeRestResponse(
-        req.requestId,
-        FilterSubscribeError.serviceUnavailable(
-          "Failed to unsubscribe from contentFilters due to timeout!"
-        ),
-      )
-
-    let unsubRes = unsubFut.read()
+    let unsubRes = await node.filterUnsubscribe(
+      req.pubsubTopic,
+      req.contentFilters,
+      peer,
+      timeout = Opt.some(futTimeoutForSubscriptionProcessing),
+    )
     if unsubRes.isOk() or unsubRes.error.kind == FilterSubscribeErrorKind.NOT_FOUND:
       # NOT_FOUND means the service holds nothing for us, so keeping the topics
       # cached would leave the client unable to ever clear them.
@@ -308,26 +303,18 @@ proc installFilterDeleteAllSubscriptionsHandler(
         return makeRestResponse(req.requestId, NoPeerNoDiscoError)
 
       let peerOp = (await handler()).valueOr:
-        return RestApiResponse.internalServerError($error)
+        return makeDiscoveryInternalError(req.requestId, $error)
 
       peerOp.valueOr:
         return makeRestResponse(req.requestId, NoPeerNoneFoundError)
 
-    let unsubFut = node.filterUnsubscribeAll(peer)
+    let unsubRes = await node.filterUnsubscribeAll(
+      peer, timeout = Opt.some(futTimeoutForSubscriptionProcessing)
+    )
+    if unsubRes.isOk() or unsubRes.error.kind == FilterSubscribeErrorKind.NOT_FOUND:
+      cache.reset()
 
-    if not await unsubFut.withTimeout(futTimeoutForSubscriptionProcessing):
-      error "Failed to unsubscribe from contentFilters due to timeout!"
-      return makeRestResponse(
-        req.requestId,
-        FilterSubscribeError.serviceUnavailable(
-          "Failed to unsubscribe from all contentFilters due to timeout!"
-        ),
-      )
-
-    cache.reset()
-
-    # Successfully unsubscribed from all requested contentTopics
-    return makeRestResponse(req.requestId, unsubFut.read())
+    return makeRestResponse(req.requestId, unsubRes)
 
 const ROUTE_FILTER_SUBSCRIBER_PING* = "/filter/v2/subscriptions/{requestId}"
 
@@ -347,20 +334,15 @@ proc installFilterPingSubscriberHandler(
         return makeRestResponse(requestId.get(), NoPeerNoDiscoError)
 
       let peerOp = (await handler()).valueOr:
-        return RestApiResponse.internalServerError($error)
+        return makeDiscoveryInternalError(requestId.get(), $error)
 
       peerOp.valueOr:
         return makeRestResponse(requestId.get(), NoPeerNoneFoundError)
 
-    let pingFutRes = node.wakuFilterClient.ping(peer)
+    let pingRes =
+      await node.wakuFilterClient.ping(peer, futTimeoutForSubscriptionProcessing)
 
-    if not await pingFutRes.withTimeout(futTimeoutForSubscriptionProcessing):
-      error "Failed to ping filter service peer due to timeout!"
-      return makeRestResponse(
-        requestId.get(), FilterSubscribeError.serviceUnavailable("Ping timed out")
-      )
-
-    return makeRestResponse(requestId.get(), pingFutRes.read())
+    return makeRestResponse(requestId.get(), pingRes)
 
 const ROUTE_FILTER_MESSAGES* = "/filter/v2/messages/{contentTopic}"
 

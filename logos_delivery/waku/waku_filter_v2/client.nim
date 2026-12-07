@@ -7,7 +7,12 @@ import
   chronicles, chronos, libp2p/protocols/protocol, stew/byteutils, brokers/broker_context
 
 import
-  logos_delivery/waku/[node/peer_manager, waku_core, api/events/filter_subscribe_events],
+  logos_delivery/waku/[
+    node/peer_manager,
+    waku_core,
+    waku_core/rpc_exchange,
+    api/events/filter_subscribe_events,
+  ],
   ./common,
   ./protocol_metrics,
   ./rpc_codec,
@@ -16,66 +21,124 @@ import
 logScope:
   topics = "waku filter client"
 
+const FilterRequestTimeout = chronos.seconds(5)
+  ## Default limit for writing a filter request and reading its reply on an
+  ## opened stream (excludes `DefaultDialTimeout`). Matches `EdgeFilterPingTimeout`
+  ## and `FilterOpTimeout` so edge subscriptions rotate promptly off silent peers.
+
 type WakuFilterClient* = ref object of LPProtocol
   brokerCtx: BrokerContext
   rng: crypto.Rng
   peerManager: PeerManager
   pushHandlers: seq[FilterPushHandler]
+  filterRequestTimeout*: Duration = FilterRequestTimeout
+    ## Mutable for tests; callers can also override the total dial + RPC budget
+    ## per call via `timeout`.
 
 func generateRequestId(rng: crypto.Rng): string =
   var bytes: array[10, byte]
   rng.generate(bytes)
   return byteutils.toHex(bytes)
 
+proc mapExchangeError(peerId: PeerId, error: RpcExchangeError): FilterSubscribeResult =
+  case error.kind
+  of RpcExchangeErrorKind.TimedOutBeforeWrite:
+    logos_delivery_filter_errors.inc(labelValues = [dialFailure])
+    debug "Filter request timed out before writing request",
+      peerId = shortLog(peerId), error = error.detail
+    return err(
+      FilterSubscribeError.serviceUnavailable(
+        "Filter request timed out before writing request"
+      )
+    )
+  of RpcExchangeErrorKind.WriteTimedOut, RpcExchangeErrorKind.WriteFailed:
+    logos_delivery_filter_errors.inc(labelValues = [writeFailure])
+    debug "Filter request failed",
+      peerId = shortLog(peerId), phase = "write_request", error = error.detail
+    let desc = "Failed to write request to peer: " & error.detail
+    if error.kind == RpcExchangeErrorKind.WriteTimedOut:
+      return err(FilterSubscribeError.serviceUnavailable(desc))
+    return err(FilterSubscribeError.badResponse(desc))
+  of RpcExchangeErrorKind.ReadTimedOut, RpcExchangeErrorKind.ReadFailed:
+    logos_delivery_filter_errors.inc(labelValues = [readFailure])
+    debug "Filter request failed",
+      peerId = shortLog(peerId), phase = "read_response", error = error.detail
+    let desc = "Failed to read response from peer: " & error.detail
+    if error.kind == RpcExchangeErrorKind.ReadTimedOut:
+      return err(FilterSubscribeError.serviceUnavailable(desc))
+    return err(FilterSubscribeError.badResponse(desc))
+
 proc sendSubscribeRequest(
     wfc: WakuFilterClient,
     servicePeer: RemotePeerInfo,
     filterSubscribeRequest: FilterSubscribeRequest,
-): Future[FilterSubscribeResult] {.async: (raises: []).} =
+    timeout: Opt[Duration] = Opt.none(Duration),
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
   trace "Sending filter subscribe request",
     peerId = servicePeer.peerId, filterSubscribeRequest
 
-  var connOpt: Opt[Connection]
-  try:
-    connOpt = await wfc.peerManager.dialPeer(servicePeer, WakuFilterSubscribeCodec)
-    if connOpt.isNone():
-      trace "Failed to dial filter service peer", servicePeer
-      logos_delivery_filter_errors.inc(labelValues = [dialFailure])
-      return err(FilterSubscribeError.peerDialFailure($servicePeer))
-  except CatchableError:
-    let errMsg = "failed to dialPeer: " & getCurrentExceptionMsg()
-    trace "failed to dialPeer", error = getCurrentExceptionMsg()
+  let budget = RpcBudget.init(timeout, wfc.filterRequestTimeout)
+  let dialTimeout = budget.remainingForDial(DefaultDialTimeout).valueOr:
+    debug "Filter request timed out before dial", peerId = shortLog(servicePeer.peerId)
     logos_delivery_filter_errors.inc(labelValues = [dialFailure])
-    return err(FilterSubscribeError.badResponse(errMsg))
+    return err(
+      FilterSubscribeError.serviceUnavailable("Filter request timed out before dial")
+    )
 
-  let connection = connOpt.get()
+  let connOpt =
+    try:
+      await wfc.peerManager.dialPeer(
+        servicePeer, WakuFilterSubscribeCodec, dialTimeout = dialTimeout
+      )
+    except CancelledError as exc:
+      raise exc
+    except CatchableError as exc:
+      trace "Failed to dial filter peer",
+        peerId = shortLog(servicePeer.peerId), error = exc.msg
+      logos_delivery_filter_errors.inc(labelValues = [dialFailure])
+      return err(FilterSubscribeError.badResponse("failed to dialPeer: " & exc.msg))
 
+  let connection = connOpt.valueOr:
+    logos_delivery_filter_errors.inc(labelValues = [dialFailure])
+    if budget.expired():
+      debug "Filter dial timed out", peerId = shortLog(servicePeer.peerId)
+      return err(
+        FilterSubscribeError.serviceUnavailable(
+          "Filter dial timed out: " & $servicePeer
+        )
+      )
+    trace "Failed to dial filter service peer", servicePeer
+    return err(FilterSubscribeError.peerDialFailure($servicePeer))
+
+  var decodedReply = false
   defer:
-    await connection.closeWithEOF()
+    await finishStream(connection, graceful = decodedReply)
 
-  try:
-    await connection.writeLP(filterSubscribeRequest.encode())
-  except CatchableError:
-    let errMsg =
-      "exception in waku_filter_v2 client writeLP: " & getCurrentExceptionMsg()
-    trace "exception in waku_filter_v2 client writeLP", error = getCurrentExceptionMsg()
-    logos_delivery_filter_errors.inc(labelValues = [writeFailure])
-    return err(FilterSubscribeError.badResponse(errMsg))
+  let rpcTimeout = budget.remainingForRpc()
+  if rpcTimeout <= ZeroDuration:
+    return mapExchangeError(
+      servicePeer.peerId,
+      RpcExchangeError(
+        kind: RpcExchangeErrorKind.TimedOutBeforeWrite,
+        detail: "budget expired before write",
+      ),
+    )
 
-  var respBuf: seq[byte]
-  try:
-    respBuf = await connection.readLp(DefaultMaxSubscribeResponseSize)
-  except CatchableError:
-    let errMsg =
-      "exception in waku_filter_v2 client readLp: " & getCurrentExceptionMsg()
-    trace "exception in waku_filter_v2 client readLp", error = getCurrentExceptionMsg()
-    logos_delivery_filter_errors.inc(labelValues = [readFailure])
-    return err(FilterSubscribeError.badResponse(errMsg))
+  let respBuf = (
+    await exchangeRpc(
+      connection,
+      filterSubscribeRequest.encode(),
+      DefaultMaxSubscribeResponseSize,
+      rpcTimeout,
+    )
+  ).valueOr:
+    return mapExchangeError(servicePeer.peerId, error)
 
   let response = FilterSubscribeResponse.decode(respBuf).valueOr:
     trace "Failed to decode filter subscribe response", servicePeer
     logos_delivery_filter_errors.inc(labelValues = [decodeRpcFailure])
     return err(FilterSubscribeError.badResponse(decodeRpcFailure))
+  decodedReply = true
 
   # DOS protection rate limit checks does not know about request id
   if response.statusCode != FilterSubscribeErrorKind.TOO_MANY_REQUESTS.uint32 and
@@ -98,27 +161,28 @@ proc sendSubscribeRequest(
 
 proc ping*(
     wfc: WakuFilterClient, servicePeer: RemotePeerInfo, timeout = chronos.seconds(0)
-): Future[FilterSubscribeResult] {.async.} =
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
+  ## Pings `servicePeer`. `timeout <= ZeroDuration` uses `wfc.filterRequestTimeout`
+  ## (kept as `Duration` for signature compatibility).
   debug "Sending ping", servicePeer = shortLog($servicePeer)
   let requestId = generateRequestId(wfc.rng)
   let filterSubscribeRequest = FilterSubscribeRequest.ping(requestId)
-
-  if timeout > chronos.seconds(0):
-    let fut = wfc.sendSubscribeRequest(servicePeer, filterSubscribeRequest)
-    if not await fut.withTimeout(timeout):
-      return err(
-        FilterSubscribeError.parse(uint32(FilterSubscribeErrorKind.PEER_DIAL_FAILURE))
-      )
-    return fut.read()
-
-  return await wfc.sendSubscribeRequest(servicePeer, filterSubscribeRequest)
+  let effectiveTimeout =
+    if timeout > ZeroDuration:
+      Opt.some(timeout)
+    else:
+      Opt.none(Duration)
+  return await wfc.sendSubscribeRequest(
+    servicePeer, filterSubscribeRequest, effectiveTimeout
+  )
 
 proc subscribe*(
     wfc: WakuFilterClient,
     servicePeer: RemotePeerInfo,
     pubsubTopic: PubsubTopic,
     contentTopics: ContentTopic | seq[ContentTopic],
-): Future[FilterSubscribeResult] {.async: (raises: []).} =
+    timeout: Opt[Duration] = Opt.none(Duration),
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
   var contentTopicSeq: seq[ContentTopic]
   when contentTopics is seq[ContentTopic]:
     contentTopicSeq = contentTopics
@@ -130,7 +194,7 @@ proc subscribe*(
     requestId = requestId, pubsubTopic = pubsubTopic, contentTopics = contentTopicSeq
   )
 
-  ?await wfc.sendSubscribeRequest(servicePeer, filterSubscribeRequest)
+  ?await wfc.sendSubscribeRequest(servicePeer, filterSubscribeRequest, timeout)
 
   OnFilterSubscribeEvent.emit(wfc.brokerCtx, pubsubTopic, contentTopicSeq)
 
@@ -141,7 +205,8 @@ proc unsubscribe*(
     servicePeer: RemotePeerInfo,
     pubsubTopic: PubsubTopic,
     contentTopics: ContentTopic | seq[ContentTopic],
-): Future[FilterSubscribeResult] {.async: (raises: []).} =
+    timeout: Opt[Duration] = Opt.none(Duration),
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
   var contentTopicSeq: seq[ContentTopic]
   when contentTopics is seq[ContentTopic]:
     contentTopicSeq = contentTopics
@@ -153,20 +218,22 @@ proc unsubscribe*(
     requestId = requestId, pubsubTopic = pubsubTopic, contentTopics = contentTopicSeq
   )
 
-  ?await wfc.sendSubscribeRequest(servicePeer, filterSubscribeRequest)
+  ?await wfc.sendSubscribeRequest(servicePeer, filterSubscribeRequest, timeout)
 
   OnFilterUnSubscribeEvent.emit(wfc.brokerCtx, pubsubTopic, contentTopicSeq)
 
   return ok()
 
 proc unsubscribeAll*(
-    wfc: WakuFilterClient, servicePeer: RemotePeerInfo
-): Future[FilterSubscribeResult] {.async: (raises: []).} =
+    wfc: WakuFilterClient,
+    servicePeer: RemotePeerInfo,
+    timeout: Opt[Duration] = Opt.none(Duration),
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
   let requestId = generateRequestId(wfc.rng)
   let filterSubscribeRequest =
     FilterSubscribeRequest.unsubscribeAll(requestId = requestId)
 
-  return await wfc.sendSubscribeRequest(servicePeer, filterSubscribeRequest)
+  return await wfc.sendSubscribeRequest(servicePeer, filterSubscribeRequest, timeout)
 
 proc registerPushHandler*(wfc: WakuFilterClient, handler: FilterPushHandler) =
   wfc.pushHandlers.add(handler)
@@ -211,4 +278,4 @@ proc new*(T: type WakuFilterClient, peerManager: PeerManager, rng: crypto.Rng): 
     brokerCtx: brokerCtx, rng: rng, peerManager: peerManager, pushHandlers: @[]
   )
   wfc.initProtocolHandler()
-  wfc
+  return wfc
