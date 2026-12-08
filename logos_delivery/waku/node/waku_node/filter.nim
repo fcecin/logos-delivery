@@ -102,7 +102,8 @@ proc filterSubscribe*(
     pubsubTopic: Opt[PubsubTopic],
     contentTopics: ContentTopic | seq[ContentTopic],
     peer: RemotePeerInfo | string,
-): Future[FilterSubscribeResult] {.async: (raises: []).} =
+    timeout: Opt[Duration] = Opt.none(Duration),
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
   ## Registers for messages that match a specific filter. Triggers the handler whenever a message is received.
   if node.wakuFilterClient.isNil():
     debug "Cannot register filter subscription to topic",
@@ -122,7 +123,7 @@ proc filterSubscribe*(
     when (contentTopics is ContentTopic):
       let contentTopics = @[contentTopics]
     let subRes = await node.wakuFilterClient.subscribe(
-      remotePeer, pubsubTopic.get(), contentTopics
+      remotePeer, pubsubTopic.get(), contentTopics, timeout
     )
     if subRes.isOk():
       debug "v2 subscribed to topic",
@@ -159,14 +160,18 @@ proc filterSubscribe*(
         debug "Registering filter subscription to content",
           shard = shard, contentTopics = topics, peer = remotePeer.peerId
         let content = topics.mapIt($it)
-        node.wakuFilterClient.subscribe(remotePeer, $shard, content)
+        node.wakuFilterClient.subscribe(remotePeer, $shard, content, timeout)
 
     var subRes: FilterSubscribeResult = FilterSubscribeResult.ok()
     try:
       let finished = await allFinished(futures)
 
       for fut in finished:
-        let res = fut.read()
+        let res =
+          try:
+            fut.read()
+          except FuturePendingError as exc:
+            raiseAssert "allFinished returned an unfinished future: " & exc.msg
 
         if res.isErr():
           debug "Failed filter subscription", error = res.error
@@ -178,12 +183,10 @@ proc filterSubscribe*(
 
         # Purpose is to update Waku Metadata
         ShardSubscribedEvent.emit(node.brokerCtx, ShardSubscribedEvent(topic: $pubsub))
-    except CatchableError:
-      let errMsg = "exception in filterSubscribe: " & getCurrentExceptionMsg()
-      debug "Exception in filterSubscribe", error = getCurrentExceptionMsg()
-      logos_delivery_node_errors.inc(labelValues = ["subscribe_filter_failure"])
-      subRes =
-        FilterSubscribeResult.err(FilterSubscribeError.serviceUnavailable(errMsg))
+    finally:
+      let running = futures.filterIt(not it.finished())
+      if running.len > 0:
+        await noCancel allFutures(running.mapIt(it.cancelAndWait()))
 
     # return the last error or ok
     return subRes
@@ -193,7 +196,8 @@ proc filterUnsubscribe*(
     pubsubTopic: Opt[PubsubTopic],
     contentTopics: ContentTopic | seq[ContentTopic],
     peer: RemotePeerInfo | string,
-): Future[FilterSubscribeResult] {.async: (raises: []).} =
+    timeout: Opt[Duration] = Opt.none(Duration),
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
   ## Unsubscribe from a content filter V2".
 
   let remotePeer = parsePeerInfo(peer).valueOr:
@@ -207,7 +211,7 @@ proc filterUnsubscribe*(
       peer = remotePeer.peerId
 
     let unsubRes = await node.wakuFilterClient.unsubscribe(
-      remotePeer, pubsubTopic.get(), contentTopics
+      remotePeer, pubsubTopic.get(), contentTopics, timeout
     )
     if unsubRes.isOk():
       debug "Unsubscribed from topic",
@@ -242,14 +246,18 @@ proc filterUnsubscribe*(
         debug "Deregistering filter subscription to content",
           shard = shard, contentTopics = topics, peer = remotePeer.peerId
         let content = topics.mapIt($it)
-        node.wakuFilterClient.unsubscribe(remotePeer, $shard, content)
+        node.wakuFilterClient.unsubscribe(remotePeer, $shard, content, timeout)
 
     var unsubRes: FilterSubscribeResult = FilterSubscribeResult.ok()
     try:
       let finished = await allFinished(futures)
 
       for fut in finished:
-        let res = fut.read()
+        let res =
+          try:
+            fut.read()
+          except FuturePendingError as exc:
+            raiseAssert "allFinished returned an unfinished future: " & exc.msg
 
         if res.isErr():
           debug "Failed filter unsubscription", error = res.error
@@ -263,19 +271,19 @@ proc filterUnsubscribe*(
         ShardUnsubscribedEvent.emit(
           node.brokerCtx, ShardUnsubscribedEvent(topic: $pubsub)
         )
-    except CatchableError:
-      let errMsg = "exception in filterUnsubscribe: " & getCurrentExceptionMsg()
-      debug "Exception in filterUnsubscribe", error = getCurrentExceptionMsg()
-      logos_delivery_node_errors.inc(labelValues = ["unsubscribe_filter_failure"])
-      unsubRes =
-        FilterSubscribeResult.err(FilterSubscribeError.serviceUnavailable(errMsg))
+    finally:
+      let running = futures.filterIt(not it.finished())
+      if running.len > 0:
+        await noCancel allFutures(running.mapIt(it.cancelAndWait()))
 
     # return the last error or ok
     return unsubRes
 
 proc filterUnsubscribeAll*(
-    node: WakuNode, peer: RemotePeerInfo | string
-): Future[FilterSubscribeResult] {.async: (raises: []).} =
+    node: WakuNode,
+    peer: RemotePeerInfo | string,
+    timeout: Opt[Duration] = Opt.none(Duration),
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
   ## Unsubscribe from a content filter V2".
 
   let remotePeer = parsePeerInfo(peer).valueOr:
@@ -284,7 +292,7 @@ proc filterUnsubscribeAll*(
 
   debug "Deregistering all filter subscription to content", peer = remotePeer.peerId
 
-  let unsubRes = await node.wakuFilterClient.unsubscribeAll(remotePeer)
+  let unsubRes = await node.wakuFilterClient.unsubscribeAll(remotePeer, timeout)
   if unsubRes.isOk():
     debug "Unsubscribed from all content-topic", peerId = remotePeer.peerId
   else:
