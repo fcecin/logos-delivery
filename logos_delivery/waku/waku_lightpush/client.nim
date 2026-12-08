@@ -7,6 +7,7 @@ import
   ../waku_core/peers,
   ../waku_core/rpc_exchange,
   ../node/peer_manager,
+  ../node/peer_manager/service_peer_selector,
   ../utils/requests,
   ../waku_core,
   ./common,
@@ -28,9 +29,24 @@ type WakuLightPushClient* = ref object
   pushRequestTimeout*: Duration = PushRequestTimeout
     ## Mutable for tests; callers can also override the total dial + RPC budget
     ## per call via `publish(..., timeout = ...)`.
+  selector: ServicePeerSelector
 
 proc new*(T: type WakuLightPushClient, peerManager: PeerManager, rng: crypto.Rng): T =
-  return WakuLightPushClient(peerManager: peerManager, rng: rng)
+  return WakuLightPushClient(
+    peerManager: peerManager,
+    rng: rng,
+    selector: ServicePeerSelector.init(peerManager, WakuLightPushCodec),
+  )
+
+func isClientError(code: LightPushStatusCode): bool =
+  ## Errors caused by the message or request rather than the service peer's
+  ## health (malformed request, oversized message, RLN proof rejection, or
+  ## duplicate message). These must not demote a healthy connected peer.
+  return
+    code in [
+      LightPushErrorCode.BAD_REQUEST, LightPushErrorCode.PAYLOAD_TOO_LARGE,
+      LightPushErrorCode.INVALID_MESSAGE,
+    ]
 
 ## Short log string for peer identifiers (overloads for convenience)
 func shortPeerId(peer: PeerId): string =
@@ -177,19 +193,50 @@ proc publish*(
     requestId: generateRequestId(wl.rng), pubsubTopic: pubSubTopic, message: message
   )
 
-  let relayPeerCount =
-    when dest is Connection:
+  when dest is Connection:
+    # A request on a connection of the caller writes no failure record, because
+    # a mix path can fail at a hop.
+    let relayPeerCount =
       ?await wl.sendPushRequest(request, dest.peerId, Opt.some(dest), timeout)
-    else:
-      ?await wl.sendPushRequest(request, dest, timeout = timeout)
+  else:
+    if timeout.isSome() and timeout.get() <= ZeroDuration:
+      # Already-expired caller budget must fail without touching the peer or
+      # demoting it in `selector`.
+      let relayPeerCount = ?await wl.sendPushRequest(request, dest, timeout = timeout)
+      return lightpushSuccessResult(relayPeerCount)
+    let peerId = when dest is RemotePeerInfo: dest.peerId else: dest
+    let mark = wl.selector.recordAttemptStart(peerId)
+    let pushed = await wl.sendPushRequest(request, dest, timeout = timeout)
+    let outcome =
+      if pushed.isOk():
+        AttemptOutcome.Succeeded
+      elif isClientError(pushed.error.code):
+        AttemptOutcome.Neutral
+      else:
+        AttemptOutcome.Failed
+    wl.selector.recordAttemptOutcome(mark, outcome)
+    let relayPeerCount = ?pushed
 
   return lightpushSuccessResult(relayPeerCount)
+
+proc hasPeer*(
+    wl: WakuLightPushClient, shard: Opt[PubsubTopic] = Opt.none(PubsubTopic)
+): bool =
+  ## True when at least one lightpush service peer is available for `shard`.
+  return wl.selector.hasPeer(shard)
+
+proc selectPeer*(
+    wl: WakuLightPushClient, shard: Opt[PubsubTopic] = Opt.none(PubsubTopic)
+): Opt[RemotePeerInfo] =
+  ## Selects the lightpush peer for the next request.
+  ## See `ServicePeerSelector.selectPeer`.
+  return wl.selector.selectPeer(shard)
 
 proc publishToAny*(
     wl: WakuLightPushClient, pubsubTopic: PubsubTopic, wakuMessage: WakuMessage
 ): Future[WakuLightPushResult] {.async, gcsafe.} =
-  # Like publish, but selects a peer automatically from the peer manager
-  let peer = wl.peerManager.selectPeer(WakuLightPushCodec).valueOr:
+  ## Like `publish`, but selects a lightpush peer automatically via `selectPeer`.
+  let peer = wl.selectPeer().valueOr:
     return lighpushErrorResult(
       LightPushErrorCode.NO_PEERS_TO_RELAY, "no suitable remote peers",
       PublishLocalErrorCode.NoServicePeer,

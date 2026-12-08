@@ -1,3 +1,3 @@
 {.used.}
 
-import ./test_peer_manager, ./peer_store/test_all
+import ./test_peer_manager, ./test_service_peer_selector, ./peer_store/test_all
