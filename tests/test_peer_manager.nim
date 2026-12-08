@@ -2491,3 +2491,42 @@ suite "Peer Manager - relay limit":
 
     await stream.close()
     await allFutures(idle.stop(), busy.stop(), node.stop(), peer.stop())
+
+suite "Peer Manager failed requests":
+  var pm {.threadvar.}: PeerManager
+
+  proc filterPeer(): RemotePeerInfo =
+    return RemotePeerInfo.init(
+      PeerId.init(generateSecp256k1Key()).tryGet(),
+      @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()],
+      protocols = @[WakuFilterSubscribeCodec],
+    )
+
+  setup:
+    pm = PeerManager.new(newTestSwitch())
+
+  test "selectPeers() returns a peer with a failed request after the other peers":
+    ## A peer that fails each request must not get the next request.
+    let failing = filterPeer()
+    pm.addPeer(failing)
+    for _ in 0 ..< 3:
+      pm.addPeer(filterPeer())
+
+    pm.recordFailedRequest(failing.peerId)
+    # The order of the other peers is random, so one selection shows nothing.
+    for _ in 0 ..< 20:
+      let selected = pm.selectPeers(WakuFilterSubscribeCodec).mapIt(it.peerId)
+      check selected.len == 4 and selected[3] == failing.peerId
+
+  test "hasFailedRequest() is true for failedRequestBackoff after a failed request":
+    ## A peer that failed a request can serve again later.
+    let peerId = filterPeer().peerId
+    # This backoff is longer than the time on the clock, to show a missing record.
+    pm.failedRequestBackoff = chronos.weeks(5000)
+    check not pm.hasFailedRequest(peerId)
+
+    pm.recordFailedRequest(peerId)
+    check pm.hasFailedRequest(peerId)
+
+    pm.failedRequestBackoff = ZeroDuration
+    check not pm.hasFailedRequest(peerId)

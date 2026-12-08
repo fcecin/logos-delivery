@@ -676,6 +676,11 @@ proc selectFilterCandidates(
       for peer in otherState.peers:
         trackedOnOther.incl(peer.peerId)
 
+  # A peer with a failed request gets no preference, so it stays after the others.
+  for peer in allCandidates:
+    if self.node.peerManager.hasFailedRequest(peer.peerId):
+      trackedOnOther.excl(peer.peerId)
+
   # Prefer peers we already have a connection to first, preserving shuffle
   var candidates =
     allCandidates.filterIt(it.peerId in trackedOnOther) &
