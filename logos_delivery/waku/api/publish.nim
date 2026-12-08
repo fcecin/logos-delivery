@@ -7,7 +7,7 @@
 ## so the messaging layer never inspects `waku.node` directly.
 {.push raises: [].}
 
-import std/tables
+import std/[sets, tables]
 import results, chronos, libp2p/crypto/rng, libp2p_mix/pool
 
 import logos_delivery/waku/waku
@@ -82,19 +82,23 @@ proc onRlnProofRejected*(self: Waku): bool =
   ## `notifyProofRejected`.
   return self.node.rlnPlugin.notifyProofRejected()
 
-proc selectLightpushPeer*(self: Waku, shard: PubsubTopic): Opt[RemotePeerInfo] =
-  ## Selects a lightpush service peer for `shard`.
+proc selectLightpushPeer*(
+    self: Waku, shard: PubsubTopic, exclude: HashSet[PeerId] = default(HashSet[PeerId])
+): Opt[RemotePeerInfo] =
+  ## Selects a lightpush service peer for `shard` that is not in `exclude`.
   let client = self.node.wakuLightpushClient
   if client.isNil():
     return Opt.none(RemotePeerInfo)
-  return client.selectPeer(Opt.some(shard))
+  return client.selectPeer(Opt.some(shard), exclude)
 
-proc lightpushPeerAvailable*(self: Waku, shard: PubsubTopic): bool =
-  ## True if a lightpush service peer is available for `shard`.
+proc lightpushPeerAvailable*(
+    self: Waku, shard: PubsubTopic, exclude: HashSet[PeerId] = default(HashSet[PeerId])
+): bool =
+  ## True if a lightpush service peer not in `exclude` is available for `shard`.
   let client = self.node.wakuLightpushClient
   if client.isNil():
     return false
-  return client.hasPeer(Opt.some(shard))
+  return client.hasPeer(Opt.some(shard), exclude)
 
 proc selectMixLightpushPeer*(self: Waku, shard: PubsubTopic): Opt[RemotePeerInfo] =
   ## Selects a lightpush service peer for `shard` that mix can route to. With
@@ -143,6 +147,29 @@ proc mixLightpushSize*(
   ## one mix message.
   return lightpush.mixLightpushSize(shard, message)
 
+proc lightpushPublishToPeer*(
+    self: Waku,
+    shard: PubsubTopic,
+    message: WakuMessage,
+    peer: RemotePeerInfo,
+    mixify: bool = false,
+    timeout: Opt[Duration] = Opt.none(Duration),
+): Future[WakuLightPushResult] {.async.} =
+  ## Publishes `message` on `shard` to `peer` through the node's lightpush flow.
+  ## With RLN mounted the flow proves `message` only if it carries no proof, so
+  ## an already-proven task reuses its nonce.
+  try:
+    return await self.node.lightpushPublish(
+      Opt.some(shard), message, Opt.some(peer), mixify, timeout = timeout
+    )
+  except CancelledError as exc:
+    # The send service cancels this attempt when it stops.
+    # It also cancels a mix attempt when the message comes back from the network.
+    # Raise the cancel again, so that no caller counts a failed attempt.
+    raise exc
+  except CatchableError as e:
+    return lightpushResultInternalError(e.msg, PublishLocalErrorCode.OtherError)
+
 proc lightpushPublishToAny*(
     self: Waku,
     shard: PubsubTopic,
@@ -150,10 +177,9 @@ proc lightpushPublishToAny*(
     mixify: bool = false,
     timeout: Opt[Duration] = Opt.none(Duration),
 ): Future[WakuLightPushResult] {.async.} =
-  ## Selects a lightpush service peer for `shard` and publishes `message`
-  ## through the node's lightpush flow. With RLN mounted the flow proves
-  ## `message` only if it carries no proof, so an already-proven task reuses its
-  ## nonce. Returns SERVICE_NOT_AVAILABLE when no peer is available.
+  ## Selects a lightpush service peer for `shard` and publishes `message` to it
+  ## via `lightpushPublishToPeer` (preserving its RLN proof-reuse behavior).
+  ## Returns `SERVICE_NOT_AVAILABLE` when no peer is available.
   let peerOpt =
     if mixify:
       self.selectMixLightpushPeer(shard)
@@ -168,14 +194,5 @@ proc lightpushPublishToAny*(
     return lightpushResultServiceUnavailable(
       "no lightpush peer available for shard", PublishLocalErrorCode.NoServicePeer
     )
-  try:
-    return await self.node.lightpushPublish(
-      Opt.some(shard), message, Opt.some(peer), mixify, timeout = timeout
-    )
-  except CancelledError as exc:
-    # The send service cancels this attempt when it stops.
-    # It also cancels a mix attempt when the message comes back from the network.
-    # Raise the cancel again, so that no caller counts a failed attempt.
-    raise exc
-  except CatchableError as e:
-    return lightpushResultInternalError(e.msg, PublishLocalErrorCode.OtherError)
+  return
+    await self.lightpushPublishToPeer(shard, message, peer, mixify, timeout = timeout)

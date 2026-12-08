@@ -1,7 +1,7 @@
 import libp2p/crypto/crypto
 {.push raises: [].}
 
-import results, chronicles, chronos, metrics, stew/byteutils
+import std/sets, results, chronicles, chronos, metrics, stew/byteutils
 import libp2p/peerid, libp2p/stream/connection
 import
   ../waku_core/peers,
@@ -220,17 +220,21 @@ proc publish*(
   return lightpushSuccessResult(relayPeerCount)
 
 proc hasPeer*(
-    wl: WakuLightPushClient, shard: Opt[PubsubTopic] = Opt.none(PubsubTopic)
+    wl: WakuLightPushClient,
+    shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
+    exclude: HashSet[PeerId] = default(HashSet[PeerId]),
 ): bool =
-  ## True when at least one lightpush service peer is available for `shard`.
-  return wl.selector.hasPeer(shard)
+  ## True when at least one unexcluded lightpush service peer is available for `shard`.
+  return wl.selector.hasPeer(shard, exclude)
 
 proc selectPeer*(
-    wl: WakuLightPushClient, shard: Opt[PubsubTopic] = Opt.none(PubsubTopic)
+    wl: WakuLightPushClient,
+    shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
+    exclude: HashSet[PeerId] = default(HashSet[PeerId]),
 ): Opt[RemotePeerInfo] =
-  ## Selects the lightpush peer for the next request.
+  ## Selects the lightpush peer for the next request, skipping `exclude`.
   ## See `ServicePeerSelector.selectPeer`.
-  return wl.selector.selectPeer(shard)
+  return wl.selector.selectPeer(shard, exclude)
 
 proc publishToAny*(
     wl: WakuLightPushClient, pubsubTopic: PubsubTopic, wakuMessage: WakuMessage
