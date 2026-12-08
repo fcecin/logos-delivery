@@ -5,6 +5,7 @@ import results, chronicles, chronos, metrics, stew/byteutils
 import libp2p/peerid, libp2p/stream/connection
 import
   ../waku_core/peers,
+  ../waku_core/rpc_exchange,
   ../node/peer_manager,
   ../utils/requests,
   ../waku_core,
@@ -16,12 +17,20 @@ import
 logScope:
   topics = "waku lightpush client"
 
+const PushRequestTimeout = chronos.seconds(5)
+  ## Default limit for writing a request and reading its reply on an opened
+  ## stream (excludes `DefaultDialTimeout`). Matches `MixReplyTimeout` and leaves
+  ## headroom for retries within `DeliveryWindow` (15 s).
+
 type WakuLightPushClient* = ref object
   rng*: crypto.Rng
   peerManager*: PeerManager
+  pushRequestTimeout*: Duration = PushRequestTimeout
+    ## Mutable for tests; callers can also override the total dial + RPC budget
+    ## per call via `publish(..., timeout = ...)`.
 
 proc new*(T: type WakuLightPushClient, peerManager: PeerManager, rng: crypto.Rng): T =
-  WakuLightPushClient(peerManager: peerManager, rng: rng)
+  return WakuLightPushClient(peerManager: peerManager, rng: rng)
 
 ## Short log string for peer identifiers (overloads for convenience)
 func shortPeerId(peer: PeerId): string =
@@ -30,42 +39,90 @@ func shortPeerId(peer: PeerId): string =
 func shortPeerId(peer: RemotePeerInfo): string =
   shortLog(peer.peerId)
 
+proc mapExchangeError(
+    peerId: string, error: RpcExchangeError, hasConn: bool
+): WakuLightPushResult =
+  case error.kind
+  of RpcExchangeErrorKind.TimedOutBeforeWrite:
+    if hasConn:
+      logos_delivery_lightpush_v3_errors.inc(labelValues = [writeFailure])
+    else:
+      logos_delivery_lightpush_v3_errors.inc(labelValues = [dialFailure])
+    debug "Lightpush request timed out before writing request",
+      peerId = peerId, error = error.detail
+    return lightpushResultServiceUnavailable(
+      "Lightpush request timed out before writing request",
+      PublishLocalErrorCode.DialFailure,
+    )
+  of RpcExchangeErrorKind.WriteTimedOut, RpcExchangeErrorKind.WriteFailed:
+    logos_delivery_lightpush_v3_errors.inc(labelValues = [writeFailure])
+    debug "Lightpush request failed",
+      peerId = peerId, phase = "write_request", error = error.detail
+    let desc = "Failed to write request to peer: " & error.detail
+    if error.kind == RpcExchangeErrorKind.WriteTimedOut:
+      return lightpushResultServiceUnavailable(
+        desc, PublishLocalErrorCode.RequestWriteFailed
+      )
+    return lightpushResultInternalError(desc, PublishLocalErrorCode.RequestWriteFailed)
+  of RpcExchangeErrorKind.ReadTimedOut, RpcExchangeErrorKind.ReadFailed:
+    logos_delivery_lightpush_v3_errors.inc(labelValues = [readFailure])
+    debug "Lightpush request failed",
+      peerId = peerId, phase = "read_response", error = error.detail
+    let desc = "Failed to read response from peer: " & error.detail
+    if error.kind == RpcExchangeErrorKind.ReadTimedOut:
+      return lightpushResultServiceUnavailable(
+        desc, PublishLocalErrorCode.ResponseReadFailed
+      )
+    return lightpushResultInternalError(desc, PublishLocalErrorCode.ResponseReadFailed)
+
 proc sendPushRequest(
     wl: WakuLightPushClient,
     req: LightPushRequest,
     peer: PeerId | RemotePeerInfo,
     conn: Opt[Connection] = Opt.none(Connection),
+    timeout: Opt[Duration] = Opt.none(Duration),
 ): Future[WakuLightPushResult] {.async.} =
+  let budget = RpcBudget.init(timeout, wl.pushRequestTimeout)
+
   let connection = conn.valueOr:
-    (await wl.peerManager.dialPeer(peer, WakuLightPushCodec)).valueOr:
+    let dialTimeout = budget.remainingForDial(DefaultDialTimeout).valueOr:
       logos_delivery_lightpush_v3_errors.inc(labelValues = [dialFailure])
+      debug "Lightpush request timed out before dial", peerId = shortPeerId(peer)
+      return lightpushResultServiceUnavailable(
+        "Lightpush request timed out before dial", PublishLocalErrorCode.DialFailure
+      )
+    (await wl.peerManager.dialPeer(peer, WakuLightPushCodec, dialTimeout = dialTimeout)).valueOr:
+      logos_delivery_lightpush_v3_errors.inc(labelValues = [dialFailure])
+      if budget.expired():
+        debug "Lightpush dial timed out", peerId = shortPeerId(peer)
+        return lightpushResultServiceUnavailable(
+          "Lightpush dial timed out: " & $peer, PublishLocalErrorCode.DialFailure
+        )
       return lighpushErrorResult(
         LightPushErrorCode.NO_PEERS_TO_RELAY,
         dialFailure & ": " & $peer & " is not accessible",
         PublishLocalErrorCode.DialFailure,
       )
 
+  var decodedReply = false
   defer:
-    await connection.closeWithEOF()
+    await finishStream(connection, graceful = decodedReply)
 
-  try:
-    await connection.writeLP(req.encode())
-  except LPStreamError:
-    debug "Failed to write request to peer", error = getCurrentExceptionMsg()
-    return lightpushResultInternalError(
-      "Failed to write request to peer: " & getCurrentExceptionMsg(),
-      PublishLocalErrorCode.RequestWriteFailed,
+  let rpcTimeout = budget.remainingForRpc()
+  if rpcTimeout <= ZeroDuration:
+    return mapExchangeError(
+      shortPeerId(peer),
+      RpcExchangeError(
+        kind: RpcExchangeErrorKind.TimedOutBeforeWrite,
+        detail: "budget expired before write",
+      ),
+      hasConn = conn.isSome(),
     )
 
-  var buffer: seq[byte]
-  try:
-    buffer = await connection.readLp(DefaultMaxPushResponseSize)
-  except LPStreamError:
-    debug "Failed to read response from peer", error = getCurrentExceptionMsg()
-    return lightpushResultInternalError(
-      "Failed to read response from peer: " & getCurrentExceptionMsg(),
-      PublishLocalErrorCode.ResponseReadFailed,
-    )
+  let buffer = (
+    await exchangeRpc(connection, req.encode(), DefaultMaxPushResponseSize, rpcTimeout)
+  ).valueOr:
+    return mapExchangeError(shortPeerId(peer), error, hasConn = conn.isSome())
 
   let response = LightpushResponse.decode(buffer).valueOr:
     debug "Failed to decode response"
@@ -73,6 +130,7 @@ proc sendPushRequest(
     return lightpushResultInternalError(
       decodeRpcFailure, PublishLocalErrorCode.ResponseDecodeFailed
     )
+  decodedReply = true
 
   # Rate-limited, oversized and undecodable requests are rejected before the
   # requestId is read, so the service answers with the placeholder id "N/A".
@@ -97,6 +155,7 @@ proc publish*(
     pubSubTopic: Opt[PubsubTopic] = Opt.none(PubsubTopic),
     wakuMessage: WakuMessage,
     dest: Connection | PeerId | RemotePeerInfo,
+    timeout: Opt[Duration] = Opt.none(Duration),
 ): Future[WakuLightPushResult] {.async, gcsafe.} =
   let message = ensureTimestampSet(wakuMessage)
 
@@ -120,9 +179,9 @@ proc publish*(
 
   let relayPeerCount =
     when dest is Connection:
-      ?await wl.sendPushRequest(request, dest.peerId, Opt.some(dest))
+      ?await wl.sendPushRequest(request, dest.peerId, Opt.some(dest), timeout)
     else:
-      ?await wl.sendPushRequest(request, dest)
+      ?await wl.sendPushRequest(request, dest, timeout = timeout)
 
   return lightpushSuccessResult(relayPeerCount)
 
