@@ -170,14 +170,17 @@ func appendOldestFirst(
     dest.add(item.peer)
 
 proc rankPeers(
-    self: ServicePeerSelector, peers: openArray[RemotePeerInfo]
+    self: ServicePeerSelector,
+    peers: openArray[RemotePeerInfo],
+    prefer: HashSet[PeerId] = default(HashSet[PeerId]),
 ): seq[RemotePeerInfo] =
   ## Orders `peers` in the sequence requests should try them:
-  ## 1. Connected peers with no failure record (preserving shuffle order).
+  ## 1. Connected peers with no failure record (peers in `prefer` first,
+  ##    preserving shuffle order within each subgroup).
   ## 2. Failed connected peers (oldest failure first) and not-connected peers
   ##    (unfailed first preserving shuffle order, then oldest failure first),
   ##    placing `nextFallback` first.
-  var connected, notConnected: seq[RemotePeerInfo]
+  var connectedPreferred, connected, notConnected: seq[RemotePeerInfo]
   var connectedFailed, notConnectedFailed: seq[FailedCandidate]
   for peer in peers:
     if not self.peerManager.switch.isConnected(peer.peerId):
@@ -189,9 +192,13 @@ proc rankPeers(
       self.failedAt.withValue(peer.peerId, failedAt):
         connectedFailed.add((peer, failedAt))
       do:
-        connected.add(peer)
+        if prefer.len > 0 and peer.peerId in prefer:
+          connectedPreferred.add(peer)
+        else:
+          connected.add(peer)
 
   var ranked = newSeqOfCap[RemotePeerInfo](peers.len)
+  ranked.add(connectedPreferred)
   ranked.add(connected)
   case self.nextFallback
   of FallbackTier.FailedConnected:
@@ -219,26 +226,42 @@ proc hasPeer*(
     return candidates.len > 0
   return candidates.anyIt(it.peerId notin exclude)
 
+proc selectPeers*(
+    self: var ServicePeerSelector,
+    shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
+    exclude: HashSet[PeerId] = default(HashSet[PeerId]),
+    prefer: HashSet[PeerId] = default(HashSet[PeerId]),
+): seq[RemotePeerInfo] =
+  ## Returns unexcluded service peers for `shard`, ordered with unfailed
+  ## connected peers first (prioritizing `prefer` among them), then alternating
+  ## between failed connected peers (oldest failure first) and not-connected
+  ## peers (unfailed first, then oldest failure first). Does not prepend the
+  ## service slot peer.
+  self.deleteStaleFailures()
+  var candidates = self.peerManager.selectPeers(self.codec, shard)
+  if exclude.len > 0:
+    candidates.keepItIf(it.peerId notin exclude)
+  let ranked = self.rankPeers(candidates, prefer)
+  if ranked.len == 0:
+    trace "No service peers available", codec = self.codec, shard = shard
+  else:
+    trace "Selected ranked service peers",
+      codec = self.codec, shard = shard, count = ranked.len
+  return ranked
+
 proc selectPeer*(
     self: var ServicePeerSelector,
     shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
     exclude: HashSet[PeerId] = default(HashSet[PeerId]),
 ): Opt[RemotePeerInfo] =
   ## Returns the service slot peer when set and not in `exclude`, otherwise the
-  ## highest-ranked unexcluded peer for `shard`: unfailed connected peers first
-  ## (random among ties), then alternating between failed connected peers
-  ## (oldest failure first) and not-connected peers (unfailed first, then oldest
-  ## failure first).
+  ## highest-ranked peer from `selectPeers(shard, exclude)`.
   let slotted = self.peerManager.slotPeer(self.codec)
   if slotted.isSome() and slotted.get().peerId notin exclude:
     trace "Selected slotted service peer",
       peerId = shortLog(slotted.get().peerId), codec = self.codec
     return slotted
-  self.deleteStaleFailures()
-  var candidates = self.peerManager.selectPeers(self.codec, shard)
-  if exclude.len > 0:
-    candidates.keepItIf(it.peerId notin exclude)
-  let ranked = self.rankPeers(candidates)
+  let ranked = self.selectPeers(shard, exclude)
   if ranked.len > 0:
     trace "Selected ranked service peer",
       peerId = shortLog(ranked[0].peerId),
