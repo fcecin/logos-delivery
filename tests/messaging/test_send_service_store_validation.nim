@@ -814,6 +814,49 @@ suite "SendService - Store validation loop":
     task.lastStoreQueryTime = Opt.some(Moment.now() - chronos.seconds(10))
     check await log.waitEvent(SendEvent.Sent, task)
 
+  asyncTest "a lightpush send goes to the connected lightpush peer":
+    ## A dial to a peer that does not answer can take most of the delivery window,
+    ## so a send must not select such a peer while a connected peer works.
+    let lightpushNode = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
+    lightpushNode.mountMetadata(TestClusterId, @[0'u16]).isOkOr:
+      raiseAssert "mountMetadata: " & error
+    proc pushHandler(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      return lightpushSuccessResult(1)
+
+    # A node that serves lightpush advertises its shard.
+    # So the client still selects this node after a connection to it.
+    lightpushNode.wakuLightPush =
+      await newTestWakuLightpushNode(lightpushNode.switch, pushHandler)
+    await lightpushNode.start()
+    defer:
+      await lightpushNode.stop()
+    waku.node.mountLightPushClient()
+    let peerStore = waku.node.switch.peerStore
+    let connected = lightpushNode.peerInfo.toRemotePeerInfo()
+    connected.protocols = @[WakuLightPushCodec]
+    peerStore.addPeer(connected)
+    peerStore.setShardInfo(connected.peerId, @[0'u16])
+    check await waku.node.peerManager.connectPeer(connected)
+    for _ in 0 ..< 3:
+      # Nothing listens at this address, so a dial to it fails at once.
+      let unreachable = RemotePeerInfo.init(
+        PeerId.init(generateSecp256k1Key()).tryGet(),
+        @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()],
+        protocols = @[WakuLightPushCodec],
+      )
+      peerStore.addPeer(unreachable)
+      peerStore.setShardInfo(unreachable.peerId, @[0'u16])
+
+    let processor = LightpushSendProcessor.new(waku, waku.brokerCtx)
+    var states: seq[DeliveryState]
+    for i in 0 ..< 8:
+      let task = newTask("to-connected-" & $i)
+      await processor.sendImpl(task)
+      states.add(task.state)
+    check states == repeat(DeliveryState.SuccessfullyPropagated, 8)
+
   asyncTest "a lightpush resend that does not answer does not stop the Store rounds":
     ## A resend waits for a lightpush peer that does not answer. A second task that
     ## the Store reports must get `Sent` in the next round, not after the resend
