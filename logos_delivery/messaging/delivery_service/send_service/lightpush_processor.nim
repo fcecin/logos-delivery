@@ -9,7 +9,7 @@ logScope:
   topics = "send service lightpush processor"
 
 const ResendTimeout = chronos.seconds(5)
-  ## Bounds one resend, as `sendPushRequest` has no timeout of its own.
+  ## Bounds one whole resend, from the dial to the reply.
 
 type LightpushSendProcessor* = ref object of BaseSendProcessor
   waku: Waku
