@@ -1,7 +1,13 @@
 {.used.}
 
 import
-  results, std/[strscans, strutils], testutils/unittests, chronos, libp2p/crypto/crypto
+  results,
+  std/[sequtils, strscans, strutils],
+  testutils/unittests,
+  chronos,
+  chronos/transports/stream,
+  libp2p/crypto/crypto,
+  libp2p/[multiaddress, wire]
 
 import
   logos_delivery/waku/[
@@ -630,3 +636,173 @@ suite "Waku Lightpush Client request timeout":
     check await conn.readStarted.withTimeout(FUTURE_TIMEOUT)
     # `join` keeps the timeout from a cancel of `cancelAndWait`, which would wait for it.
     check await publish.cancelAndWait().join().withTimeout(FUTURE_TIMEOUT)
+
+suite "Waku Lightpush Client peer selection":
+  var
+    clientSwitch {.threadvar.}: Switch
+    client {.threadvar.}: WakuLightPushClient
+    serverSwitches {.threadvar.}: seq[Switch]
+    refusing {.threadvar.}: seq[PeerId]
+      ## the servers that answer each request with an error
+
+  proc addServer(connected: bool): Future[RemotePeerInfo] {.async.} =
+    ## Starts a lightpush server and adds it to the peer store of the client.
+    let serverSwitch = newTestSwitch()
+    let serverId = serverSwitch.peerInfo.peerId
+    let handler = proc(
+        peerId: PeerId, pubsubTopic: PubsubTopic, message: WakuMessage
+    ): Future[WakuLightPushResult] {.async.} =
+      if serverId in refusing:
+        return lighpushErrorResult(
+          LightPushErrorCode.NO_PEERS_TO_RELAY, "refused", PublishLocalErrorCode.None
+        )
+      return lightpushSuccessResult(1)
+    discard await newTestWakuLightpushNode(serverSwitch, handler)
+    await serverSwitch.start()
+    serverSwitches.add(serverSwitch)
+    let server = serverSwitch.peerInfo.toRemotePeerInfo()
+    server.protocols = @[WakuLightPushCodec]
+    clientSwitch.peerStore.addPeer(server)
+    if connected:
+      check await client.peerManager.connectPeer(server)
+    return server
+
+  proc addPeerAt(address: string): RemotePeerInfo =
+    ## Adds a lightpush peer with no connection to the peer store of the client.
+    let peer = RemotePeerInfo.init(
+      PeerId.init(generateSecp256k1Key()).tryGet(),
+      @[MultiAddress.init(address).tryGet()],
+      protocols = @[WakuLightPushCodec],
+    )
+    clientSwitch.peerStore.addPeer(peer)
+    return peer
+
+  proc addUnreachablePeer(): RemotePeerInfo =
+    ## Nothing listens at the address of the peer, so a dial to it fails at once.
+    return addPeerAt("/ip4/127.0.0.1/tcp/1")
+
+  proc publishTo(peer: RemotePeerInfo): Future[WakuLightPushResult] =
+    return client.publish(Opt.some(DefaultPubsubTopic), fakeWakuMessage(), peer)
+
+  proc selectPeers(count: int): seq[PeerId] =
+    ## The peer of each of `count` selections with no request between them.
+    for _ in 0 ..< count:
+      let peer = client.selectPeer().valueOr:
+        continue
+      result.add(peer.peerId)
+
+  proc selectAndPublish(count: int): Future[seq[PeerId]] {.async.} =
+    ## The peer of each of `count` selections, with a request to each selected peer.
+    var selected: seq[PeerId]
+    for _ in 0 ..< count:
+      let peer = client.selectPeer().valueOr:
+        continue
+      selected.add(peer.peerId)
+      discard await publishTo(peer)
+    return selected
+
+  asyncSetup:
+    serverSwitches = @[]
+    refusing = @[]
+    clientSwitch = newTestSwitch()
+    client = newTestWakuLightpushClient(clientSwitch)
+    await clientSwitch.start()
+
+  asyncTeardown:
+    await allFutures(serverSwitches.mapIt(it.stop()) & @[clientSwitch.stop()])
+
+  asyncTest "selectPeer returns the service slot peer":
+    let slotted = addUnreachablePeer()
+    client.peerManager.addServicePeer(slotted, WakuLightPushCodec)
+    discard await addServer(connected = true)
+    check selectPeers(20) == repeat(slotted.peerId, 20)
+
+  asyncTest "selectPeer returns a connected peer before the peers with no connection":
+    ## A dial to a peer that does not answer takes `DefaultDialTimeout`, which is
+    ## most of the delivery window of a send.
+    let server = await addServer(connected = true)
+    for _ in 0 ..< 3:
+      discard addUnreachablePeer()
+    check selectPeers(20) == repeat(server.peerId, 20)
+
+  asyncTest "selectPeer takes turns between a failed connected peer and a peer with no connection":
+    ## A connected peer that fails each request must not get each retry, and a
+    ## peer that does not answer a dial must not get each retry.
+    let server = await addServer(connected = true)
+    refusing.add(server.peerId)
+    let unreachable = addUnreachablePeer()
+    let selected = await selectAndPublish(4)
+    check selected ==
+      @[server.peerId, unreachable.peerId, server.peerId, unreachable.peerId]
+
+  asyncTest "selectPeer returns the oldest failure first among the failed connected peers":
+    let first = await addServer(connected = true)
+    let second = await addServer(connected = true)
+    refusing = @[first.peerId, second.peerId]
+    discard await publishTo(first)
+    discard await publishTo(second)
+    let selected = await selectAndPublish(8)
+    check selected == cycle(@[first.peerId, second.peerId], 4)
+
+  asyncTest "selectPeer returns a peer with no failed request first among the peers with no connection":
+    let failed = addUnreachablePeer()
+    let other = addUnreachablePeer()
+    discard await publishTo(failed)
+    check selectPeers(20) == repeat(other.peerId, 20)
+
+  asyncTest "publish deletes the failure record of a peer that accepts the request":
+    let server = await addServer(connected = true)
+    discard addUnreachablePeer()
+    refusing.add(server.peerId)
+    discard await publishTo(server)
+    refusing = @[]
+    let accepted = await publishTo(server)
+    check accepted.isOk()
+    check selectPeers(20) == repeat(server.peerId, 20)
+
+  asyncTest "publish records a request to a peer with no connection before the dial":
+    ## While the dial runs, the next request must select another peer.
+    let accepted = newAsyncEvent()
+    var held: seq[StreamTransport]
+    proc mute(server: StreamServer, client: StreamTransport) {.async: (raises: []).} =
+      held.add(client)
+      accepted.fire()
+
+    # The listener accepts TCP but leaves the libp2p handshake pending.
+    let listener = createStreamServer(initTAddress("127.0.0.1:0"), mute, {ReuseAddr})
+    listener.start()
+    defer:
+      for transport in held:
+        await transport.closeWait()
+      listener.stop()
+      await listener.closeWait()
+    let dialed = addPeerAt("/ip4/127.0.0.1/tcp/" & $listener.localAddress().port)
+    let other = addUnreachablePeer()
+
+    let publish = publishTo(dialed)
+    check await accepted.wait().withTimeout(FUTURE_TIMEOUT)
+    check selectPeers(20) == repeat(other.peerId, 20)
+    await publish.cancelAndWait()
+
+  asyncTest "publish on a connection of the caller writes no failure record":
+    ## A mix path can fail at a hop, so its error does not show that the peer failed.
+    let server = await addServer(connected = true)
+    discard await addServer(connected = true)
+    refusing.add(server.peerId)
+    let conn = (await client.peerManager.dialPeer(server, WakuLightPushCodec)).valueOr:
+      check false
+      return
+    let refused = await client.publishWithConn(
+      DefaultPubsubTopic, fakeWakuMessage(), conn, server.peerId
+    )
+    check refused.isErr()
+    check server.peerId in selectPeers(20)
+
+  asyncTest "selectPeer deletes the failure record of a peer that left the peer store":
+    let failed = addUnreachablePeer()
+    discard addUnreachablePeer()
+    discard await publishTo(failed)
+    clientSwitch.peerStore.del(failed.peerId)
+    discard client.selectPeer()
+    clientSwitch.peerStore.addPeer(failed)
+    check failed.peerId in selectPeers(20)

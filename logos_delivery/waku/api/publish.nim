@@ -20,6 +20,7 @@ import
     rln/rln_plugin,
     node/waku_node/lightpush,
     node/peer_manager,
+    waku_lightpush/client,
     waku_lightpush/common,
     waku_lightpush/rpc,
     waku_lightpush/callbacks,
@@ -81,9 +82,16 @@ proc onRlnProofRejected*(self: Waku): bool =
   ## `notifyProofRejected`.
   return self.node.rlnPlugin.notifyProofRejected()
 
+proc selectLightpushPeer*(self: Waku, shard: PubsubTopic): Opt[RemotePeerInfo] =
+  ## Selects a lightpush service peer for `shard`.
+  let client = self.node.wakuLightpushClient
+  if client.isNil():
+    return Opt.none(RemotePeerInfo)
+  return client.selectPeer(Opt.some(shard))
+
 proc lightpushPeerAvailable*(self: Waku, shard: PubsubTopic): bool =
   ## True if a lightpush service peer is available for `shard`.
-  return self.node.peerManager.selectPeer(WakuLightPushCodec, Opt.some(shard)).isSome()
+  return self.selectLightpushPeer(shard).isSome()
 
 proc selectMixLightpushPeer*(self: Waku, shard: PubsubTopic): Opt[RemotePeerInfo] =
   ## Selects a lightpush service peer for `shard` that mix can route to. With
@@ -143,7 +151,7 @@ proc lightpushPublishToAny*(
     if mixify:
       self.selectMixLightpushPeer(shard)
     else:
-      self.node.peerManager.selectPeer(WakuLightPushCodec, Opt.some(shard))
+      self.selectLightpushPeer(shard)
   let peer = peerOpt.valueOr:
     if mixify:
       return lightpushResultServiceUnavailable(

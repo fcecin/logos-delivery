@@ -1,6 +1,7 @@
 import libp2p/crypto/crypto
 {.push raises: [].}
 
+import std/[algorithm, sequtils, tables]
 import results, chronicles, chronos, metrics, stew/byteutils
 import libp2p/peerid, libp2p/stream/connection
 import
@@ -23,6 +24,10 @@ type WakuLightPushClient* = ref object
   rng*: crypto.Rng
   peerManager*: PeerManager
   pushRequestTimeout*: Duration = PushRequestTimeout
+  failures: Table[PeerId, Moment]
+    ## The time of the last failed request to each lightpush peer.
+    ## A request that the peer accepts deletes the record of the peer.
+  lastPeer: PeerId ## The peer of the last request.
 
 proc new*(T: type WakuLightPushClient, peerManager: PeerManager, rng: crypto.Rng): T =
   WakuLightPushClient(peerManager: peerManager, rng: rng)
@@ -130,13 +135,77 @@ proc publish*(
     requestId: generateRequestId(wl.rng), pubsubTopic: pubSubTopic, message: message
   )
 
-  let relayPeerCount =
-    when dest is Connection:
-      ?await wl.sendPushRequest(request, dest.peerId, Opt.some(dest))
+  when dest is Connection:
+    # A request on a connection of the caller writes no failure record, because
+    # a mix path can fail at a hop.
+    let relayPeerCount = ?await wl.sendPushRequest(request, dest.peerId, Opt.some(dest))
+  else:
+    let peerId = when dest is RemotePeerInfo: dest.peerId else: dest
+    wl.lastPeer = peerId
+    if not wl.peerManager.switch.isConnected(peerId):
+      # The dial can take `DefaultDialTimeout`, so `publish` writes the record before it.
+      # A request that starts in that time then selects another peer.
+      wl.failures[peerId] = Moment.now()
+    let pushed = await wl.sendPushRequest(request, dest)
+    if pushed.isOk():
+      wl.failures.del(peerId)
     else:
-      ?await wl.sendPushRequest(request, dest)
+      wl.failures[peerId] = Moment.now()
+    let relayPeerCount = ?pushed
 
   return lightpushSuccessResult(relayPeerCount)
+
+proc rankPeers(
+    wl: WakuLightPushClient, peers: seq[RemotePeerInfo]
+): seq[RemotePeerInfo] =
+  ## `peers` in the order in which a request tries them.
+  ## The connected peers with no failed request are first.
+  ## Two groups follow. One has the connected peers with a failed request, and
+  ## the other has the peers with no connection. The group of the peer of the last
+  ## request is last, so the retries take turns between a peer that fails each
+  ## request and a peer that does not answer a dial.
+  ## In each group, a peer with no failed request is first, then the oldest failure.
+  var preferred, failed, notConnected: seq[RemotePeerInfo]
+  for peer in peers:
+    if not wl.peerManager.switch.isConnected(peer.peerId):
+      notConnected.add(peer)
+    elif peer.peerId in wl.failures:
+      failed.add(peer)
+    else:
+      preferred.add(peer)
+  # `sort` is stable, and a peer with no failure record has the zero `Moment`.
+  let byFailureTime = proc(a, b: RemotePeerInfo): int =
+    cmp(wl.failures.getOrDefault(a.peerId), wl.failures.getOrDefault(b.peerId))
+  failed.sort(byFailureTime)
+  notConnected.sort(byFailureTime)
+  if wl.peerManager.switch.isConnected(wl.lastPeer):
+    return preferred & notConnected & failed
+  return preferred & failed & notConnected
+
+proc deleteStaleFailures(wl: WakuLightPushClient) =
+  ## Deletes the failure record of each peer that is no longer a lightpush peer
+  ## of this node.
+  let peerStore = wl.peerManager.switch.peerStore
+  let exclusive = wl.peerManager.exclusivePeers.getOrDefault(WakuLightPushCodec)
+  for peerId in toSeq(wl.failures.keys):
+    if not peerStore.hasPeer(peerId, WakuLightPushCodec) and
+        not exclusive.anyIt(it.peerId == peerId):
+      wl.failures.del(peerId)
+
+proc selectPeer*(
+    wl: WakuLightPushClient, shard: Opt[PubsubTopic] = Opt.none(PubsubTopic)
+): Opt[RemotePeerInfo] =
+  ## The peer for the next request: the service slot peer, or else the first
+  ## peer of `rankPeers`. The order is random among the peers that `rankPeers`
+  ## does not order.
+  let slotted = wl.peerManager.slotPeer(WakuLightPushCodec)
+  if slotted.isSome():
+    return slotted
+  wl.deleteStaleFailures()
+  let ranked = wl.rankPeers(wl.peerManager.selectPeers(WakuLightPushCodec, shard))
+  if ranked.len == 0:
+    return Opt.none(RemotePeerInfo)
+  return Opt.some(ranked[0])
 
 proc publishToAny*(
     wl: WakuLightPushClient, pubsubTopic: PubsubTopic, wakuMessage: WakuMessage
