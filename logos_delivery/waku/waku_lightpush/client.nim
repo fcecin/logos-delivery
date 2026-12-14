@@ -1,7 +1,7 @@
 import libp2p/crypto/crypto
 {.push raises: [].}
 
-import std/[algorithm, sequtils, tables]
+import std/[algorithm, sequtils, sets, tables]
 import results, chronicles, chronos, metrics, stew/byteutils
 import libp2p/peerid, libp2p/stream/connection
 import
@@ -193,19 +193,21 @@ proc deleteStaleFailures(wl: WakuLightPushClient) =
       wl.failures.del(peerId)
 
 proc selectPeer*(
-    wl: WakuLightPushClient, shard: Opt[PubsubTopic] = Opt.none(PubsubTopic)
+    wl: WakuLightPushClient,
+    shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
+    exclude: HashSet[PeerId] = initHashSet[PeerId](),
 ): Opt[RemotePeerInfo] =
   ## The peer for the next request: the service slot peer, or else the first
   ## peer of `rankPeers`. The order is random among the peers that `rankPeers`
-  ## does not order.
+  ## does not order. A peer of `exclude` is never selected.
   let slotted = wl.peerManager.slotPeer(WakuLightPushCodec)
-  if slotted.isSome():
+  if slotted.isSome() and slotted.get().peerId notin exclude:
     return slotted
   wl.deleteStaleFailures()
-  let ranked = wl.rankPeers(wl.peerManager.selectPeers(WakuLightPushCodec, shard))
-  if ranked.len == 0:
-    return Opt.none(RemotePeerInfo)
-  return Opt.some(ranked[0])
+  for peer in wl.rankPeers(wl.peerManager.selectPeers(WakuLightPushCodec, shard)):
+    if peer.peerId notin exclude:
+      return Opt.some(peer)
+  return Opt.none(RemotePeerInfo)
 
 proc publishToAny*(
     wl: WakuLightPushClient, pubsubTopic: PubsubTopic, wakuMessage: WakuMessage

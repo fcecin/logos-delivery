@@ -2,7 +2,7 @@
 
 import
   results,
-  std/[sequtils, strscans, strutils],
+  std/[sequtils, sets, strscans, strutils],
   testutils/unittests,
   chronos,
   chronos/transports/stream,
@@ -806,3 +806,18 @@ suite "Waku Lightpush Client peer selection":
     discard client.selectPeer()
     clientSwitch.peerStore.addPeer(failed)
     check failed.peerId in selectPeers(20)
+
+  asyncTest "selectPeer skips an excluded peer":
+    ## A resend after a Store miss must reach a peer that does not have the message.
+    let configured = addUnreachablePeer()
+    client.peerManager.addServicePeer(configured, WakuLightPushCodec)
+    let discovered = addUnreachablePeer()
+    let
+      first = client.selectPeer()
+      second = client.selectPeer(exclude = toHashSet([configured.peerId]))
+      third =
+        client.selectPeer(exclude = toHashSet([configured.peerId, discovered.peerId]))
+    check:
+      first.isSome() and first.get().peerId == configured.peerId
+      second.isSome() and second.get().peerId == discovered.peerId
+      third.isNone()
