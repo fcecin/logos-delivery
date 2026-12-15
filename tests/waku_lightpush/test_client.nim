@@ -9,12 +9,11 @@ import
   libp2p/crypto/crypto
 
 import
-  logos_delivery/waku/common/rpc_exchange {.all.},
   logos_delivery/waku/[
     node/peer_manager,
     waku_core,
     waku_lightpush,
-    waku_lightpush/client,
+    waku_lightpush/client {.all.},
     waku_lightpush/protocol_metrics,
     waku_lightpush/rpc,
     waku_lightpush/rpc_codec,
@@ -26,6 +25,7 @@ import
 
 type
   FailedWriteConnectionRef = ref object of Connection
+  FailedReadConnectionRef = ref object of Connection
   StalledWriteConnectionRef = ref object of Connection
     writeStarted: bool
     writeCancelled: bool
@@ -39,6 +39,16 @@ method write(
     conn: FailedWriteConnectionRef, data: sink seq[byte]
 ): Future[void] {.async: (raises: [CancelledError, LPStreamError]).} =
   raise newException(LPStreamError, "test write failure")
+
+method write(
+    conn: FailedReadConnectionRef, data: sink seq[byte]
+): Future[void] {.async: (raises: [CancelledError, LPStreamError]).} =
+  discard
+
+method readOnce(
+    conn: FailedReadConnectionRef, pbytes: pointer, nbytes: int
+): Future[int] {.async: (raises: [CancelledError, LPStreamError]).} =
+  raise newException(LPStreamError, "test read failure")
 
 method write(
     conn: StalledWriteConnectionRef, data: sink seq[byte]
@@ -625,9 +635,45 @@ suite "Waku Lightpush Client request timeout":
       conn.writeCancelled
       conn.wasResetLocally()
       res.isErr()
-      res.error.code == LightPushErrorCode.SERVICE_NOT_AVAILABLE
-      res.error.localErrorCode == PublishLocalErrorCode.RequestWriteFailed
       lightpushErrorCount(writeFailure) == beforeWriteErrs + 1.0
+    if res.isErr():
+      check:
+        res.error.code == LightPushErrorCode.SERVICE_NOT_AVAILABLE
+        res.error.localErrorCode == PublishLocalErrorCode.RequestWriteFailed
+        res.error.desc.get("").startsWith("Lightpush write timed out after: ")
+
+  asyncTest "stream errors on write and read reset the stream and count errors":
+    let beforeWriteErrs = lightpushErrorCount(writeFailure)
+    let writeConn = FailedWriteConnectionRef(peerId: serverSwitch.peerInfo.peerId)
+    writeConn.initStream()
+    let writeRes = await client.publish(
+      Opt.some(DefaultPubsubTopic), fakeWakuMessage(), Connection(writeConn)
+    )
+    check:
+      writeConn.wasResetLocally()
+      writeRes.isErr()
+      lightpushErrorCount(writeFailure) == beforeWriteErrs + 1.0
+    if writeRes.isErr():
+      check:
+        writeRes.error.code == LightPushErrorCode.INTERNAL_SERVER_ERROR
+        writeRes.error.localErrorCode == PublishLocalErrorCode.RequestWriteFailed
+        writeRes.error.desc.get("") == "Lightpush write failed: test write failure"
+
+    let beforeReadErrs = lightpushErrorCount(readFailure)
+    let readConn = FailedReadConnectionRef(peerId: serverSwitch.peerInfo.peerId)
+    readConn.initStream()
+    let readRes = await client.publish(
+      Opt.some(DefaultPubsubTopic), fakeWakuMessage(), Connection(readConn)
+    )
+    check:
+      readConn.wasResetLocally()
+      readRes.isErr()
+      lightpushErrorCount(readFailure) == beforeReadErrs + 1.0
+    if readRes.isErr():
+      check:
+        readRes.error.code == LightPushErrorCode.INTERNAL_SERVER_ERROR
+        readRes.error.localErrorCode == PublishLocalErrorCode.ResponseReadFailed
+        readRes.error.desc.get("") == "Lightpush read failed: test read failure"
 
   asyncTest "the request timeout resets the stream of a request with no reply":
     let beforeReadErrs = lightpushErrorCount(readFailure)
@@ -642,9 +688,12 @@ suite "Waku Lightpush Client request timeout":
     let res = publish.read()
     check:
       res.isErr()
-      res.error.code == LightPushErrorCode.SERVICE_NOT_AVAILABLE
-      res.error.localErrorCode == PublishLocalErrorCode.ResponseReadFailed
       lightpushErrorCount(readFailure) == beforeReadErrs + 1.0
+    if res.isErr():
+      check:
+        res.error.code == LightPushErrorCode.SERVICE_NOT_AVAILABLE
+        res.error.localErrorCode == PublishLocalErrorCode.ResponseReadFailed
+        res.error.desc.get("").startsWith("Lightpush read timed out after: ")
     check await wasReset.withTimeout(FUTURE_TIMEOUT)
     check wasReset.completed() and wasReset.read()
 
@@ -743,22 +792,26 @@ suite "Waku Lightpush Client request timeout":
 
   asyncTest "a non-positive timeout on an existing connection fails before writing":
     let beforeDialErrs = lightpushErrorCount(dialFailure)
-    let conn = StalledWriteConnectionRef(peerId: serverSwitch.peerInfo.peerId)
-    conn.initStream()
-    let res = await client.publish(
-      Opt.some(DefaultPubsubTopic),
-      fakeWakuMessage(),
-      Connection(conn),
-      timeout = Opt.some(ZeroDuration),
-    )
-    check:
-      not conn.writeStarted
-      not conn.writeCancelled
-      conn.wasResetLocally()
-      res.isErr()
-      res.error.code == LightPushErrorCode.SERVICE_NOT_AVAILABLE
-      res.error.localErrorCode == PublishLocalErrorCode.RequestWriteFailed
-      lightpushErrorCount(dialFailure) == beforeDialErrs
+    for limit in [ZeroDuration, chronos.milliseconds(-1)]:
+      let conn = StalledWriteConnectionRef(peerId: serverSwitch.peerInfo.peerId)
+      conn.initStream()
+      let res = await client.publish(
+        Opt.some(DefaultPubsubTopic),
+        fakeWakuMessage(),
+        Connection(conn),
+        Opt.some(limit),
+      )
+      check:
+        not conn.writeStarted
+        not conn.writeCancelled
+        conn.wasResetLocally()
+        res.isErr()
+        lightpushErrorCount(dialFailure) == beforeDialErrs
+      if res.isErr():
+        check:
+          res.error.code == LightPushErrorCode.SERVICE_NOT_AVAILABLE
+          res.error.localErrorCode == PublishLocalErrorCode.RequestWriteFailed
+          res.error.desc.get("") == "Lightpush timed out before write"
 
   asyncTest "a reply without remote EOF does not hang stream teardown":
     let holdOpen = newAsyncEvent()
