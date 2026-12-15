@@ -85,7 +85,7 @@ proc publishOverMix*(
       PublishLocalErrorCode.MixPublishTimedOut,
     )
   let publishFut = node.wakuLightpushClient.publish(
-    Opt.some(pubsubTopic), message, conn, timeout = Opt.some(InfiniteDuration)
+    Opt.some(pubsubTopic), message, conn, Opt.some(InfiniteDuration)
   )
   try:
     return await publishFut.wait(replyTimeout)
@@ -323,15 +323,13 @@ proc lightpushPublishHandler(
             PublishLocalErrorCode.MixConnectionFailed,
           )
 
-        return await node.publishOverMix(
-          conn, pubsubTopic, message, replyTimeout = replyTimeout
-        )
+        return await node.publishOverMix(conn, pubsubTopic, message, replyTimeout)
       else:
         # Fail the build here, not every mixed send at runtime
         {.error: "mix sends need -d:libp2p_mix_experimental_exit_is_dest".}
     else:
       return await node.wakuLightpushClient.publish(
-        Opt.some(pubsubTopic), message, peer, timeout = timeout
+        Opt.some(pubsubTopic), message, peer, timeout
       )
 
   if not node.wakuLightPush.isNil():
@@ -458,7 +456,7 @@ proc lightpushPublish*(
     return lighpushErrorResult(statusCode, desc, localErrorCode)
 
   let firstResult = await lightpushPublishHandler(
-    node, pubsubForPublish, msgWithProof, toPeer, mixify, timeout = timeout
+    node, pubsubForPublish, msgWithProof, toPeer, mixify, timeout
   )
 
   if firstResult.isOk() or not firstResult.error.localErrorCode.isRlnRejection():

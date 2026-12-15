@@ -727,7 +727,7 @@ suite "Waku Lightpush Client request timeout":
       Opt.some(DefaultPubsubTopic),
       fakeWakuMessage(),
       serverSwitch.peerInfo.toRemotePeerInfo(),
-      timeout = Opt.some(chronos.milliseconds(500)),
+      Opt.some(chronos.milliseconds(500)),
     )
     check await publish.withTimeout(FUTURE_TIMEOUT_MEDIUM)
     if not publish.completed():
@@ -754,7 +754,7 @@ suite "Waku Lightpush Client request timeout":
       Opt.some(DefaultPubsubTopic),
       fakeWakuMessage(),
       stalledPeer,
-      timeout = Opt.some(chronos.milliseconds(300)),
+      Opt.some(chronos.milliseconds(300)),
     )
     check await publish.withTimeout(FUTURE_TIMEOUT_MEDIUM)
     if not publish.completed():
@@ -780,7 +780,7 @@ suite "Waku Lightpush Client request timeout":
       Opt.some(DefaultPubsubTopic),
       fakeWakuMessage(),
       stalledPeer,
-      timeout = Opt.some(ZeroDuration),
+      Opt.some(ZeroDuration),
     )
     check:
       fake.accepted == 0
