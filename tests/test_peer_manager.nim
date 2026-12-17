@@ -2652,3 +2652,147 @@ suite "Peer Manager - relay limit":
 
     await stream.close()
     await allFutures(idle.stop(), busy.stop(), node.stop(), peer.stop())
+
+  asyncTest "pruning spares peers with active store requests and dials no skipped slot":
+    let node = (await newRelayNodes(1, maxConnections = 16))[0]
+    let peers = await newRelayNodes(9)
+    node.peerManager.evictionGrace = ZeroDuration
+
+    await node.connectAllTo(peers[0 ..< 8])
+    checkUntilTimeout:
+      node.inRelayPeers() == 8
+    for peer in peers[0 ..< 8]:
+      node.peerManager.addActiveStoreRequest(peer.peerInfo.peerId)
+    node.peerManager.addPeer(peers[8].peerInfo.toRemotePeerInfo())
+
+    await node.peerManager.connectToRelayPeers()
+
+    check:
+      node.inRelayPeers() == 8
+      not node.switch.isConnected(peers[8].peerInfo.peerId)
+
+    node.peerManager.removeActiveStoreRequest(peers[0].peerInfo.peerId)
+    node.peerManager.removeActiveStoreRequest(peers[1].peerInfo.peerId)
+
+    await node.peerManager.connectToRelayPeers()
+
+    checkUntilTimeout:
+      node.inRelayPeers() == 6
+      node.peerManager.connectedPeers(WakuRelayCodec)[1] == @[peers[8].peerInfo.peerId]
+    for peer in peers[2 ..< 8]:
+      check node.switch.isConnected(peer.peerInfo.peerId)
+
+    await allFutures((@[node] & peers).mapIt(it.stop()))
+
+  asyncTest "pruning waits for disconnects before returning":
+    let node = (await newRelayNodes(1, maxConnections = 16))[0]
+    let peers = await newRelayNodes(8)
+    node.peerManager.evictionGrace = ZeroDuration
+
+    await node.connectAllTo(peers)
+    checkUntilTimeout:
+      node.inRelayPeers() == 8
+
+    var
+      entered = 0
+      completed = 0
+    let release = newAsyncEvent()
+    let onLeft: PeerEventHandler = proc(
+        peerId: PeerId, event: PeerEvent
+    ): Future[void] {.gcsafe, async: (raises: [CancelledError]).} =
+      entered.inc()
+      await release.wait()
+      completed.inc()
+
+    node.peerManager.addExtPeerEventHandler(onLeft, PeerEventKind.Left)
+    let prune = node.peerManager.connectToRelayPeers()
+    try:
+      checkUntilTimeout:
+        entered == 2
+      check not prune.finished()
+      release.fire()
+      await prune
+    finally:
+      release.fire()
+      node.switch.removePeerEventHandler(onLeft, PeerEventKind.Left)
+
+    let evicted = peers.filterIt(not node.switch.isConnected(it.peerInfo.peerId))
+    check:
+      completed == 2
+      node.inRelayPeers() == 6
+      evicted.len == 2
+      evicted.allIt(node.peerManager.connectedSince(it.peerInfo.peerId).isNone())
+
+    await allFutures((@[node] & peers).mapIt(it.stop()))
+
+  asyncTest "pruning checks live relay peers before dialing":
+    # maxConnections 16 gives maxRelayPeers 8 (inbound target 6) and a stream cap of 9
+    let node = (await newRelayNodes(1, maxConnections = 16))[0]
+    let peers = await newRelayNodes(10)
+    node.peerManager.evictionGrace = ZeroDuration
+
+    await node.connectAllTo(peers[0 ..< 7])
+    checkUntilTimeout:
+      node.inRelayPeers() == 7
+
+    var newcomersConnected = false
+    let onEvicted: PeerEventHandler = proc(
+        peerId: PeerId, event: PeerEvent
+    ): Future[void] {.gcsafe, async: (raises: [CancelledError]).} =
+      if newcomersConnected:
+        return
+      newcomersConnected = true
+      try:
+        # 7 existing + 2 newcomers stays within the inbound stream cap of 9
+        await node.connectAllTo(peers[7 ..< 9])
+        checkUntilTimeout:
+          node.inRelayPeers() == 8
+      except CancelledError as exc:
+        raise exc
+      except CatchableError as exc:
+        doAssert false, "failed connecting newcomers during prune: " & exc.msg
+
+    node.peerManager.addExtPeerEventHandler(onEvicted, PeerEventKind.Left)
+    node.peerManager.addPeer(peers[9].peerInfo.toRemotePeerInfo())
+    try:
+      await node.peerManager.connectToRelayPeers()
+    finally:
+      node.switch.removePeerEventHandler(onEvicted, PeerEventKind.Left)
+
+    check:
+      newcomersConnected
+      node.inRelayPeers() == 8
+      not node.switch.isConnected(peers[9].peerInfo.peerId)
+
+    await allFutures((@[node] & peers).mapIt(it.stop()))
+
+  asyncTest "sharded pruning spares peers with active store requests and dials no skipped slot":
+    let node = (await newRelayNodes(1, maxConnections = 16, sharded = true))[0]
+    let peers = await newRelayNodes(9, sharded = true)
+    node.peerManager.evictionGrace = ZeroDuration
+
+    proc noHandler(
+        topic: PubsubTopic, msg: WakuMessage
+    ): Future[void] {.async, gcsafe.} =
+      discard
+
+    node.wakuRelay.subscribe("/waku/2/rs/0/0", noHandler)
+
+    await node.connectAllTo(peers[0 ..< 8])
+    let peerStore = node.peerManager.switch.peerStore
+    checkUntilTimeout:
+      node.inRelayPeers() == 8
+      peers[0 ..< 8].allIt(peerStore.hasShard(it.peerInfo.peerId, 0, 0))
+    for peer in peers[0 ..< 8]:
+      node.peerManager.addActiveStoreRequest(peer.peerInfo.peerId)
+    let dialable = peers[8].peerInfo.toRemotePeerInfo()
+    dialable.enr = Opt.some(peers[8].enr)
+    node.peerManager.addPeer(dialable)
+
+    await node.peerManager.manageRelayPeers()
+
+    check:
+      node.inRelayPeers() == 8
+      not node.switch.isConnected(peers[8].peerInfo.peerId)
+
+    await allFutures((@[node] & peers).mapIt(it.stop()))

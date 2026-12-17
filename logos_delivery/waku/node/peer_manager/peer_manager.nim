@@ -392,7 +392,7 @@ proc addServicePeer*(pm: PeerManager, remotePeerInfo: RemotePeerInfo, proto: str
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
 
 # require pre-connection
-proc pruneInRelayConns(pm: PeerManager, amount: int): Future[int] {.async.}
+proc pruneInRelayConns(pm: PeerManager, amount: int) {.async.}
 
 # Connects to a given node. Note that this function uses `connect` and
 # does not provide a protocol. Streams for relay (gossipsub) are created
@@ -764,17 +764,17 @@ proc connectToRelayPeers*(pm: PeerManager) {.async.} =
     return
 
   var (inRelayPeers, outRelayPeers) = pm.connectedPeers(WakuRelayCodec)
-  let totalRelayPeers = inRelayPeers.len + outRelayPeers.len
 
   # Read before pruning, so that the list holds no peer that this call evicts
   let notConnectedPeers = pm.switch.peerStore.getDisconnectedPeers()
 
   var outsideBackoffPeers = notConnectedPeers.filterIt(pm.canBeConnected(it.peerId))
 
-  let evicted = await pm.pruneInRelayConns(inRelayPeers.len - pm.inRelayPeersTarget)
+  await pm.pruneInRelayConns(inRelayPeers.len - pm.inRelayPeersTarget)
 
-  # Slots under the relay peer limit, with the ones that pruning frees
-  let freeRelaySlots = pm.maxRelayPeers - totalRelayPeers + evicted
+  # Re-read relay peers after pruning so free slots reflect remaining connections
+  (inRelayPeers, outRelayPeers) = pm.connectedPeers(WakuRelayCodec)
+  let freeRelaySlots = pm.maxRelayPeers - (inRelayPeers.len + outRelayPeers.len)
   if outRelayPeers.len >= pm.outRelayPeersTarget or freeRelaySlots <= 0:
     return
 
@@ -1117,7 +1117,6 @@ proc manageRelayPeers*(pm: PeerManager) {.async.} =
 
   # Get all connected peers for Waku Relay
   var (inPeers, outPeers) = pm.connectedPeers(WakuRelayCodec)
-  let totalRelayPeers = inPeers.len + outPeers.len
 
   # Calculate in/out target number of peers for each shards
   let inTarget = pm.inRelayPeersTarget div shardsCount
@@ -1175,10 +1174,11 @@ proc manageRelayPeers*(pm: PeerManager) {.async.} =
       trace "Peer To Connect To", peerId = $peer.peerId
       peersToConnect.incl(peer.peerId)
 
-  let evicted = await pm.pruneInRelayConns(peersToDisconnect)
+  await pm.pruneInRelayConns(peersToDisconnect)
 
-  # Slots under the relay peer limit, with the ones that pruning frees
-  let freeRelaySlots = pm.maxRelayPeers - totalRelayPeers + evicted
+  # Re-read relay peers after pruning so free slots reflect remaining connections
+  (inPeers, outPeers) = pm.connectedPeers(WakuRelayCodec)
+  let freeRelaySlots = pm.maxRelayPeers - (inPeers.len + outPeers.len)
   if peersToConnect.len == 0 or freeRelaySlots <= 0:
     return
 
@@ -1294,12 +1294,13 @@ proc hasStreamOtherThan*(pm: PeerManager, peerId: PeerId, protocol: string): boo
 
 proc isEvictable(pm: PeerManager, peerId: PeerId, protocol: string): bool =
   ## Returns whether pruning the peers of `protocol` may evict the peer: it joined
-  ## more than `evictionGrace` ago and holds no stream of another protocol.
+  ## more than `evictionGrace` ago, has no active store request, and holds no
+  ## stream of another protocol.
   let joined = pm.connectedSince(peerId).valueOr:
     # A peer whose join is not recorded yet has only just connected
     return false
   return
-    Moment.now() - joined >= pm.evictionGrace and
+    Moment.now() - joined >= pm.evictionGrace and not pm.hasActiveStoreRequest(peerId) and
     not pm.hasStreamOtherThan(peerId, protocol)
 
 proc mounts(pm: PeerManager, protocol: string): bool =
@@ -1354,20 +1355,22 @@ proc relayConnectivityLoop*(pm: PeerManager) {.async.} =
     # Shorten the connectivity loop interval dynamically based on percentage of peers to fill or connections to prune
     await sleepAsync(max(dynamicSleepInterval, chronos.seconds(1)))
 
-proc pruneInRelayConns(pm: PeerManager, amount: int): Future[int] {.async.} =
-  ## Evicts at most `amount` inbound relay peers and returns how many it evicts.
+proc pruneInRelayConns(pm: PeerManager, amount: int) {.async.} =
+  ## Evicts at most `amount` inbound relay peers and waits for their disconnects.
   if amount <= 0:
-    return 0
+    return
 
   let (inRelayPeers, _) = pm.connectedPeers(WakuRelayCodec)
   let evictable = inRelayPeers.filterIt(pm.isEvictable(it, WakuRelayCodec))
-  let connsToPrune = min(amount, evictable.len)
+  let chosen = evictable[0 ..< min(amount, evictable.len)]
+  if chosen.len == 0:
+    return
 
-  for p in evictable[0 ..< connsToPrune]:
+  var evictions = newSeqOfCap[Future[void]](chosen.len)
+  for p in chosen:
     trace "Pruning Peer", Peer = $p
-    asyncSpawn(pm.evictPeer(p))
-
-  return connsToPrune
+    evictions.add(pm.evictPeer(p))
+  await allFutures(evictions)
 
 proc addExtPeerEventHandler*(
     pm: PeerManager, eventHandler: PeerEventHandler, eventKind: PeerEventKind
