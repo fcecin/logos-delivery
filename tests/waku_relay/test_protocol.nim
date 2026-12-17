@@ -1,11 +1,11 @@
 {.used.}
 
 import
-  std/[strformat, sequtils],
+  std/[importutils, strformat, sequtils, tables],
   testutils/unittests,
   chronos,
   metrics,
-  libp2p/protocols/pubsub/[pubsub, gossipsub],
+  libp2p/protocols/pubsub/[pubsub, gossipsub, pubsubpeer],
   libp2p/protocols/protocol,
   libp2p/crypto/rng,
   libp2p/[stream/connection, switch, peerid],
@@ -1664,3 +1664,132 @@ suite "Waku Relay - ip colocation limit":
   test "the default ip colocation limit keeps the gossipsub P6 threshold at 5":
     let relay = WakuRelay.new(newTestSwitch()).tryGet()
     check relay.parameters.ipColocationFactorThreshold == 5.0
+
+suite "Waku Relay ConnManager mesh tags":
+  asyncTest "confirmed mesh peers are tagged per topic and untagged on unsubscribe and disconnect":
+    const
+      topicA = "/waku/2/rs/0/0"
+      topicB = "/waku/2/rs/0/1"
+
+    proc noopHandler(
+        topic: PubsubTopic, msg: WakuMessage
+    ): Future[void] {.async, gcsafe.} =
+      discard
+
+    let
+      serverSwitch = newTestSwitch()
+      peerSwitch = newTestSwitch()
+      serverRelay = WakuRelay.new(serverSwitch).tryGet()
+      peerRelay = WakuRelay.new(peerSwitch).tryGet()
+    serverSwitch.mount(serverRelay)
+    peerSwitch.mount(peerRelay)
+    await allFutures(serverSwitch.start(), peerSwitch.start())
+    defer:
+      await allFutures(serverSwitch.stop(), peerSwitch.stop())
+
+    serverRelay.subscribe(topicA, noopHandler)
+    serverRelay.subscribe(topicB, noopHandler)
+    peerRelay.subscribe(topicA, noopHandler)
+    peerRelay.subscribe(topicB, noopHandler)
+
+    await peerSwitch.connect(serverSwitch.peerInfo.peerId, serverSwitch.peerInfo.addrs)
+    let peerId = peerSwitch.peerInfo.peerId
+
+    # Peer is inbound on serverSwitch, so peerScore reflects only mesh tags.
+    checkUntilTimeout:
+      serverSwitch.connManager.peerScore(peerId) == MeshPeerTagWeight * 2
+
+    serverRelay.unsubscribe(topicA)
+    check serverSwitch.connManager.peerScore(peerId) == MeshPeerTagWeight
+
+    await peerSwitch.disconnect(serverSwitch.peerInfo.peerId)
+    checkUntilTimeout:
+      not serverSwitch.isConnected(peerId)
+      serverSwitch.connManager.peerScore(peerId) == 0
+
+  asyncTest "losing the relay send stream untags mesh peers while connected":
+    const topic = "/waku/2/rs/0/0"
+
+    proc noopHandler(
+        topic: PubsubTopic, msg: WakuMessage
+    ): Future[void] {.async, gcsafe.} =
+      discard
+
+    let
+      serverSwitch = newTestSwitch()
+      peerSwitch = newTestSwitch()
+      serverRelay = WakuRelay.new(serverSwitch).tryGet()
+      peerRelay = WakuRelay.new(peerSwitch).tryGet()
+    serverSwitch.mount(serverRelay)
+    peerSwitch.mount(peerRelay)
+    await allFutures(serverSwitch.start(), peerSwitch.start())
+    defer:
+      await allFutures(serverSwitch.stop(), peerSwitch.stop())
+
+    serverRelay.subscribe(topic, noopHandler)
+    peerRelay.subscribe(topic, noopHandler)
+
+    await peerSwitch.connect(serverSwitch.peerInfo.peerId, serverSwitch.peerInfo.addrs)
+    let peerId = peerSwitch.peerInfo.peerId
+    checkUntilTimeout:
+      serverSwitch.connManager.peerScore(peerId) == MeshPeerTagWeight
+
+    let pubSubPeer = serverRelay.peers[peerId]
+    serverRelay.onPubSubPeerEvent(
+      pubSubPeer, PubSubPeerEvent(kind: PubSubPeerEventKind.StreamClosed)
+    )
+    check:
+      serverSwitch.isConnected(peerId)
+      serverSwitch.connManager.peerScore(peerId) == 0
+
+  asyncTest "staggered graft confirmations maturing during cooldown still tag mesh peers":
+    const topic = "/waku/2/rs/0/0"
+
+    proc noopHandler(
+        topic: PubsubTopic, msg: WakuMessage
+    ): Future[void] {.async, gcsafe.} =
+      discard
+
+    let
+      serverSwitch = newTestSwitch()
+      peerSwitchA = newTestSwitch()
+      peerSwitchB = newTestSwitch()
+      serverRelay = WakuRelay.new(serverSwitch).tryGet()
+      relayA = WakuRelay.new(peerSwitchA).tryGet()
+      relayB = WakuRelay.new(peerSwitchB).tryGet()
+    serverSwitch.mount(serverRelay)
+    peerSwitchA.mount(relayA)
+    peerSwitchB.mount(relayB)
+    await allFutures(serverSwitch.start(), peerSwitchA.start(), peerSwitchB.start())
+    defer:
+      await allFutures(serverSwitch.stop(), peerSwitchA.stop(), peerSwitchB.stop())
+
+    serverRelay.subscribe(topic, noopHandler)
+    relayA.subscribe(topic, noopHandler)
+    relayB.subscribe(topic, noopHandler)
+
+    await peerSwitchA.connect(serverSwitch.peerInfo.peerId, serverSwitch.peerInfo.addrs)
+    await peerSwitchB.connect(serverSwitch.peerInfo.peerId, serverSwitch.peerInfo.addrs)
+    let
+      peerIdA = peerSwitchA.peerInfo.peerId
+      peerIdB = peerSwitchB.peerInfo.peerId
+    checkUntilTimeout:
+      serverSwitch.connManager.peerScore(peerIdA) == MeshPeerTagWeight
+      serverSwitch.connManager.peerScore(peerIdB) == MeshPeerTagWeight
+
+    # Schedule peerIdB to confirm 50 ms after peerIdA, inside the 100 ms cooldown.
+    privateAccess(WakuRelay)
+    let now = Moment.now()
+    let sent = addr serverRelay.graftsSent.mgetOrPut(topic, initTable[PeerId, Moment]())
+    sent[][peerIdA] = now - GraftRefusalWindow + chronos.milliseconds(200)
+    sent[][peerIdB] = now - GraftRefusalWindow + chronos.milliseconds(250)
+    serverRelay.syncMeshTags(now)
+    serverRelay.recalculateTopicHealth(topic)
+
+    check:
+      serverSwitch.connManager.peerScore(peerIdA) == 0
+      serverSwitch.connManager.peerScore(peerIdB) == 0
+
+    checkUntilTimeout:
+      serverSwitch.connManager.peerScore(peerIdA) == MeshPeerTagWeight
+      serverSwitch.connManager.peerScore(peerIdB) == MeshPeerTagWeight

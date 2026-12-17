@@ -14,7 +14,7 @@ import
   metrics,
   libp2p/multihash,
   libp2p/protocols/protocol,
-  libp2p/protocols/pubsub/[floodsub, gossipsub, timedcache],
+  libp2p/protocols/pubsub/[floodsub, gossipsub, pubsubpeer, timedcache],
   libp2p/protocols/pubsub/rpc/[messages, protobuf],
   libp2p/stream/connection,
   libp2p/switch,
@@ -183,6 +183,10 @@ const DefaultIpColocationLimit = int(GossipsubParameters.ipColocationFactorThres
 const ContentTopicsExportInterval = chronos.hours(1)
   ## The unit of `logos_delivery_rln_content_topics`: content topics per hour.
 
+const
+  MeshPeerTagWeight* = 50
+  MeshTagPrefix = "mesh:"
+
 func gossipsubParams(ipColocationLimit: int): GossipSubParams =
   ## Aligns gossipsub's P6 penalty with the peer manager's colocation limit.
   ## Otherwise a limit above the P6 threshold has gossipsub graylist and
@@ -238,6 +242,10 @@ type
       ## When this node last sent each peer a GRAFT that the peer can still refuse.
     slowestRefusal: Table[PeerId, Duration]
       ## The longest time each peer took to refuse a GRAFT of this node.
+    taggedMeshPeers: Table[PubsubTopic, HashSet[PeerId]]
+      ## Confirmed mesh peers currently tagged in `ConnManager`, keyed by topic.
+    meshEventsEpoch: uint64
+      ## Incremented when an inbound RPC carries GRAFT, PRUNE, or subscriptions.
     maxEncodedMessageSize*: int
       ## The max size of an encoded `WakuMessage`, from `--max-msg-size`.
       ## Gossipsub's `maxMessageSize` is the read cap of one RPC message, this
@@ -443,6 +451,11 @@ proc initRelayObservers(w: WakuRelay) =
   proc onRecv(peer: PubSubPeer, msgs: var RPCMsg) =
     recordRefusals(peer, msgs)
     recalculateMeshTopics(msgs)
+    let hasMeshControl =
+      msgs.control.isSome() and
+      (msgs.control.get().graft.len > 0 or msgs.control.get().prune.len > 0)
+    if hasMeshControl or msgs.subscriptions.len > 0:
+      inc w.meshEventsEpoch
     # A peer that joins or leaves a shard changes whether the shard has peers.
     for sub in msgs.subscriptions:
       if sub.topic.isSome():
@@ -535,6 +548,7 @@ proc new*(
     )
     w.contentTopicMigration = ContentTopicMigration.init()
     w.topicsHealth = initTable[string, TopicHealth]()
+    w.taggedMeshPeers = initTable[PubsubTopic, HashSet[PeerId]]()
     w.topicHealthUpdateEvent = newAsyncEvent()
     w.topicHealthDirty = initHashSet[string]()
     w.topicHealthCheckAll = false
@@ -625,17 +639,19 @@ proc graftConfirmedAt(w: WakuRelay, peerId: PeerId, topic: PubsubTopic): Moment 
       return at[] + w.graftRefusalWindow(peerId)
   return default(Moment)
 
-proc canStillRefuseGraft(w: WakuRelay, peerId: PeerId, topic: PubsubTopic): bool =
-  return Moment.now() < w.graftConfirmedAt(peerId, topic)
+proc canStillRefuseGraft(
+    w: WakuRelay, peerId: PeerId, topic: PubsubTopic, now = Moment.now()
+): bool =
+  return now < w.graftConfirmedAt(peerId, topic)
 
-proc nextGraftConfirmation*(w: WakuRelay): Opt[Moment] =
+proc nextGraftConfirmation*(w: WakuRelay, now = Moment.now()): Opt[Moment] =
   ## The earliest moment a mesh peer that can still refuse a GRAFT starts to
   ## count. A peer that accepts a GRAFT sends nothing, so no event marks it.
   var next = Opt.none(Moment)
   for topic in w.subscribedTopics():
     for peerId in w.getPeersInMesh(topic).get(@[]):
       let at = w.graftConfirmedAt(peerId, topic)
-      if Moment.now() < at and (next.isNone() or at < next.get()):
+      if now < at and (next.isNone() or at < next.get()):
         next = Opt.some(at)
   return next
 
@@ -643,6 +659,57 @@ proc getConfirmedMeshSize(w: WakuRelay, topic: PubsubTopic): int =
   ## Leaves out the peers that can still refuse the GRAFT of this node.
   let peers = w.getPeersInMesh(topic).get(@[])
   return peers.countIt(not w.canStillRefuseGraft(it, topic))
+
+proc syncMeshTags*(w: WakuRelay, now = Moment.now()) =
+  ## Reconciles `ConnManager` tags with the confirmed GossipSub mesh.
+  let connManager = w.switch.connManager
+  var active = initTable[PubsubTopic, HashSet[PeerId]]()
+
+  for topic, peers in w.mesh.pairs():
+    var confirmed = initHashSet[PeerId]()
+    for peer in peers:
+      if not w.canStillRefuseGraft(peer.peerId, topic, now):
+        confirmed.incl(peer.peerId)
+    if confirmed.len > 0:
+      active[topic] = confirmed
+
+  for topic, prevPeers in w.taggedMeshPeers.pairs():
+    let tag = MeshTagPrefix & topic
+    let current = active.getOrDefault(topic)
+    for peerId in prevPeers:
+      if peerId notin current:
+        connManager.untagPeer(peerId, tag)
+
+  for topic, current in active.pairs():
+    let tag = MeshTagPrefix & topic
+    let prevPeers = w.taggedMeshPeers.getOrDefault(topic)
+    for peerId in current:
+      if peerId notin prevPeers:
+        connManager.tagPeer(peerId, tag, MeshPeerTagWeight)
+
+  w.taggedMeshPeers = active
+
+method onPubSubPeerEvent*(
+    w: WakuRelay, peer: PubSubPeer, event: PubSubPeerEvent
+) {.gcsafe.} =
+  procCall GossipSub(w).onPubSubPeerEvent(peer, event)
+  if event.kind == PubSubPeerEventKind.StreamClosed:
+    w.syncMeshTags()
+    w.topicHealthCheckAll = true
+    w.topicHealthUpdateEvent.fire()
+
+method rpcHandler*(
+    w: WakuRelay, peer: PubSubPeer, data: sink seq[byte]
+) {.async: (raises: [CancelledError, PeerMessageDecodeError, PeerRateLimitError]).} =
+  let before = w.meshEventsEpoch
+  defer:
+    if w.meshEventsEpoch != before:
+      w.syncMeshTags()
+  await procCall GossipSub(w).rpcHandler(peer, move(data))
+
+method unsubscribePeer*(w: WakuRelay, peer: PeerId) {.gcsafe.} =
+  procCall GossipSub(w).unsubscribePeer(peer)
+  w.syncMeshTags()
 
 proc hasPeersOnShard(w: WakuRelay, topic: PubsubTopic): bool =
   ## A connected peer subscribed to the shard, in the mesh or not. Outside the
@@ -676,15 +743,19 @@ proc getMinMeshSize*(w: WakuRelay): int =
 
 proc topicsHealthLoop(w: WakuRelay) {.async.} =
   while true:
-    let next = w.nextGraftConfirmation()
+    let waitNow = Moment.now()
+    let next = w.nextGraftConfirmation(waitNow)
     if next.isNone():
       await w.topicHealthUpdateEvent.wait()
     elif not await w.topicHealthUpdateEvent.wait().withTimeout(
-      next.get() - Moment.now() + 10.milliseconds
+      next.get() - waitNow + 10.milliseconds
     ):
       # A peer that accepts a GRAFT sends nothing, so its topic is not known here.
       w.topicHealthCheckAll = true
     w.topicHealthUpdateEvent.clear()
+    let checkedAt = Moment.now()
+    w.syncMeshTags(checkedAt)
+    let pendingGraft = w.nextGraftConfirmation(checkedAt)
 
     var topicsToCheck: seq[string]
 
@@ -727,6 +798,11 @@ proc topicsHealthLoop(w: WakuRelay) {.async.} =
 
     # safety cooldown to protect from edge cases
     await sleepAsync(100.milliseconds)
+
+    # Re-check if an unconfirmed graft matured during callbacks or cooldown.
+    if pendingGraft.isSome() and Moment.now() >= pendingGraft.get():
+      w.topicHealthCheckAll = true
+      w.topicHealthUpdateEvent.fire()
 
 proc exportContentTopics*(w: WakuRelay) =
   ## Adds the content topics received since the last export to
@@ -771,6 +847,12 @@ method stop*(w: WakuRelay) {.async: (raises: []).} =
     await w.topicHealthLoopHandle.cancelAndWait()
   if not w.contentTopicsExportLoopHandle.isNil():
     await w.contentTopicsExportLoopHandle.cancelAndWait()
+
+  for topic, peers in w.taggedMeshPeers.pairs():
+    let tag = MeshTagPrefix & topic
+    for peerId in peers:
+      w.switch.connManager.untagPeer(peerId, tag)
+  w.taggedMeshPeers.clear()
 
   # GossipSub.stop emptied the meshes without waking the health loop
   for topic in toSeq(w.topicsHealth.keys):
@@ -912,6 +994,7 @@ proc unsubscribeAll*(w: WakuRelay, pubsubTopic: PubsubTopic) =
   debug "Unsubscribe all", pubsubTopic = pubsubTopic
 
   procCall GossipSub(w).unsubscribeAll(pubsubTopic)
+  w.syncMeshTags()
   w.topicValidator.del(pubsubTopic)
   w.topicHandlers.del(pubsubTopic)
   w.topicsHealth.del(pubsubTopic)
@@ -938,6 +1021,7 @@ proc unsubscribe*(w: WakuRelay, pubsubTopic: PubsubTopic) =
   debug "Unsubscribe", pubsubTopic
   procCall GossipSub(w).unsubscribe(pubsubTopic, topicHandler)
   procCall GossipSub(w).removeValidator(pubsubTopic, topicValidator)
+  w.syncMeshTags()
 
   w.topicValidator.del(pubsubTopic)
   w.topicHandlers.del(pubsubTopic)

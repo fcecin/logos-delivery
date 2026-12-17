@@ -31,6 +31,7 @@ import
     waku_relay/protocol,
     api/events/node_events,
     waku_filter_v2/common,
+    waku_filter_v2/protocol as filter_protocol,
     waku_store/common,
     waku_peer_exchange,
     waku_metadata,
@@ -418,8 +419,10 @@ procSuite "Peer Manager":
       nodes[0].peerManager.switch.peerStore.isConnected(peerId)
 
     nodes[0].peerManager.addActiveStoreRequest(peerId)
+    nodes[0].peerManager.addActiveStoreRequest(peerId)
     check:
       nodes[0].peerManager.hasActiveStoreRequest(peerId)
+      nodes[0].switch.connManager.isProtected(peerId)
 
     await nodes[0].peerManager.evictPeer(peerId)
 
@@ -429,7 +432,13 @@ procSuite "Peer Manager":
 
     nodes[0].peerManager.removeActiveStoreRequest(peerId)
     check:
+      nodes[0].peerManager.hasActiveStoreRequest(peerId)
+      nodes[0].switch.connManager.isProtected(peerId)
+
+    nodes[0].peerManager.removeActiveStoreRequest(peerId)
+    check:
       not nodes[0].peerManager.hasActiveStoreRequest(peerId)
+      not nodes[0].switch.connManager.isProtected(peerId)
 
     await nodes[0].peerManager.evictPeer(peerId)
     checkUntilTimeout:
@@ -1730,7 +1739,9 @@ procSuite "Peer Manager":
       .get()
     pm.addPeer(peer)
 
-    check not pm.isProtected(peer.peerId)
+    check:
+      not pm.isProtected(peer.peerId)
+      not pm.switch.connManager.isProtected(peer.peerId)
 
     # Unprotecting an absent peer or tag is a no-op.
     pm.unprotect(peer.peerId, "mix")
@@ -1740,7 +1751,9 @@ procSuite "Peer Manager":
     pm.protect(peer.peerId, "mix")
     pm.protect(peer.peerId, "mix")
     pm.protect(peer.peerId, "static")
-    check pm.isProtected(peer.peerId)
+    check:
+      pm.isProtected(peer.peerId)
+      pm.switch.connManager.isProtected(peer.peerId)
 
     # Removing an unrelated tag keeps the peer protected.
     pm.unprotect(peer.peerId, "other")
@@ -1748,7 +1761,9 @@ procSuite "Peer Manager":
 
     # Removing one tag leaves the peer protected under the remaining tag.
     pm.unprotect(peer.peerId, "mix")
-    check pm.isProtected(peer.peerId)
+    check:
+      pm.isProtected(peer.peerId)
+      pm.switch.connManager.isProtected(peer.peerId)
 
     pm.switch.peerStore.setCapacity(0)
     pm.prunePeerStore()
@@ -1756,7 +1771,9 @@ procSuite "Peer Manager":
 
     # Removing the last tag unprotects the peer so prunePeerStore deletes it.
     pm.unprotect(peer.peerId, "static")
-    check not pm.isProtected(peer.peerId)
+    check:
+      not pm.isProtected(peer.peerId)
+      not pm.switch.connManager.isProtected(peer.peerId)
 
     pm.prunePeerStore()
     check not pm.switch.peerStore.peers.anyIt(it.peerId == peer.peerId)
@@ -2432,6 +2449,13 @@ proc newRelayLessPeer(node: WakuNode): Future[Switch] {.async.} =
   peerStore[ProtoBook][peerId] = peerStore[ProtoBook][peerId] & @[WakuRelayCodec]
   return switch
 
+const RelayTestTopic = "/waku/2/rs/0/0"
+
+proc noopRelayHandler(
+    topic: PubsubTopic, msg: WakuMessage
+): Future[void] {.async, gcsafe.} =
+  discard
+
 suite "Peer Manager - relay limit":
   asyncTest "the join time of a peer is kept while it is connected":
     let nodes = await newRelayNodes(2)
@@ -2599,12 +2623,7 @@ suite "Peer Manager - relay limit":
     node.peerManager.evictionGrace = ZeroDuration
 
     # Sharded peer management covers the shards that relay is subscribed to
-    proc noHandler(
-        topic: PubsubTopic, msg: WakuMessage
-    ): Future[void] {.async, gcsafe.} =
-      discard
-
-    node.wakuRelay.subscribe("/waku/2/rs/0/0", noHandler)
+    node.wakuRelay.subscribe(RelayTestTopic, noopRelayHandler)
 
     await node.connectAllTo(peers[0 ..< 8])
     let peerStore = node.peerManager.switch.peerStore
@@ -2652,3 +2671,287 @@ suite "Peer Manager - relay limit":
 
     await stream.close()
     await allFutures(idle.stop(), busy.stop(), node.stop(), peer.stop())
+
+  asyncTest "pruning spares confirmed mesh peers and orders untagged victims by join time":
+    # maxConnections 16 gives a relay peer limit of 8: 6 inbound and 2 outbound
+    let node = (await newRelayNodes(1, maxConnections = 16))[0]
+    let meshPeers = await newRelayNodes(5)
+    let untaggedPeers = await newRelayNodes(3)
+    let outboundPeer = (await newRelayNodes(1))[0]
+    defer:
+      await allFutures(
+        (@[node, outboundPeer] & meshPeers & untaggedPeers).mapIt(it.stop())
+      )
+
+    # WakuNodeBuilder reserves relayPeers div 3 (2) slots for outbound dials.
+    check:
+      node.switch.connManager.maxConnections(Direction.In) == 14
+      node.switch.connManager.maxConnections(Direction.Out) == 16
+
+    node.wakuRelay.subscribe(RelayTestTopic, noopRelayHandler)
+    for p in meshPeers:
+      p.wakuRelay.subscribe(RelayTestTopic, noopRelayHandler)
+
+    await node.connectAllTo(meshPeers)
+    checkUntilTimeout:
+      node.inRelayPeers() == 5
+      meshPeers.allIt(
+        node.switch.connManager.peerScore(it.peerInfo.peerId) == MeshPeerTagWeight
+      )
+
+    await node.peerManager.connectToNodes(@[outboundPeer.peerInfo.toRemotePeerInfo()])
+    checkUntilTimeout:
+      node.peerManager.connectedPeers(WakuRelayCodec)[1].len == 1
+
+    # Three untagged newcomers arrive inside evictionGrace; mesh peers are already past it.
+    await node.connectAllTo(untaggedPeers)
+    checkUntilTimeout:
+      node.inRelayPeers() == 8
+      untaggedPeers.allIt(node.switch.connManager.peerScore(it.peerInfo.peerId) == 0)
+
+    privateAccess(PeerManager)
+    let now = Moment.now()
+    for p in meshPeers:
+      node.peerManager.joinedAt[p.peerInfo.peerId] = now - chronos.minutes(2)
+    for p in untaggedPeers:
+      node.peerManager.joinedAt[p.peerInfo.peerId] = now
+
+    # Untagged newcomers inside evictionGrace must not displace confirmed mesh peers.
+    await node.peerManager.connectToRelayPeers()
+    check:
+      node.inRelayPeers() == 8
+      meshPeers.allIt(node.switch.isConnected(it.peerInfo.peerId))
+
+    # Once untagged peers pass evictionGrace, the two oldest untagged peers are evicted
+    # while all five confirmed mesh peers and the newest untagged peer stay.
+    node.peerManager.joinedAt[untaggedPeers[0].peerInfo.peerId] =
+      now - chronos.seconds(60)
+    node.peerManager.joinedAt[untaggedPeers[1].peerInfo.peerId] =
+      now - chronos.seconds(45)
+    node.peerManager.joinedAt[untaggedPeers[2].peerInfo.peerId] =
+      now - chronos.seconds(30)
+
+    await node.peerManager.connectToRelayPeers()
+    checkUntilTimeout:
+      node.inRelayPeers() == 6
+      not node.switch.isConnected(untaggedPeers[0].peerInfo.peerId)
+      not node.switch.isConnected(untaggedPeers[1].peerInfo.peerId)
+    check:
+      node.switch.isConnected(untaggedPeers[2].peerInfo.peerId)
+      meshPeers.allIt(node.switch.isConnected(it.peerInfo.peerId))
+
+  asyncTest "pruning trims excess confirmed mesh peers and breaks outbound starvation":
+    # maxConnections 16 gives a relay peer limit of 8: 6 inbound and 2 outbound
+    let node = (await newRelayNodes(1, maxConnections = 16))[0]
+    let meshPeers = await newRelayNodes(7)
+    let newcomers = await newRelayNodes(3)
+    let dialTarget = (await newRelayNodes(1))[0]
+    defer:
+      await allFutures((@[node, dialTarget] & meshPeers & newcomers).mapIt(it.stop()))
+
+    node.wakuRelay.subscribe(RelayTestTopic, noopRelayHandler)
+    for p in meshPeers:
+      p.wakuRelay.subscribe(RelayTestTopic, noopRelayHandler)
+
+    await node.connectAllTo(meshPeers)
+    checkUntilTimeout:
+      node.inRelayPeers() == 7
+      meshPeers.allIt(
+        node.switch.connManager.peerScore(it.peerInfo.peerId) == MeshPeerTagWeight
+      )
+
+    privateAccess(PeerManager)
+    let now = Moment.now()
+    for i, p in meshPeers:
+      node.peerManager.joinedAt[p.peerInfo.peerId] = now - chronos.seconds(120 - i * 10)
+
+    # Protecting the oldest mesh peer shifts the trim onto the next oldest one.
+    node.peerManager.protect(meshPeers[0].peerInfo.peerId, "static")
+    await node.peerManager.connectToRelayPeers()
+    checkUntilTimeout:
+      node.inRelayPeers() == 6
+      not node.switch.isConnected(meshPeers[1].peerInfo.peerId)
+    check:
+      node.switch.isConnected(meshPeers[0].peerInfo.peerId)
+      meshPeers[2 ..< 7].allIt(node.switch.isConnected(it.peerInfo.peerId))
+    node.peerManager.unprotect(meshPeers[0].peerInfo.peerId, "static")
+
+    # Three untagged newcomers inside evictionGrace fill maxRelayPeers plus its
+    # headroom (9) with 0 outbound. Pruning trims the two oldest mesh peers so
+    # freeRelaySlots becomes 1 and outbound can dial dialTarget.
+    node.switch.peerStore.delete(meshPeers[1].peerInfo.peerId)
+    await node.connectAllTo(newcomers)
+    checkUntilTimeout:
+      node.inRelayPeers() == 9
+    for p in newcomers:
+      node.peerManager.joinedAt[p.peerInfo.peerId] = Moment.now()
+    node.peerManager.addPeer(dialTarget.peerInfo.toRemotePeerInfo())
+
+    await node.peerManager.connectToRelayPeers()
+    checkUntilTimeout:
+      not node.switch.isConnected(meshPeers[0].peerInfo.peerId)
+      not node.switch.isConnected(meshPeers[2].peerInfo.peerId)
+      node.peerManager.connectedPeers(WakuRelayCodec)[1] == @[
+        dialTarget.peerInfo.peerId
+      ]
+
+  asyncTest "pruning orders tagged peers by score and keeps higher-scored peers over grace-period peers":
+    const contentTopic = "/test/1/c/proto"
+
+    let node = (await newRelayNodes(1, maxConnections = 16))[0]
+    await node.mountFilter()
+    let meshPeers = await newRelayNodes(6)
+    let filterPeer = (await newRelayNodes(1))[0]
+    await filterPeer.mountFilterClient()
+    let outboundPeer = (await newRelayNodes(1))[0]
+    defer:
+      await allFutures((@[node, filterPeer, outboundPeer] & meshPeers).mapIt(it.stop()))
+
+    node.wakuRelay.subscribe(RelayTestTopic, noopRelayHandler)
+    for p in meshPeers:
+      p.wakuRelay.subscribe(RelayTestTopic, noopRelayHandler)
+
+    await node.connectAllTo(meshPeers)
+    checkUntilTimeout:
+      node.inRelayPeers() == 6
+      meshPeers.allIt(
+        node.switch.connManager.peerScore(it.peerInfo.peerId) == MeshPeerTagWeight
+      )
+
+    await node.peerManager.connectToNodes(@[outboundPeer.peerInfo.toRemotePeerInfo()])
+    await node.connectAllTo(@[filterPeer])
+    let subRes = await filterPeer.filterSubscribe(
+      Opt.some(RelayTestTopic), contentTopic, node.peerInfo.toRemotePeerInfo()
+    )
+    check subRes.isOk()
+    let filterPeerId = filterPeer.peerInfo.peerId
+    checkUntilTimeout:
+      node.inRelayPeers() == 7
+      node.peerManager.connectedPeers(WakuRelayCodec)[1].len == 1
+      node.switch.connManager.peerScore(filterPeerId) == FilterSubscriberTagWeight
+      not node.peerManager.hasStreamOtherThan(filterPeerId, WakuRelayCodec)
+
+    privateAccess(PeerManager)
+    let now = Moment.now()
+    for p in meshPeers:
+      node.peerManager.joinedAt[p.peerInfo.peerId] = now - chronos.minutes(2)
+    node.peerManager.joinedAt[filterPeerId] = now
+
+    # A lower-scored subscriber inside evictionGrace must not displace a mesh peer.
+    await node.peerManager.connectToRelayPeers()
+    check:
+      node.inRelayPeers() == 7
+      meshPeers.allIt(node.switch.isConnected(it.peerInfo.peerId))
+
+    # Once past evictionGrace, the lower-scored subscriber is evicted first even
+    # though it joined after the confirmed mesh peers.
+    node.peerManager.joinedAt[filterPeerId] = now - chronos.minutes(1)
+    await node.peerManager.connectToRelayPeers()
+    checkUntilTimeout:
+      node.inRelayPeers() == 6
+      not node.switch.isConnected(filterPeerId)
+    check meshPeers.allIt(node.switch.isConnected(it.peerInfo.peerId))
+
+  asyncTest "filter subscribers are tagged in ConnManager and spared by idle pruning":
+    const contentTopic = "/test/1/c/proto"
+
+    let node = (await newRelayNodes(1))[0]
+    await node.mountFilter()
+    node.peerManager.idleConnTimeout = ZeroDuration
+
+    let sub = newTestWakuNode(generateSecp256k1Key())
+    await sub.start()
+    await sub.mountFilterClient()
+    let outSub = newTestWakuNode(generateSecp256k1Key())
+    await outSub.start()
+    await outSub.mountFilterClient()
+    let idle = await node.newRelayLessPeer()
+    let protectedIdle = await node.newRelayLessPeer()
+    let outIdle = newTestSwitch()
+    let filterStub = LPProtocol(codecs: @[WakuFilterSubscribeCodec])
+    filterStub.handler = proc(
+        stream: Stream, proto: string
+    ) {.async: (raises: [CancelledError]).} =
+      await stream.join()
+    outIdle.mount(filterStub)
+    await outIdle.start()
+    defer:
+      await allFutures(
+        node.stop(),
+        sub.stop(),
+        outSub.stop(),
+        idle.stop(),
+        protectedIdle.stop(),
+        outIdle.stop(),
+      )
+
+    let nodeInfo = node.peerInfo.toRemotePeerInfo()
+    let subId = sub.peerInfo.peerId
+    let outSubId = outSub.peerInfo.peerId
+    let outIdleId = outIdle.peerInfo.peerId
+
+    let subRes =
+      await sub.filterSubscribe(Opt.some(RelayTestTopic), contentTopic, nodeInfo)
+    check subRes.isOk()
+    let outConn = await node.peerManager.connectPeer(outSub.peerInfo.toRemotePeerInfo())
+    check outConn
+    let outSubRes =
+      await outSub.filterSubscribe(Opt.some(RelayTestTopic), contentTopic, nodeInfo)
+    check outSubRes.isOk()
+    await node.switch.connect(outIdleId, outIdle.peerInfo.addrs)
+    node.peerManager.protect(protectedIdle.peerInfo.peerId, "static")
+
+    # Mark filter subscribers and outbound idle peer as relay-capable without a
+    # relay stream so idle pruning evaluates them on tags and protection alone.
+    let peerStore = node.peerManager.switch.peerStore
+    checkUntilTimeout:
+      WakuFilterSubscribeCodec in peerStore[ProtoBook][outIdleId]
+    for peerId in [subId, outSubId, outIdleId]:
+      peerStore[ProtoBook][peerId] = peerStore[ProtoBook][peerId] & @[WakuRelayCodec]
+
+    let outboundBase = PeerScoring().outboundBonus
+    checkUntilTimeout:
+      node.switch.connManager.peerScore(subId) == FilterSubscriberTagWeight
+      node.switch.connManager.peerScore(outSubId) ==
+        outboundBase + FilterSubscriberTagWeight
+      node.switch.connManager.peerScore(idle.peerInfo.peerId) == 0
+      node.switch.connManager.peerScore(outIdleId) == outboundBase
+      node.peerManager.connectedPeers(WakuRelayCodec)[1].len == 0
+      not node.peerManager.hasStreamOtherThan(subId, WakuRelayCodec)
+      not node.peerManager.hasStreamOtherThan(outSubId, WakuRelayCodec)
+      @[idle.peerInfo.peerId, outIdleId, protectedIdle.peerInfo.peerId, subId, outSubId].allIt(
+        node.peerManager.connectedSince(it).isSome()
+      )
+
+    await node.peerManager.pruneIdleConns(WakuRelayCodec)
+    checkUntilTimeout:
+      not node.switch.isConnected(idle.peerInfo.peerId)
+      not node.switch.isConnected(outIdleId)
+    check:
+      node.switch.isConnected(subId)
+      node.switch.isConnected(outSubId)
+      node.switch.isConnected(protectedIdle.peerInfo.peerId)
+
+    let unsubRes = await sub.filterUnsubscribeAll(nodeInfo)
+    check unsubRes.isOk()
+    checkUntilTimeout:
+      node.switch.connManager.peerScore(subId) == 0
+
+    # Stopping via LPProtocol clears subscriber tags and unregisters peer event handlers.
+    await LPProtocol(node.wakuFilter).stop()
+    check node.switch.connManager.peerScore(outSubId) == outboundBase
+    await node.switch.disconnect(outSubId)
+    checkUntilTimeout:
+      node.peerManager.connectedSince(outSubId).isNone()
+      not outSub.switch.isConnected(node.peerInfo.peerId)
+    let reconnected =
+      await node.peerManager.connectPeer(outSub.peerInfo.toRemotePeerInfo())
+    check reconnected
+    checkUntilTimeout:
+      node.peerManager.connectedSince(outSubId).isSome()
+    check node.switch.connManager.peerScore(outSubId) == outboundBase
+
+    # Restarting via LPProtocol restores handler registration and subscriber tagging.
+    await LPProtocol(node.wakuFilter).start()
+    check node.switch.connManager.peerScore(outSubId) ==
+      outboundBase + FilterSubscriberTagWeight

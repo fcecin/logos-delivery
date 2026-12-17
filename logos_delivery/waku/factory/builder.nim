@@ -184,6 +184,17 @@ proc build*(builder: WakuNodeBuilder): Result[WakuNode, string] =
     else:
       builder.circuitRelay
 
+  let maxConnections = builder.switchMaxConnections.get(MaxConnections)
+  let relayPeers = builder.maxRelayPeers.valueOr:
+    let (relayRatio, _) = parseRelayServiceRatio(DefaultRelayServiceRatio).get()
+    int(ceil(float(maxConnections) * relayRatio))
+  let outboundReserve =
+    if maxConnections > 1:
+      min(relayPeers div 3, maxConnections - 1)
+    else:
+      0
+  let watermark = defaultWatermarkPolicy(maxConnections, relayPeers, outboundReserve)
+
   var switch: Switch
   try:
     switch = newWakuSwitch(
@@ -193,7 +204,9 @@ proc build*(builder: WakuNodeBuilder): Result[WakuNode, string] =
       quicAddress = builder.netConfig.get().quicHostAddress,
       transportFlags = {ServerFlags.ReuseAddr, ServerFlags.TcpNoDelay},
       rng = rng,
-      maxConnections = builder.switchMaxConnections.get(MaxConnections),
+      maxConnections = maxConnections,
+      outboundReserve = outboundReserve,
+      watermark = watermark,
       wssEnabled = builder.netConfig.get().wssEnabled,
       secureKeyPath = builder.switchSslSecureKey.get(""),
       secureCertPath = builder.switchSslSecureCert.get(""),
@@ -214,7 +227,7 @@ proc build*(builder: WakuNodeBuilder): Result[WakuNode, string] =
     maxServicePeers = builder.maxServicePeers,
     colocationLimit = builder.colocationLimit,
     shardedPeerManagement = builder.shardAware,
-    maxConnections = builder.switchMaxConnections.get(MaxConnections),
+    maxConnections = maxConnections,
   )
   # PeerManager.new logs the numbers and returns nil for a relay peer limit below
   # gossipsub's dHigh

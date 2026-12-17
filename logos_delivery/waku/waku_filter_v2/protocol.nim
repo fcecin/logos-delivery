@@ -23,6 +23,10 @@ const MaxContentTopicsPerRequest* = 100
 
 const MessagePushTimeout = 20.seconds
 
+const
+  FilterSubscriberTag = "filter-subscriber"
+  FilterSubscriberTagWeight* = 40
+
 type WakuFilter* = ref object of LPProtocol
   subscriptions*: FilterSubscriptions
     # a mapping of peer ids to a sequence of filter criteria
@@ -31,16 +35,39 @@ type WakuFilter* = ref object of LPProtocol
   peerRequestRateLimiter*: PerPeerRateLimiter
   subscriptionsManagerFut: Future[void]
   peerConnections: Table[PeerId, Connection]
+  taggedSubscribers: HashSet[PeerId]
+  peerEventHandler: PeerEventHandler
   messagePushTimeout*: Duration = MessagePushTimeout
+
+proc syncSubscriberTags(wf: WakuFilter) =
+  ## Reconciles `ConnManager` tags with connected active filter subscribers.
+  let switch = wf.peerManager.switch
+  let connManager = switch.connManager
+  var active = initHashSet[PeerId]()
+  for peerId in wf.subscriptions.peersSubscribed.keys:
+    if wf.subscriptions.isSubscribed(peerId) and switch.isConnected(peerId):
+      active.incl(peerId)
+
+  for peerId in wf.taggedSubscribers:
+    if peerId notin active:
+      connManager.untagPeer(peerId, FilterSubscriberTag)
+
+  for peerId in active:
+    if peerId notin wf.taggedSubscribers:
+      connManager.tagPeer(peerId, FilterSubscriberTag, FilterSubscriberTagWeight)
+
+  wf.taggedSubscribers = active
 
 proc pingSubscriber(wf: WakuFilter, peerId: PeerID): FilterSubscribeResult =
   debug "Pinging subscriber", peerId = peerId
 
   if not wf.subscriptions.isSubscribed(peerId):
+    wf.syncSubscriberTags()
     debug "Pinging peer has no subscriptions", peerId = peerId
     return err(FilterSubscribeError.notFound())
 
   wf.subscriptions.refreshSubscription(peerId)
+  wf.syncSubscriberTags()
 
   ok()
 
@@ -75,6 +102,7 @@ proc subscribe(
   (await wf.subscriptions.addSubscription(peerId, filterCriteria)).isOkOr:
     return err(FilterSubscribeError.serviceUnavailable(error))
 
+  wf.syncSubscriberTags()
   debug "Correct subscription", peerId = peerId
 
   ok()
@@ -105,9 +133,11 @@ proc unsubscribe(
     peerId = peerId, filterCriteria = filterCriteria
 
   wf.subscriptions.removeSubscription(peerId, filterCriteria).isOkOr:
+    wf.syncSubscriberTags()
     debug "Failed to remove subscription", error = $error
     return err(FilterSubscribeError.notFound())
 
+  wf.syncSubscriberTags()
   ## Note: do not remove from peerRequestRateLimiter to prevent trick with subscribe/unsubscribe loop
   ## We remove only if peerManager removes the peer
   debug "Correct unsubscription", peerId = peerId
@@ -118,12 +148,14 @@ proc unsubscribeAll(
     wf: WakuFilter, peerId: PeerID
 ): Future[FilterSubscribeResult] {.async.} =
   if not wf.subscriptions.isSubscribed(peerId):
+    wf.syncSubscriberTags()
     debug "Unsubscribing peer has no subscriptions", peerId = peerId
     return err(FilterSubscribeError.notFound())
 
   debug "Removing peer subscription", peerId = peerId
   await wf.subscriptions.removePeer(peerId)
   wf.subscriptions.cleanUp()
+  wf.syncSubscriberTags()
 
   ok()
 
@@ -271,6 +303,7 @@ proc maintainSubscriptions*(wf: WakuFilter) {.async.} =
     wf.peerRequestRateLimiter.unregister(peersToRemove)
 
   wf.subscriptions.cleanUp()
+  wf.syncSubscriberTags()
 
   ## Periodic report of number of subscriptions
   logos_delivery_filter_subscriptions.set(wf.subscriptions.peersSubscribed.len.float64)
@@ -382,9 +415,14 @@ proc initProtocolHandler(wf: WakuFilter) =
 proc onPeerEventHandler(wf: WakuFilter, peerId: PeerId, event: PeerEvent) {.async.} =
   ## These events are dispatched nim-libp2p, triggerPeerEvents proc
   case event.kind
+  of Joined:
+    if peerId in wf.subscriptions.peersSubscribed:
+      wf.syncSubscriberTags()
   of Left:
     ## Drop the previous known connection reference
     wf.peerConnections.del(peerId)
+    if peerId in wf.taggedSubscribers:
+      wf.syncSubscriberTags()
   else:
     discard
 
@@ -417,6 +455,8 @@ proc new*(
         event = event,
         error = getCurrentExceptionMsg()
 
+  wf.peerEventHandler = peerEventHandler
+  peerManager.addExtPeerEventHandler(peerEventHandler, PeerEventKind.Joined)
   peerManager.addExtPeerEventHandler(peerEventHandler, PeerEventKind.Left)
 
   wf.initProtocolHandler()
@@ -430,12 +470,31 @@ proc periodicSubscriptionsMaintenance(wf: WakuFilter) {.async.} =
     await wf.maintainSubscriptions()
     await sleepAsync(MaintainSubscriptionsInterval)
 
-proc start*(wf: WakuFilter) {.async.} =
+method start*(wf: WakuFilter) {.async: (raises: [CancelledError]).} =
+  if wf.started:
+    return
   info "Starting filter protocol"
+  if not wf.peerEventHandler.isNil():
+    wf.peerManager.addExtPeerEventHandler(wf.peerEventHandler, PeerEventKind.Joined)
+    wf.peerManager.addExtPeerEventHandler(wf.peerEventHandler, PeerEventKind.Left)
+  wf.syncSubscriberTags()
   await procCall LPProtocol(wf).start()
   wf.subscriptionsManagerFut = wf.periodicSubscriptionsMaintenance()
 
-proc stop*(wf: WakuFilter) {.async.} =
+method stop*(wf: WakuFilter) {.async: (raises: []).} =
   info "Stopping filter protocol"
-  await wf.subscriptionsManagerFut.cancelAndWait()
+  if not wf.subscriptionsManagerFut.isNil():
+    await wf.subscriptionsManagerFut.cancelAndWait()
+    wf.subscriptionsManagerFut = nil
+  if not wf.peerEventHandler.isNil():
+    wf.peerManager.switch.removePeerEventHandler(
+      wf.peerEventHandler, PeerEventKind.Joined
+    )
+    wf.peerManager.switch.removePeerEventHandler(
+      wf.peerEventHandler, PeerEventKind.Left
+    )
+  let connManager = wf.peerManager.switch.connManager
+  for peerId in wf.taggedSubscribers:
+    connManager.untagPeer(peerId, FilterSubscriberTag)
+  wf.taggedSubscribers.clear()
   await procCall LPProtocol(wf).stop()
