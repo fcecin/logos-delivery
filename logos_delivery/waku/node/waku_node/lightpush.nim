@@ -124,6 +124,9 @@ proc publishOverMix*(
   ## Publishes on a mix connection and returns within `replyTimeout`. The mix
   ## connection limits its wait for the reply, but not the first-hop dial.
   ## A cancel of this call ends the publish too.
+  # MixEntryConnection leaves closeEvent nil, while libp2p's reset checks closeEvent.isSet().
+  if conn.closeEvent.isNil():
+    conn.closeEvent = newAsyncEvent()
   let publishFut =
     node.wakuLightpushClient.publish(Opt.some(pubsubTopic), message, conn)
   let deadline = sleepAsync(replyTimeout)

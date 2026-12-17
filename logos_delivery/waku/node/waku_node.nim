@@ -391,7 +391,7 @@ proc enrBaseline*(node: WakuNode): EnrBaseline =
   ## external port stays beside its host when the local port differs.
   if node.enrPort.isSome():
     return (ip: node.enrHost, tcp: node.enrPort)
-  let ports = getPorts(node.switch.peerInfo.listenAddrs).valueOr:
+  let ports = getPorts(node.switch.addressManager.boundAddrs).valueOr:
     return (ip: node.enrHost, tcp: Opt.none(Port))
   let bound =
     if ports.tcpPort.isSome() and ports.tcpPort.get() != Port(0):
@@ -505,7 +505,7 @@ proc new*(
 
   if netConfig.extMultiAddrsOnly:
     ## libp2p announces this list as is. NetConfig.init guarantees concrete entries.
-    switch.peerInfo.announcedAddrs = netConfig.announcedAddresses
+    switch.addressManager.setAnnouncedAddrs(netConfig.announcedAddresses)
 
   ## Resolves the configured addresses against the listen addresses libp2p
   ## passes in. After the bind, this gives the announced base. The entries

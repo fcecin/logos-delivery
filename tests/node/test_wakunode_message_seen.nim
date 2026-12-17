@@ -113,7 +113,7 @@ suite "Sent messages that come back from the network":
         "subscribe"
       )
     await receiver.switch.connect(
-      publisher.peerInfo.peerId, publisher.peerInfo.listenAddrs
+      publisher.peerInfo.peerId, publisher.switch.addressManager.boundAddrs
     )
     checkUntilTimeout:
       publisher.hasMeshPeer(DefaultPubsubTopic, receiver.peerInfo.peerId)
