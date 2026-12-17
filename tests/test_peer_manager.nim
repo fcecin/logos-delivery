@@ -2642,6 +2642,66 @@ suite "Peer Manager - relay limit":
 
     await allFutures((@[node] & peers).mapIt(it.stop()))
 
+  asyncTest "sharded peer management counts multi shard inbound peers once against the inbound target":
+    # maxConnections 16 gives an inbound relay target of 6 (3 per shard across 2 shards).
+    let shards = @[0'u16, 1'u16]
+    let wakuFlags = Opt.some(CapabilitiesBitfield.init(@[Relay]))
+    let node = newTestWakuNode(
+      generateSecp256k1Key(),
+      maxConnections = 16,
+      subscribeShards = shards,
+      wakuFlags = wakuFlags,
+    )
+    let peers = toSeq(0 ..< 7).mapIt(
+        newTestWakuNode(
+          generateSecp256k1Key(), subscribeShards = shards, wakuFlags = wakuFlags
+        )
+      )
+    let allNodes = @[node] & peers
+    for n in allNodes:
+      n.mountMetadata(0, shards).isOkOr:
+        raiseAssert "failed to mount metadata: " & error
+    await allFutures(allNodes.mapIt(it.start()))
+    defer:
+      await allFutures(allNodes.mapIt(it.stop()))
+    for n in allNodes:
+      (await n.mountRelay()).isOkOr:
+        raiseAssert "failed to mount relay: " & error
+      n.peerManager.stop()
+
+    node.peerManager.evictionGrace = ZeroDuration
+    node.wakuRelay.subscribe("/waku/2/rs/0/0", noopRelayHandler)
+    node.wakuRelay.subscribe("/waku/2/rs/0/1", noopRelayHandler)
+
+    # Six untagged inbound peers on both shards sit at target 6, so none are pruned.
+    await node.connectAllTo(peers[0 ..< 6])
+    let peerStore = node.peerManager.switch.peerStore
+    checkUntilTimeout:
+      node.inRelayPeers() == 6
+      peers[0 ..< 6].allIt(
+        node.switch.connManager.peerScore(it.peerInfo.peerId) == 0 and
+          peerStore.hasShard(it.peerInfo.peerId, 0, 0) and
+          peerStore.hasShard(it.peerInfo.peerId, 0, 1)
+      )
+
+    await node.peerManager.manageRelayPeers()
+    check:
+      node.inRelayPeers() == 6
+      peers[0 ..< 6].allIt(node.switch.isConnected(it.peerInfo.peerId))
+
+    # A seventh multi-shard peer puts inbound 1 over target, so only 1 peer is pruned.
+    await node.connectAllTo(@[peers[6]])
+    checkUntilTimeout:
+      node.inRelayPeers() == 7
+      node.switch.connManager.peerScore(peers[6].peerInfo.peerId) == 0
+      peerStore.hasShard(peers[6].peerInfo.peerId, 0, 0)
+      peerStore.hasShard(peers[6].peerInfo.peerId, 0, 1)
+
+    await node.peerManager.manageRelayPeers()
+    checkUntilTimeout:
+      node.inRelayPeers() == 6
+    check peers.countIt(node.switch.isConnected(it.peerInfo.peerId)) == 6
+
   asyncTest "pruneIdleConns() closes a relay peer with no stream and keeps one with a service stream":
     let node = (await newRelayNodes(1))[0]
     await node.mountFilter()

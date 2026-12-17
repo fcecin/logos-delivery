@@ -1119,7 +1119,6 @@ proc manageRelayPeers*(pm: PeerManager) {.async.} =
     return
 
   var peersToConnect: HashSet[PeerId] # Can't use RemotePeerInfo as they are ref objects
-  var peersToDisconnect: int
 
   # Get all connected peers for Waku Relay
   var (inPeers, outPeers) = pm.connectedPeers(WakuRelayCodec)
@@ -1133,22 +1132,18 @@ proc manageRelayPeers*(pm: PeerManager) {.async.} =
 
   for shard in pm.getShards().items:
     # Filter out peer not on this shard
-    let connectedInPeers =
-      inPeers.filterIt(peerStore.hasShard(it, uint16(pm.wakuMetadata.clusterId), shard))
-
     let connectedOutPeers = outPeers.filterIt(
       peerStore.hasShard(it, uint16(pm.wakuMetadata.clusterId), shard)
     )
 
     # Calculate the difference between current values and targets
-    let inPeerDiff = connectedInPeers.len - inTarget
     let outPeerDiff = outTarget - connectedOutPeers.len
-
-    if inPeerDiff > 0:
-      peersToDisconnect += inPeerDiff
 
     if outPeerDiff <= 0:
       continue
+
+    let connectedInPeers =
+      inPeers.filterIt(peerStore.hasShard(it, uint16(pm.wakuMetadata.clusterId), shard))
 
     # Get all peers for this shard
     var connectablePeers =
@@ -1181,7 +1176,8 @@ proc manageRelayPeers*(pm: PeerManager) {.async.} =
       trace "Peer To Connect To", peerId = $peer.peerId
       peersToConnect.incl(peer.peerId)
 
-  let evicted = await pm.pruneInRelayConns(peersToDisconnect)
+  # Prune against the global inbound relay target because a peer can serve multiple shards.
+  let evicted = await pm.pruneInRelayConns(inPeers.len - pm.inRelayPeersTarget)
 
   # Slots under the relay peer limit, with the ones that pruning frees
   let freeRelaySlots = pm.maxRelayPeers - totalRelayPeers + evicted
