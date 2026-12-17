@@ -10,6 +10,9 @@ import
   libp2p/protocols/[identify, ping],
   brokers/broker_context
 
+when defined(repro_rc0):
+  import libp2p/repro_hooks
+
 import
   logos_delivery/waku/[
     waku_core,
@@ -644,9 +647,21 @@ proc evictPeer*(pm: PeerManager, peerId: PeerId) {.async.} =
   ## Policy-based eviction (relay-peer limit, IP colocation, pruning).
   ## Skips the disconnect when the peer has an in-flight store request to
   ## avoid aborting active store requests.
-  if pm.hasActiveStoreRequest(peerId):
-    trace "skipping peer eviction: active store request", peerId = peerId
-    return
+  when defined(repro_rc0):
+    if pm.hasActiveStoreRequest(peerId) or reproForceSkipNextEviction:
+      if reproForceSkipNextEviction:
+        reproForceSkipNextEviction = false
+      inc reproEvictedSkippedActiveStore
+      trace "skipping peer eviction: active store request", peerId = peerId
+      return
+    inc reproEvictedTotal
+    if not reproIsPeerInMeshCb.isNil and
+        reproIsPeerInMeshCb(pm.switch.peerInfo.peerId, peerId):
+      inc reproEvictedMeshPeers
+  else:
+    if pm.hasActiveStoreRequest(peerId):
+      trace "skipping peer eviction: active store request", peerId = peerId
+      return
   await pm.switch.disconnect(peerId)
 
 proc capablePeers*(pm: PeerManager, protocol: string): (seq[PeerId], seq[PeerId]) =
@@ -966,6 +981,13 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
     direction = if event.initiator: Outbound else: Inbound
     connectedness = Connected
     pm.joinedAt[peerId] = Moment.now()
+
+    when defined(repro_rc0):
+      if reproOldJoinedEviction:
+        let inRelayPeers = pm.connectedPeers(WakuRelayCodec)[0]
+        if inRelayPeers.len > pm.inRelayPeersTarget and
+            peerStore.hasPeer(peerId, WakuRelayCodec):
+          await pm.evictPeer(peerId)
 
     ## Apply max ip colocation limit
     if (let ip = pm.getPeerIp(peerId); ip.isSome()):
@@ -1360,7 +1382,11 @@ proc pruneInRelayConns(pm: PeerManager, amount: int): Future[int] {.async.} =
     return 0
 
   let (inRelayPeers, _) = pm.connectedPeers(WakuRelayCodec)
-  let evictable = inRelayPeers.filterIt(pm.isEvictable(it, WakuRelayCodec))
+  var evictable = inRelayPeers.filterIt(pm.isEvictable(it, WakuRelayCodec))
+  when defined(repro_rc0):
+    if reproProtectMeshOnPrune and not reproIsPeerInMeshCb.isNil:
+      let selfPid = pm.switch.peerInfo.peerId
+      evictable = evictable.filterIt(not reproIsPeerInMeshCb(selfPid, it))
   let connsToPrune = min(amount, evictable.len)
 
   for p in evictable[0 ..< connsToPrune]:
