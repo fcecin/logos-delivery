@@ -1,0 +1,291 @@
+diff -ru '--exclude=repro_hooks.nim' libp2p/dialer.nim libp2p/dialer.nim
+--- libp2p/dialer.nim	2026-12-17 08:51:04.707564585 -0300
++++ libp2p/dialer.nim	2026-12-17 10:29:07.355758548 -0300
+@@ -18,6 +18,7 @@
+   muxers/muxer,
+   multistream,
+   connmanager,
++  repro_hooks,
+   stream/connection,
+   transports/transport,
+   nameresolving/nameresolver,
+@@ -689,7 +690,7 @@
+ 
+   trace "Protocol negotiation started", stream, protocols = protos
+   let preferredProto =
+-    if self.peerStore.isNil:
++    if self.peerStore.isNil or ({.cast(gcsafe).}: reproDisableOptimistic):
+       Opt.none(string)
+     else:
+       self.peerStore.firstSupportedProtocol(stream.peerId, protos)
+diff -ru '--exclude=repro_hooks.nim' libp2p/multistream.nim libp2p/multistream.nim
+--- libp2p/multistream.nim	2026-12-17 08:51:04.703112691 -0300
++++ libp2p/multistream.nim	2026-12-17 10:29:07.351758294 -0300
+@@ -5,7 +5,7 @@
+ 
+ import std/[strutils, sequtils]
+ import chronos, results, chronicles, stew/byteutils
+-import stream/connection, protocols/protocol, utils/opt
++import stream/connection, protocols/protocol, utils/opt, repro_hooks
+ 
+ logScope:
+   topics = "libp2p multistream"
+@@ -88,6 +88,8 @@
+       LPStreamError, "Optimistic multistream protocol negotiation failed: " & $error
+     )
+   if response != s.protocol:
++    {.cast(gcsafe).}:
++      inc reproOptimisticRejections
+     raise newException(LPStreamError, "Optimistic multistream protocol rejected")
+   s.confirmed = true
+ 
+@@ -375,6 +377,14 @@
+         return true
+       debug "Inbound stream budget exceeded, rejecting incoming stream",
+         stream, protocol = proto, peerId = stream.peerId
++      {.cast(gcsafe).}:
++        if reproBarrierTarget.isSome and stream.peerId == reproBarrierTarget.get() and
++            reproBarrierRejectsRemaining > 0:
++          dec reproBarrierRejectsRemaining
++          if reproBarrierRejectsRemaining == 0:
++            inc reproBarrierFiredCount
++            if not reproBarrierReleaseCb.isNil:
++              reproBarrierReleaseCb()
+     false
+ 
+   defer:
+@@ -393,6 +403,8 @@
+     return
+ 
+   if admitted != nil:
++    {.cast(gcsafe).}:
++      reproAdmittedCodecs.add((stream.peerId, ms))
+     let h = admitted.handler
+     await h(stream, ms)
+ 
+diff -ru '--exclude=repro_hooks.nim' libp2p/protocols/pubsub/gossipsub/behavior.nim libp2p/protocols/pubsub/gossipsub/behavior.nim
+--- libp2p/protocols/pubsub/gossipsub/behavior.nim	2026-12-17 08:51:04.706629944 -0300
++++ libp2p/protocols/pubsub/gossipsub/behavior.nim	2026-12-17 10:29:07.364759119 -0300
+@@ -18,6 +18,7 @@
+     signed_envelope,
+     utils/heartbeat,
+     utils/future,
++    repro_hooks,
+   ]
+ 
+ logScope:
+@@ -419,7 +420,9 @@
+         break
+       let id = g.salt(messageId)
+       if not peer.iDontWants[0].containsOrIncl(id):
+-        savedBytes += peer.cancelQueuedRelay(id)
++        let cancelled = peer.cancelQueuedRelay(id)
++        savedBytes += cancelled
++        recordIdwRecv(g.peerInfo.peerId, peer.peerId, messageId, cancelled)
+   savedBytes
+ 
+ proc handleIWant*(
+diff -ru '--exclude=repro_hooks.nim' libp2p/protocols/pubsub/gossipsub.nim libp2p/protocols/pubsub/gossipsub.nim
+--- libp2p/protocols/pubsub/gossipsub.nim	2026-12-17 08:51:04.706859293 -0300
++++ libp2p/protocols/pubsub/gossipsub.nim	2026-12-17 10:31:35.693255388 -0300
+@@ -5,7 +5,7 @@
+ 
+ {.push raises: [].}
+ 
+-import std/[sets, sequtils]
++import std/[sets, sequtils, algorithm, tables]
+ import chronos, chronicles, metrics, results
+ import chronos/ratelimit
+ import
+@@ -27,7 +27,8 @@
+ import
+   ./gossipsub/[types, scoring, behavior, preamblestore, extensions],
+   ../../utils/heartbeat,
+-  ../../utils/future
++  ../../utils/future,
++  ../../repro_hooks
+ 
+ export types, scoring, behavior, pubsub, results
+ 
+@@ -376,9 +377,13 @@
+ ) {.gcsafe.} =
+   case event.kind
+   of PubSubPeerEventKind.StreamOpened:
++    {.cast(gcsafe).}:
++      reproStreamOpenedCount.mgetOrPut(peer.peerId, 0).inc()
+     if p.usesExtensions():
+       p.sendExtensionsControl(peer)
+   of PubSubPeerEventKind.StreamClosed:
++    {.cast(gcsafe).}:
++      reproStreamClosedCount.mgetOrPut(peer.peerId, 0).inc()
+     # If a send stream is lost, it's better to remove peer from the mesh -
+     # if it gets reestablished, the peer will be readded to the mesh, and if it
+     # doesn't, well.. then we hope the peer is going away!
+@@ -558,6 +563,7 @@
+       # skip sending IDONTWANT if peer has requested partial for topic
+   )
+ 
++  recordIdwSent(g.peerInfo.peerId, peers.len)
+   g.broadcastResponse(
+     peers, RPCMsg.withControl(ControlMessage.withIDontWant(msgId)), MessagePriority.High
+   )
+@@ -595,6 +601,16 @@
+   try:
+     let topic = msg.topic
+ 
++    var preStallUs = 0
++    {.cast(gcsafe).}:
++      if reproPreValidateJitterUs > 0:
++        preStallUs += nextRandInt(reproPreValidateJitterUs)
++      preStallUs += reproPreValidateNodeExtraUs.getOrDefault(g.peerInfo.peerId, 0)
++      if preStallUs > 0:
++        inc reproPreValidateStallsApplied
++    if preStallUs > 0:
++      await sleepAsync(chronos.microseconds(preStallUs))
++
+     proc addToSendPeers(toSendPeers: var HashSet[PubSubPeer]) =
+       g.floodsub.withValue(topic, peers):
+         toSendPeers.incl(peers[])
+@@ -615,7 +631,16 @@
+ 
+     let validation = await g.validate(msg)
+ 
++    var midDelayUs = 0
++    {.cast(gcsafe).}:
++      midDelayUs = reproMidValidateDelayUs
++      if midDelayUs > 0:
++        inc reproMidValidateDelaysApplied
++    if midDelayUs > 0:
++      await sleepAsync(chronos.microseconds(midDelayUs))
++
+     let seenPeers = g.validationSeen.getOrDefault(saltedId)
++    recordValidationDupSaved(g.peerInfo.peerId, seenPeers.len)
+     libp2p_gossipsub_duplicate_during_validation.inc(seenPeers.len.int64)
+     libp2p_gossipsub_saved_bytes.inc(
+       (msg.data.len * seenPeers.len).int64, labelValues = ["validation_duplicate"]
+@@ -661,20 +686,34 @@
+       if not it.holdsIDontWant(saltedId):
+         return false
+ 
++      recordIdwSavedPreRelay(g.peerInfo.peerId)
+       libp2p_gossipsub_idontwant_saved_messages.inc()
+       libp2p_gossipsub_saved_bytes.inc(msg.data.len.int64, labelValues = ["idontwant"])
+       true
+ 
+     toSendPeers.exclIfIt(isMsgInIdontWant(it))
+ 
++    var orderedPeers = toSeq(toSendPeers)
++    {.cast(gcsafe).}:
++      if reproProfilerEnabled:
++        let selfPid = g.peerInfo.peerId
++        orderedPeers.sort(proc(a, b: PubSubPeer): int =
++          cmp(peerSortKey(selfPid, a.peerId), peerSortKey(selfPid, b.peerId))
++        )
++        inc reproOrderAppliedCount
++        var sentIds = initHashSet[PeerId]()
++        for sp in orderedPeers:
++          sentIds.incl(sp.peerId)
++        recordRelayCheck(selfPid, msgId, sentIds)
++
+     g.extensionsState.preambleBroadcastIfNotReceiving(
+-      RPCMsg.withPreamble(topic, msgId, msg.data.len), toSendPeers.mapIt(it.peerId)
++      RPCMsg.withPreamble(topic, msgId, msg.data.len), orderedPeers.mapIt(it.peerId)
+     )
+ 
+     # In theory, if topics are the same in all messages, we could batch - we'd
+     # also have to be careful to only include validated messages
+     g.broadcastResponse(
+-      toSendPeers,
++      orderedPeers,
+       RPCMsg.withMessages(msg),
+       MessagePriority.Low,
+       relayedSaltedId = Opt.some(saltedId),
+@@ -870,11 +909,13 @@
+         let delay = Moment.now() - g.firstSeen(msgIdSalted)
+         g.rewardDelivered(peer, topic, false, delay)
+ 
++      recordMsgRecv(g.peerInfo.peerId, isDup = true)
+       libp2p_gossipsub_duplicate.inc()
+ 
+       # onto the next message
+       continue
+ 
++    recordMsgRecv(g.peerInfo.peerId, isDup = false)
+     libp2p_gossipsub_received.inc()
+ 
+     # g.anonymize needs no evaluation when receiving messages
+@@ -1148,12 +1189,38 @@
+         RPCMsg.withPreamble(topic, msgId, msg.data.len), peers.mapIt(it.peerId)
+       )
+ 
+-  g.broadcast(
+-    peers,
+-    RPCMsg.withMessages(msg),
+-    MessagePriority.Medium,
+-    useCustomStream = pubParams.useCustomStream,
+-  )
++  var orderedPubPeers = toSeq(peers)
++  var floodPacingUs = 0
++  {.cast(gcsafe).}:
++    if reproProfilerEnabled:
++      let selfPid = g.peerInfo.peerId
++      orderedPubPeers.sort(proc(a, b: PubSubPeer): int =
++        cmp(peerSortKey(selfPid, a.peerId), peerSortKey(selfPid, b.peerId))
++      )
++      inc reproOrderAppliedCount
++      floodPacingUs = reproFloodPacingUsPerPeer
++
++  if floodPacingUs > 0:
++    let rpc = RPCMsg.withMessages(msg)
++    for idx, p in orderedPubPeers:
++      g.broadcast(
++        @[p],
++        rpc,
++        MessagePriority.Medium,
++        useCustomStream = pubParams.useCustomStream,
++      )
++      if idx < orderedPubPeers.high:
++        try:
++          await sleepAsync(chronos.microseconds(floodPacingUs))
++        except CancelledError:
++          break
++  else:
++    g.broadcast(
++      orderedPubPeers,
++      RPCMsg.withMessages(msg),
++      MessagePriority.Medium,
++      useCustomStream = pubParams.useCustomStream,
++    )
+ 
+   libp2p_pubsub_messages_published.inc(
+     peers.len.int64, labelValues = [g.topicLabel(topic)]
+diff -ru '--exclude=repro_hooks.nim' libp2p/protocols/pubsub/pubsubpeer.nim libp2p/protocols/pubsub/pubsubpeer.nim
+--- libp2p/protocols/pubsub/pubsubpeer.nim	2026-12-17 08:51:04.706187580 -0300
++++ libp2p/protocols/pubsub/pubsubpeer.nim	2026-12-17 10:29:07.360758866 -0300
+@@ -16,7 +16,8 @@
+   ../../crypto/crypto,
+   ../../logging,
+   ../../utils/shortlog,
+-  ../../utils/future
++  ../../utils/future,
++  ../../repro_hooks
+ 
+ export peerid, connection, deques, extensions
+ 
+@@ -885,6 +886,16 @@
+       (nil, ctSlow)
+ 
+   if not slowPath:
++    var simDelayUs = 0
++    {.cast(gcsafe).}:
++      if reproWireSimEnabled:
++        simDelayUs = reproLanOneWayUs + nextRandInt(reproLanJitterUs)
++        if reproLanBytesPerMs > 0:
++          simDelayUs += (msg.len * 1000) div reproLanBytesPerMs
++        inc reproWireDelaysApplied
++        reproWireDelaySumUs += simDelayUs.int64
++    if simDelayUs > 0:
++      await sleepAsync(chronos.microseconds(simDelayUs))
+     trace "sending encoded msg to peer",
+       streamType = $streamType, stream, messageSize = msg.len
+     let f = stream.writeLp(msg)
