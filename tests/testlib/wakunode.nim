@@ -174,10 +174,10 @@ proc newTestWakuNode*(
   return builder.build().get()
 
 proc boundTcpPort*(node: WakuNode): Port =
-  let ports = getPorts(node.switch.peerInfo.listenAddrs).valueOr:
+  let ports = getPorts(node.switch.addressManager.boundAddrs).valueOr:
     raiseAssert "getPorts failed: " & error
   if ports.tcpPort.isNone():
-    raiseAssert "no tcp listen address in " & $node.switch.peerInfo.listenAddrs
+    raiseAssert "no tcp listen address in " & $node.switch.addressManager.boundAddrs
   ports.tcpPort.get()
 
 proc hasMeshPeer*(relay: WakuRelay, topic: PubsubTopic, peer: PeerId): bool =

@@ -36,7 +36,7 @@ requires "nim >= 2.2.12",
   "protobuf_serialization",
   "faststreams",
   # Networking & P2P
-  "libp2p == 2.5.2",
+  "libp2p#5d06b6f3df82c6e0c4d2b3996e4bb2311d03ed5f",
   # 0.9.0 is the locked version; an unversioned "eth" resolves to nim-eth HEAD,
   # which no longer ships eth/p2p/discoveryv5/enr.
   "eth == 0.9.0",
@@ -63,7 +63,7 @@ requires "nim >= 2.2.12",
   "stew",
   "stint",
   # v0.2.3
-  "https://github.com/status-im/nim-metrics#b56bfb8656bd135f0be17d4da95680e86f71e8b4",
+  "metrics == 0.2.3",
   "regex",
   "unicodedb",
   "results",

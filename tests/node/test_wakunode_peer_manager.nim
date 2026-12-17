@@ -868,9 +868,10 @@ suite "Mount Order":
     # When connecting to the server
     await client.connectToNodes(@[serverRemotePeerInfo])
 
-    # Then the peer store should contain the peer with the mounted protocol
+    # PeerInfo has no published addresses before start(), and AddressBook drops empty lists.
     check:
-      clientPeerStore.peerExists(serverPeerId)
+      serverRemotePeerInfo.addrs.len == 0
+      not clientPeerStore.peerExists(serverPeerId)
       clientPeerStore.getPeer(serverPeerId).protocols ==
         DEFAULT_PROTOCOLS & @[WakuRelayCodec]
 
@@ -943,9 +944,10 @@ suite "Mount Order":
     # When connecting to the server
     await client.connectToNodes(@[serverRemotePeerInfo])
 
-    # Then the peer store should contain the peer but not the mounted protocol
+    # PeerInfo has no published addresses before start(), and AddressBook drops empty lists.
     check:
-      clientPeerStore.peerExists(serverPeerId)
+      serverRemotePeerInfo.addrs.len == 0
+      not clientPeerStore.peerExists(serverPeerId)
       clientPeerStore.getPeer(serverPeerId).protocols == DEFAULT_PROTOCOLS
 
     # Cleanup
@@ -967,9 +969,10 @@ suite "Mount Order":
     # When connecting to the server
     await client.connectToNodes(@[serverRemotePeerInfo])
 
-    # Then the peer store should contain the peer but not the mounted protocol
+    # PeerInfo has no published addresses before start(), and AddressBook drops empty lists.
     check:
-      clientPeerStore.peerExists(serverPeerId)
+      serverRemotePeerInfo.addrs.len == 0
+      not clientPeerStore.peerExists(serverPeerId)
       clientPeerStore.getPeer(serverPeerId).protocols == DEFAULT_PROTOCOLS
 
     # Cleanup

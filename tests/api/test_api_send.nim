@@ -1145,6 +1145,10 @@ suite "Waku API - Send":
   asyncTest "Edge sender sends through a static node that was down at its start":
     let lightpushNodeAddr =
       $lightpushNodePeerInfo.addrs[0] & "/p2p/" & $lightpushNodePeerId
+    # Pin the bound ports before stopping so the restart re-binds the same address.
+    lightpushNode.switch.addressManager.setListenAddrs(
+      lightpushNode.switch.addressManager.boundAddrs
+    )
     await lightpushNode.stop()
 
     var conf = defaultTestNodeConf(messaging_conf.LogosDeliveryMode.Edge)

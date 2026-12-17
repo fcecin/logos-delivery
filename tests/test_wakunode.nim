@@ -191,9 +191,9 @@ suite "WakuNode":
       announcedEndpoint = MultiAddress.init(extIp.get(), tcpProtocol, extPort.get())
 
     check:
-      # Check that underlying peer info contains only bindIp before starting
-      node.switch.peerInfo.listenAddrs.len == 1
-      node.switch.peerInfo.listenAddrs.contains(bindEndpoint)
+      # Check that address manager contains only bindIp before starting
+      node.switch.addressManager.boundAddrs.len == 1
+      node.switch.addressManager.boundAddrs.contains(bindEndpoint)
       # Underlying peer info has not updated addrs before starting
       node.switch.peerInfo.addrs.len == 0
 
@@ -205,9 +205,9 @@ suite "WakuNode":
     check:
       node.started
       # The port-0 listen addr is replaced by the port the OS assigned
-      node.switch.peerInfo.listenAddrs.len == 1
-      $node.switch.peerInfo.listenAddrs[0] != $bindEndpoint
-      ($node.switch.peerInfo.listenAddrs[0]).startsWith("/ip4/0.0.0.0/tcp/")
+      node.switch.addressManager.boundAddrs.len == 1
+      $node.switch.addressManager.boundAddrs[0] != $bindEndpoint
+      ($node.switch.addressManager.boundAddrs[0]).startsWith("/ip4/0.0.0.0/tcp/")
       # Check that underlying peer info is updated with announced address
       node.switch.peerInfo.addrs.len == 1
       node.switch.peerInfo.addrs.contains(announcedEndpoint)

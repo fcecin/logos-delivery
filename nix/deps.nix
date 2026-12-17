@@ -53,7 +53,7 @@
   };
 
   unittest2 = pkgs.fetchgit {
-    url = "https://github.com/status-im/nim-unittest2";
+    url = "https://github.com/status-im/nim-unittest2.git";
     rev = "19701632b4f287b3012a5e435a9d829b0f66c605";
     sha256 = "1k3143m3w57dfnb4nakl1b50qb63gwgjh524461yfkzg642vww9f";
     fetchSubmodules = true;
@@ -187,8 +187,8 @@
 
   lsquic = pkgs.fetchgit {
     url = "https://github.com/vacp2p/nim-lsquic";
-    rev = "f09db7565f79327c76faff547b1a33bfaf68d047";
-    sha256 = "1kn468r17szslqbv31s46pyxa0hjcgdckd3ksv4vm2zhk700lxs7";
+    rev = "3d4684e2480643db73a1ab4fd14cd0b8be94ad8d";
+    sha256 = "1jwdbn4jmjrcczkga4gy2wfjjnlyg9mq37v5kc9lhgg1f20d08ba";
     fetchSubmodules = true;
   };
 
@@ -278,8 +278,8 @@
 
   libp2p = pkgs.fetchgit {
     url = "https://github.com/vacp2p/nim-libp2p";
-    rev = "7a92a5b1991c7cdaa6b1a74fee5ff43aa9591acf";
-    sha256 = "13gv0d4qfnn0w99g5vn87m4h0idk2m2s6w29sp43r0ybql3cfg7g";
+    rev = "5d06b6f3df82c6e0c4d2b3996e4bb2311d03ed5f";
+    sha256 = "1d1s5hbmd750h7hj48i656fq12b5kqhj6b36ypg8vpqzikshiqk4";
     fetchSubmodules = true;
   };
 

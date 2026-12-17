@@ -719,7 +719,7 @@ asynctest "Start a node based on default test configuration":
 
   # Default conf has p2pTcpPort=0, so the OS must have assigned a real port.
   var hasNonZeroTcp = false
-  for a in node.switch.peerInfo.listenAddrs:
+  for a in node.switch.addressManager.boundAddrs:
     let s = $a
     if ("/tcp/" in s) and not ("/tcp/0" in s):
       hasNonZeroTcp = true

@@ -374,7 +374,7 @@ converter toRemotePeerInfo*(peerInfo: PeerInfo): RemotePeerInfo =
   ## Useful for testing or internal connections
   RemotePeerInfo(
     peerId: peerInfo.peerId,
-    addrs: peerInfo.listenAddrs,
+    addrs: peerInfo.addrs,
     enr: Opt.none(enr.Record),
     protocols: peerInfo.protocols,
     shards: @[],

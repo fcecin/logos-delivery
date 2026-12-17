@@ -60,7 +60,7 @@ proc dialConfirmed(
   return true
 
 proc syncToBoundPort(node: WakuNode, key: keys.PrivateKey) =
-  let addrs = node.switch.peerInfo.listenAddrs
+  let addrs = node.switch.addressManager.boundAddrs
   node.switch.peerInfo.addrs = addrs
   node.announcedAddresses = addrs
   node.enr.update(key, tcpPort = Opt.some(node.boundTcpPort())).isOkOr:

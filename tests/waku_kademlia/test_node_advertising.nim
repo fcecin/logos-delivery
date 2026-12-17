@@ -5,7 +5,7 @@ import testutils/unittests, chronos, results
 import mix_rln_spam_protection/module_api
 import libp2p/extended_peer_record
 import libp2p/protocols/service_discovery/types as sd_types
-import libp2p/protocols/kademlia/types
+import libp2p/protocols/kademlia/[protobuf, store, types]
 import libp2p/protocols/connectivity/autonat/types as autonat_types
 import libp2p_mix, libp2p_mix/curve25519
 import
@@ -39,9 +39,11 @@ proc selfRecordKey(node: WakuNode): RecordKey =
 proc publishedRecord(node: WakuNode): Opt[ExtendedPeerRecord] =
   ## The self record the protocol stored in its own table.
   let disco = node.wakuKademlia.protocol
-  let entry = disco.dataTable.get(node.selfRecordKey()).valueOr:
+  let stored = disco.store.getValue(node.selfRecordKey(), UnixTimestamp.now()).valueOr:
     return Opt.none(ExtendedPeerRecord)
-  let record = SignedExtendedPeerRecord.decode(entry.value.toBytes()).valueOr:
+  let entry = stored.valueOr:
+    return Opt.none(ExtendedPeerRecord)
+  let record = SignedExtendedPeerRecord.decode(entry.record.value.toBytes()).valueOr:
     return Opt.none(ExtendedPeerRecord)
   Opt.some(record.data)
 
@@ -108,7 +110,7 @@ suite "Waku Kademlia node advertising":
     await node.stop()
     check not node.isAdvertised(service)
     ## The stored record survives the stop. Delete it so the restart must publish anew.
-    node.wakuKademlia.protocol.dataTable.del(node.selfRecordKey())
+    check node.wakuKademlia.protocol.store.delValue(node.selfRecordKey()).isOk()
 
     await node.start()
     check node.isAdvertised(service)
