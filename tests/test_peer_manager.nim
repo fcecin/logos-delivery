@@ -2755,3 +2755,80 @@ suite "Peer Manager - relay limit":
 
     await stream.close()
     await allFutures(idle.stop(), busy.stop(), node.stop(), peer.stop())
+
+  asyncTest "a peer using a suffixed relay codec counts toward the inbound target":
+    privateAccess(PeerManager)
+    # maxConnections 16 gives a relay peer limit of 8: 6 inbound and 2 outbound
+    let node = (await newRelayNodes(1, maxConnections = 16))[0]
+    let peers = await newRelayNodes(6)
+    let suffixedCodec = WakuRelayCodec & "-beta2"
+    node.peerManager.evictionGrace = chronos.hours(1)
+
+    await node.connectAllTo(peers)
+    checkUntilTimeout:
+      node.inRelayPeers() == 6
+      node.peerManager.getNumStreams(WakuRelayCodec)[0] == 6
+
+    let suffixed = newTestSwitch()
+    await suffixed.start()
+    let stream =
+      await suffixed.dial(node.peerInfo.peerId, node.peerInfo.addrs, suffixedCodec)
+    let suffixedId = suffixed.peerInfo.peerId
+    checkUntilTimeout:
+      suffixedId in node.wakuRelay.peers
+      node.peerManager.connectedSince(suffixedId).isSome()
+
+    check:
+      suffixedId in node.peerManager.connectedPeers(WakuRelayCodec)[0]
+      node.inRelayPeers() == 7
+      node.peerManager.getNumStreams(WakuRelayCodec)[0] == 7
+      not node.peerManager.hasStreamOtherThan(suffixedId, WakuRelayCodec)
+
+    # Backdate only the suffixed peer past evictionGrace so pruning must pick it
+    node.peerManager.joinedAt[suffixedId] = Moment.now() - chronos.hours(2)
+    await node.peerManager.connectToRelayPeers()
+
+    checkUntilTimeout:
+      not node.switch.isConnected(suffixedId)
+      node.inRelayPeers() == 6
+
+    await stream.close()
+    await suffixed.stop()
+    await allFutures((@[node] & peers).mapIt(it.stop()))
+
+  asyncTest "pruneIdleConns() closes an idle peer with a suffixed relay codec and keeps non-relay peers":
+    let node = (await newRelayNodes(1))[0]
+    await node.mountFilter()
+    let suffixedCodec = WakuRelayCodec & "-beta2"
+    node.peerManager.idleConnTimeout = ZeroDuration
+
+    proc newStubPeer(codec: string): Future[Switch] {.async.} =
+      let switch = newTestSwitch()
+      let stub = LPProtocol(codecs: @[codec])
+      stub.handler = proc(
+          stream: Stream, proto: string
+      ) {.async: (raises: [CancelledError]).} =
+        await stream.join()
+      switch.mount(stub)
+      await switch.start()
+      await switch.connect(node.peerInfo.peerId, node.peerInfo.addrs)
+      return switch
+
+    let idleSuffixed = await newStubPeer(suffixedCodec)
+    let nonRelay = await newStubPeer(WakuFilterSubscribeCodec)
+    let idleId = idleSuffixed.peerInfo.peerId
+    let nonRelayId = nonRelay.peerInfo.peerId
+    let peerStore = node.peerManager.switch.peerStore
+    checkUntilTimeout:
+      suffixedCodec in peerStore[ProtoBook][idleId]
+      WakuFilterSubscribeCodec in peerStore[ProtoBook][nonRelayId]
+      node.peerManager.connectedSince(idleId).isSome()
+      node.peerManager.connectedSince(nonRelayId).isSome()
+
+    await node.peerManager.pruneIdleConns(WakuRelayCodec)
+
+    checkUntilTimeout:
+      not node.switch.isConnected(idleId)
+    check node.switch.isConnected(nonRelayId)
+
+    await allFutures(idleSuffixed.stop(), nonRelay.stop(), node.stop())

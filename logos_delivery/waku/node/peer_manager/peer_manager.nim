@@ -648,16 +648,17 @@ proc connectedPeers*(
     pm: PeerManager, protocol: string = ""
 ): (seq[PeerId], seq[PeerId]) =
   ## Returns the PeerIds of peers with an active socket connection.
-  ## If a protocol is specified, it returns peers that currently have one
-  ## or more active logical streams for that protocol.
+  ## If a protocol is specified, it returns peers with an active stream
+  ## matching `protocol` through `protocolMatcher`.
 
   var inPeers: seq[PeerId]
   var outPeers: seq[PeerId]
+  let matcher = protocolMatcher(protocol)
 
   for peerId, muxers in pm.switch.connManager.getConnections():
     for peerConn in muxers:
       let streams = peerConn.getStreams()
-      if protocol.len == 0 or streams.anyIt(it.protocol == protocol):
+      if protocol.len == 0 or streams.anyIt(matcher(it.protocol)):
         if peerConn.connection.transportDir == Direction.In:
           inPeers.add(peerId)
         elif peerConn.connection.transportDir == Direction.Out:
@@ -857,13 +858,16 @@ proc reconnectPeers*(
   await allFutures(peersToReconnect.mapIt(pm.connectToNodes(@[it])))
 
 proc getNumStreams*(pm: PeerManager, protocol: string): (int, int) =
+  ## Returns the count of inbound and outbound open streams matching `protocol`
+  ## through `protocolMatcher`.
   var
     numStreamsIn = 0
     numStreamsOut = 0
+  let matcher = protocolMatcher(protocol)
   for peerId, muxers in pm.switch.connManager.getConnections():
     for peerConn in muxers:
       for stream in peerConn.getStreams():
-        if stream.protocol == protocol:
+        if matcher(stream.protocol):
           if stream.dir == Direction.In:
             numStreamsIn += 1
           elif stream.dir == Direction.Out:
@@ -1313,11 +1317,12 @@ proc prunePeerStoreLoop(pm: PeerManager) {.async.} =
     await sleepAsync(PrunePeerStoreInterval)
 
 proc hasStreamOtherThan*(pm: PeerManager, peerId: PeerId, protocol: string): bool =
-  ## Returns whether the peer holds an open stream of a protocol other than
-  ## `protocol` and libp2p's base protocols.
+  ## Returns whether the peer holds an open stream whose protocol does not
+  ## match `protocol` through `protocolMatcher` and is not a libp2p base protocol.
+  let matcher = protocolMatcher(protocol)
   for muxer in pm.switch.connManager.getConnections().getOrDefault(peerId):
     for stream in muxer.getStreams():
-      if stream.protocol.len > 0 and stream.protocol != protocol and
+      if stream.protocol.len > 0 and not matcher(stream.protocol) and
           stream.protocol notin BaseLibp2pProtocols and not stream.isClosed:
         return true
   return false
@@ -1336,9 +1341,9 @@ proc mounts(pm: PeerManager, protocol: string): bool =
   pm.switch.ms.handlers.anyIt(protocol in it.protos)
 
 proc pruneIdleConns*(pm: PeerManager, protocol: string) {.async.} =
-  ## Closes the connection to each peer that supports `protocol`, joined more than
-  ## `idleConnTimeout` ago and holds no stream, neither of `protocol` nor of another
-  ## protocol.
+  ## Closes the connection to each peer matching `protocol` through
+  ## `protocolMatcher` that joined more than `idleConnTimeout` ago and holds no
+  ## open stream.
   if not pm.mounts(protocol):
     # A node that does not mount `protocol` reaches these peers only through other
     # protocols
@@ -1346,10 +1351,11 @@ proc pruneIdleConns*(pm: PeerManager, protocol: string) {.async.} =
 
   let (inPeers, outPeers) = pm.connectedPeers(protocol)
   let streamPeers = (inPeers & outPeers).toHashSet()
+  let matcher = protocolMatcher(protocol)
   let now = Moment.now()
 
   for peerId in toSeq(pm.switch.connManager.getConnections().keys):
-    if peerId in streamPeers or not pm.switch.peerStore.hasPeer(peerId, protocol):
+    if peerId in streamPeers or not pm.switch.peerStore.hasPeer(peerId, matcher):
       continue
     let joined = pm.connectedSince(peerId).valueOr:
       continue
