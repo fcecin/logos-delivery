@@ -89,6 +89,10 @@ const
   # Max peers that we allow from the same IP
   DefaultColocationLimit* = 5
 
+  DefaultRelayServiceRatio* = "50:50"
+
+  StoreRequestProtectionTag = "store-req"
+
 type ConnectionChangeHandler* = proc(
   peerId: PeerId, peerEvent: PeerEventKind
 ): Future[void] {.gcsafe, raises: [Defect].}
@@ -125,8 +129,8 @@ type PeerManager* = ref object
     ## Time a new peer gets to open a stream before pruning may pick it.
   idleConnTimeout*: chronos.Duration
     ## Connection age from which `pruneIdleConns` closes a peer that holds no stream.
-  protectedPeers: Table[PeerId, HashSet[string]]
-    ## Peers kept through the disconnected passes of `prunePeerStore`, by tag.
+  staticPeers: HashSet[PeerId]
+    ## Static peers currently protected under `StaticProtectionTag` in `ConnManager`.
 
 #~~~~~~~~~~~~~~~~~~~#
 # Helper Functions  #
@@ -191,33 +195,31 @@ proc addPeer*(
     pm.storage.insertOrReplace(remotePeerInfo)
 
 proc protect*(pm: PeerManager, peerId: PeerId, tag: string) {.gcsafe.} =
-  ## Keeps `peerId` through the disconnected passes of `prunePeerStore` under `tag`.
-  ## Failed peer manager dials can still delete the peer.
-  pm.protectedPeers.withValue(peerId, tags):
-    tags[].incl(tag)
-    return
-  var tags = initHashSet[string](initialSize = 2)
-  tags.incl(tag)
-  pm.protectedPeers[peerId] = tags
+  ## Protects `peerId` in `ConnManager` and through the disconnected passes of
+  ## `prunePeerStore` under `tag`.
+  ## Failed peer manager dials can still delete the peer from the peer store.
+  pm.switch.connManager.protect(peerId, tag)
 
 proc unprotect*(pm: PeerManager, peerId: PeerId, tag: string) {.gcsafe.} =
-  ## Removes `tag` from `peerId`. The peer loses protection when no tag remains.
-  var removeKey = false
-  pm.protectedPeers.withValue(peerId, tags):
-    tags[].excl(tag)
-    removeKey = tags[].len == 0
-  if removeKey:
-    pm.protectedPeers.del(peerId)
+  ## Removes `tag` from `peerId`.
+  ## The peer loses protection when no tag remains.
+  let stillProtected = pm.switch.connManager.unprotect(peerId, tag)
+  if stillProtected:
+    trace "Peer remains protected under other tags",
+      peerId = shortLog(peerId), tag = tag
 
 proc isProtected*(pm: PeerManager, peerId: PeerId): bool {.gcsafe.} =
-  ## Returns true when `peerId` holds at least one protection tag.
-  peerId in pm.protectedPeers
+  ## Returns true when `peerId` holds at least one protection tag in `ConnManager`.
+  pm.switch.connManager.isProtected(peerId)
 
 proc getPeer*(pm: PeerManager, peerId: PeerId): RemotePeerInfo =
   return pm.switch.peerStore.getPeer(peerId)
 
 proc addActiveStoreRequest*(pm: PeerManager, peerId: PeerId) {.gcsafe.} =
-  pm.activeStoreRequests.mgetOrPut(peerId, 0).inc()
+  let count = pm.activeStoreRequests.mgetOrPut(peerId, 0) + 1
+  pm.activeStoreRequests[peerId] = count
+  if count == 1:
+    pm.switch.connManager.protect(peerId, StoreRequestProtectionTag)
 
 proc removeActiveStoreRequest*(pm: PeerManager, peerId: PeerId) {.gcsafe.} =
   let count = pm.activeStoreRequests.getOrDefault(peerId, 0)
@@ -227,6 +229,10 @@ proc removeActiveStoreRequest*(pm: PeerManager, peerId: PeerId) {.gcsafe.} =
   let newCount = count - 1
   if newCount <= 0:
     pm.activeStoreRequests.del(peerId)
+    let stillProtected =
+      pm.switch.connManager.unprotect(peerId, StoreRequestProtectionTag)
+    if stillProtected:
+      trace "Store peer remains protected under other tags", peerId = shortLog(peerId)
   else:
     pm.activeStoreRequests[peerId] = newCount
 
@@ -1293,8 +1299,11 @@ proc hasStreamOtherThan*(pm: PeerManager, peerId: PeerId, protocol: string): boo
   return false
 
 proc isEvictable(pm: PeerManager, peerId: PeerId, protocol: string): bool =
-  ## Returns whether pruning the peers of `protocol` may evict the peer: it joined
-  ## more than `evictionGrace` ago and holds no stream of another protocol.
+  ## Returns whether pruning the peers of `protocol` may evict the peer: it is
+  ## unprotected in `ConnManager`, joined more than `evictionGrace` ago, and
+  ## holds no stream of another protocol.
+  if pm.switch.connManager.isProtected(peerId):
+    return false
   let joined = pm.connectedSince(peerId).valueOr:
     # A peer whose join is not recorded yet has only just connected
     return false
@@ -1306,9 +1315,9 @@ proc mounts(pm: PeerManager, protocol: string): bool =
   pm.switch.ms.handlers.anyIt(protocol in it.protos)
 
 proc pruneIdleConns*(pm: PeerManager, protocol: string) {.async.} =
-  ## Closes the connection to each peer that supports `protocol`, joined more than
-  ## `idleConnTimeout` ago and holds no stream, neither of `protocol` nor of another
-  ## protocol.
+  ## Closes the connection to each unprotected, untagged peer that supports
+  ## `protocol`, joined more than `idleConnTimeout` ago, and holds no stream of
+  ## `protocol` or another protocol.
   if not pm.mounts(protocol):
     # A node that does not mount `protocol` reaches these peers only through other
     # protocols
@@ -1316,10 +1325,22 @@ proc pruneIdleConns*(pm: PeerManager, protocol: string) {.async.} =
 
   let (inPeers, outPeers) = pm.connectedPeers(protocol)
   let streamPeers = (inPeers & outPeers).toHashSet()
+  let connManager = pm.switch.connManager
   let now = Moment.now()
 
-  for peerId in toSeq(pm.switch.connManager.getConnections().keys):
+  for peerId in toSeq(connManager.getConnections().keys):
     if peerId in streamPeers or not pm.switch.peerStore.hasPeer(peerId, protocol):
+      continue
+    if connManager.isProtected(peerId):
+      continue
+    # Peers scoring above their direction baseline hold active protocol tags
+    # (such as filter subscribers without an open push stream yet).
+    let baseScore =
+      if connManager.selectMuxer(peerId, Direction.Out).isNil():
+        0
+      else:
+        PeerScoring().outboundBonus
+    if connManager.peerScore(peerId) > baseScore:
       continue
     let joined = pm.connectedSince(peerId).valueOr:
       continue
@@ -1356,18 +1377,82 @@ proc relayConnectivityLoop*(pm: PeerManager) {.async.} =
 
 proc pruneInRelayConns(pm: PeerManager, amount: int): Future[int] {.async.} =
   ## Evicts at most `amount` inbound relay peers and returns how many it evicts.
+  ## Candidates are ordered by `ConnManager.peerScore` ascending, then join time
+  ## ascending, matching `ConnManager` watermark trimming.
   if amount <= 0:
     return 0
 
-  let (inRelayPeers, _) = pm.connectedPeers(WakuRelayCodec)
-  let evictable = inRelayPeers.filterIt(pm.isEvictable(it, WakuRelayCodec))
-  let connsToPrune = min(amount, evictable.len)
+  let (inRelayPeers, outRelayPeers) = pm.connectedPeers(WakuRelayCodec)
+  let connManager = pm.switch.connManager
+  let now = Moment.now()
 
-  for p in evictable[0 ..< connsToPrune]:
+  var seen = initHashSet[PeerId]()
+  var untagged: seq[(int, Moment, PeerId)]
+  var tagged: seq[(int, Moment, PeerId)]
+  var nonEvictableTaggedScores: seq[int]
+
+  for p in inRelayPeers:
+    if seen.containsOrIncl(p):
+      continue
+    let score = connManager.peerScore(p)
+    if not pm.isEvictable(p, WakuRelayCodec):
+      if score > 0:
+        nonEvictableTaggedScores.add(score)
+      continue
+    let joined = pm.connectedSince(p).get(now)
+    if score > 0:
+      tagged.add((score, joined, p))
+    else:
+      untagged.add((score, joined, p))
+
+  proc cmpCandidate(a, b: (int, Moment, PeerId)): int =
+    if a[0] != b[0]:
+      cmp(a[0], b[0])
+    else:
+      a[1].cmp(b[1])
+
+  untagged.sort(cmpCandidate)
+  tagged.sort(cmpCandidate)
+
+  var toPrune = newSeqOfCap[PeerId](min(amount, untagged.len + tagged.len))
+  for (_, _, p) in untagged:
+    if toPrune.len >= amount:
+      break
+    toPrune.add(p)
+
+  # Keep positive-scored peers (confirmed mesh peers, filter subscribers) from
+  # being displaced by lower-scored or untagged peers inside `evictionGrace`.
+  # Trim them only when peers at or above the candidate's score exceed
+  # `inRelayPeersTarget`, or when outbound relay has zero peers and evicting
+  # enough tagged peers frees an outbound slot under `maxRelayPeers`.
+  let remaining = amount - toPrune.len
+  if remaining > 0 and tagged.len > 0:
+    let totalRelayPeers = inRelayPeers.len + outRelayPeers.len
+    let neededForOutbound =
+      if outRelayPeers.len == 0:
+        totalRelayPeers - pm.maxRelayPeers - toPrune.len + 1
+      else:
+        0
+    var startIdx = 0
+    if neededForOutbound > 0 and neededForOutbound <= min(remaining, tagged.len):
+      for i in 0 ..< neededForOutbound:
+        toPrune.add(tagged[i][2])
+      startIdx = neededForOutbound
+
+    for i in startIdx ..< tagged.len:
+      if toPrune.len >= amount:
+        break
+      let candScore = tagged[i][0]
+      let nonEvictableAtOrAbove = nonEvictableTaggedScores.countIt(it >= candScore)
+      if (tagged.len - i) + nonEvictableAtOrAbove <= pm.inRelayPeersTarget:
+        break
+      toPrune.add(tagged[i][2])
+
+  for p in toPrune:
     trace "Pruning Peer", Peer = $p
     asyncSpawn(pm.evictPeer(p))
 
-  return connsToPrune
+  return toPrune.len
 
 proc addExtPeerEventHandler*(
     pm: PeerManager, eventHandler: PeerEventHandler, eventKind: PeerEventKind
@@ -1393,12 +1478,9 @@ proc clearStaticPeers(pm: PeerManager) =
   if not pm.staticRedialLoopHandle.isNil():
     pm.staticRedialLoopHandle.cancelSoon()
     pm.staticRedialLoopHandle = nil
-  var staticIds: seq[PeerId]
-  for peerId, tags in pm.protectedPeers:
-    if StaticProtectionTag in tags:
-      staticIds.add(peerId)
-  for peerId in staticIds:
+  for peerId in pm.staticPeers:
     pm.unprotect(peerId, StaticProtectionTag)
+  pm.staticPeers.clear()
 
 proc redialStaticPeersLoop(pm: PeerManager, peers: seq[RemotePeerInfo]) {.async.} =
   while true:
@@ -1413,7 +1495,7 @@ proc startStaticPeersRedial*(pm: PeerManager, peers: seq[string]) =
   ## For every node with static peers, beside the relay connectivity loop when
   ## that one runs: dial again the static peers that were down. It retries every interval and
   ## ignores maxFailedAttempts: a static node has no discovery to replace it.
-  ## Protects parsed static peers from disconnected pruning under `"static"`.
+  ## Protects parsed static peers from eviction and disconnected pruning under `"static"`.
   pm.clearStaticPeers()
   var parsed: seq[RemotePeerInfo]
   for peer in peers:
@@ -1422,6 +1504,7 @@ proc startStaticPeersRedial*(pm: PeerManager, peers: seq[string]) =
     if info.peerId == pm.switch.peerInfo.peerId:
       continue
     parsed.add(info)
+    pm.staticPeers.incl(info.peerId)
     pm.protect(info.peerId, StaticProtectionTag)
   if parsed.len > 0:
     pm.staticRedialLoopHandle = pm.redialStaticPeersLoop(parsed)
@@ -1436,7 +1519,7 @@ proc new*(
     wakuMetadata: WakuMetadata = nil,
     maxRelayPeers: Opt[int] = Opt.none(int),
     maxServicePeers: Opt[int] = Opt.none(int),
-    relayServiceRatio: string = "50:50",
+    relayServiceRatio: string = DefaultRelayServiceRatio,
     storage: PeerStorage = nil,
     initialBackoffInSec = InitialBackoffInSec,
     backoffFactor = BackoffFactor,
@@ -1534,7 +1617,7 @@ proc new*(
   pm.ipTable = initTable[string, seq[PeerId]]()
   pm.activeStoreRequests = initTable[PeerId, int]()
   pm.joinedAt = initTable[PeerId, Moment]()
-  pm.protectedPeers = initTable[PeerId, HashSet[string]]()
+  pm.staticPeers = initHashSet[PeerId]()
 
   if not storage.isNil():
     trace "found persistent peer storage"

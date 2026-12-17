@@ -9,7 +9,11 @@ import
   libp2p/protocols/connectivity/relay/relay,
   libp2p/protocols/connectivity/relay/client,
   stew/byteutils
-import logos_delivery/waku/node/waku_switch, ./testlib/common, ./testlib/wakucore
+import
+  logos_delivery/waku/node/waku_switch,
+  ./testlib/common,
+  ./testlib/testasync,
+  ./testlib/wakucore
 
 proc newCircuitRelayClientSwitch(relayClient: RelayClient): Switch =
   SwitchBuilder
@@ -152,3 +156,99 @@ suite "Waku Switch - WSS transport":
         secureKeyPath = TlsCertPath,
         secureCertPath = TlsCertPath,
       )
+
+suite "Waku Switch ConnManager policy":
+  test "defaultWatermarkPolicy enables trimming only with reachable headroom":
+    let prod = defaultWatermarkPolicy(150, 75, outboundReserve = 25)
+    require prod.isSome()
+    check:
+      prod.get().lowWater == 111
+      prod.get().highWater == 124
+      prod.get().highWater < 150 - 25
+      prod.get().gracePeriod == WatermarkGracePeriod
+      prod.get().silencePeriod == WatermarkSilencePeriod
+      prod.get().periodicTrimInterval == WatermarkTrimInterval
+
+    let cluster = defaultWatermarkPolicy(300, 100, outboundReserve = 33)
+    require cluster.isSome()
+    check:
+      cluster.get().lowWater == 239
+      cluster.get().highWater == 266
+
+    let small = defaultWatermarkPolicy(16, 8, outboundReserve = 2)
+    require small.isSome()
+    check:
+      small.get().lowWater == 11
+      small.get().highWater == 13
+
+    check:
+      defaultWatermarkPolicy(150, 120, outboundReserve = 40).isNone()
+      defaultWatermarkPolicy(100, 90).isNone()
+      defaultWatermarkPolicy(150, 150, outboundReserve = 50).isNone()
+      defaultWatermarkPolicy(5, 3, outboundReserve = 1).isNone()
+
+  asyncTest "outboundReserve keeps outbound slots open and watermark trims lowest scored peers":
+    let wm = WatermarkPolicy(
+      lowWater: 3,
+      highWater: 4,
+      gracePeriod: ZeroDuration,
+      silencePeriod: ZeroDuration,
+      periodicTrimInterval: 30.seconds,
+    )
+    let server = newWakuSwitch(
+      rng = rng(),
+      circuitRelay = Relay.new(),
+      maxConnections = 5,
+      outboundReserve = 1,
+      watermark = Opt.some(wm),
+    )
+    let inbound = @[
+      newTestSwitch(),
+      newTestSwitch(),
+      newTestSwitch(),
+      newTestSwitch(),
+      newTestSwitch(),
+    ]
+    let outbound = newTestSwitch()
+
+    await server.start()
+    for s in inbound:
+      await s.start()
+    await outbound.start()
+    defer:
+      var stops = @[server.stop(), outbound.stop()]
+      for s in inbound:
+        stops.add(s.stop())
+      await allFutures(stops)
+
+    for i in 0 ..< 4:
+      await inbound[i].connect(server.peerInfo.peerId, server.peerInfo.addrs)
+    checkUntilTimeout:
+      server.connManager.connectedPeers().len == 4
+      server.connManager.availableSlots(Direction.In) == 0
+      server.connManager.availableSlots(Direction.Out) == 1
+
+    # Inbound ceiling is maxConnections - outboundReserve = 4, so the 5th inbound fails.
+    var fifthRejected = false
+    try:
+      await inbound[4].connect(server.peerInfo.peerId, server.peerInfo.addrs)
+    except DialFailedError:
+      fifthRejected = true
+    check:
+      fifthRejected
+      not server.isConnected(inbound[4].peerInfo.peerId)
+
+    server.connManager.protect(inbound[0].peerInfo.peerId, "static")
+    server.connManager.tagPeer(inbound[1].peerInfo.peerId, "mesh:/test", 50)
+
+    # Dialing outbound uses the reserved slot and pushes total past highWater (4),
+    # triggering ConnManager to trim the two untagged inbound peers down to lowWater (3).
+    await server.connect(outbound.peerInfo.peerId, outbound.peerInfo.addrs)
+    checkUntilTimeout:
+      server.connManager.connectedPeers().len == 3
+      not server.isConnected(inbound[2].peerInfo.peerId)
+      not server.isConnected(inbound[3].peerInfo.peerId)
+    check:
+      server.isConnected(inbound[0].peerInfo.peerId)
+      server.isConnected(inbound[1].peerInfo.peerId)
+      server.isConnected(outbound.peerInfo.peerId)

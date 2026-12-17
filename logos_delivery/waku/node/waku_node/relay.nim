@@ -190,7 +190,8 @@ proc mountRelay*(
   info "mounting relay protocol"
 
   # Relay admits a tenth more peers than the relay peer limit, at least 1. A full node
-  # then still takes a new relay peer, and its next pruning pass evicts an older one.
+  # then still takes a new relay peer, and its next pruning pass evicts the lowest-scoring,
+  # oldest excess peer.
   let maxRelayPeers = node.peerManager.maxRelayPeers
   let headroom = max(1, maxRelayPeers div 10)
   node.wakuRelay = WakuRelay.new(

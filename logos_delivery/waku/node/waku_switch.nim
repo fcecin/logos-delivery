@@ -2,7 +2,7 @@
 {.push raises: [].}
 
 import
-  std/net,
+  std/[math, net],
   results,
   chronos,
   chronos/transports/osnet,
@@ -22,6 +22,32 @@ import ./delivery_dialer
 const MaxConnectionsPerPeer* = 1
 
 const MaxConnections* = 50
+
+const
+  WatermarkGracePeriod* = chronos.seconds(10)
+  WatermarkSilencePeriod* = chronos.seconds(10)
+  WatermarkTrimInterval* = chronos.seconds(30)
+
+proc defaultWatermarkPolicy*(
+    maxConnections: int, maxRelayPeers: int, outboundReserve = 0
+): Opt[WatermarkPolicy] =
+  ## Returns a `ConnManager` hi/lo watermark policy when headroom above
+  ## `maxRelayPeers` leaves a band reachable under `outboundReserve`.
+  let inboundCap =
+    maxConnections - clamp(outboundReserve, 0, max(0, maxConnections - 1))
+  let highWater = min(inboundCap - 1, int(floor(float(maxConnections) * 0.90)))
+  let lowWater = max(maxRelayPeers, int(floor(float(highWater) * 0.90)))
+  if lowWater <= 0 or highWater <= lowWater:
+    return Opt.none(WatermarkPolicy)
+  Opt.some(
+    WatermarkPolicy(
+      lowWater: lowWater,
+      highWater: highWater,
+      gracePeriod: WatermarkGracePeriod,
+      silencePeriod: WatermarkSilencePeriod,
+      periodicTrimInterval: WatermarkTrimInterval,
+    )
+  )
 
 logScope:
   topics = "waku switch"
@@ -110,9 +136,11 @@ proc newWakuSwitch*(
     inTimeout: Duration = 5.minutes,
     outTimeout: Duration = 5.minutes,
     maxConnections = MaxConnections,
+    outboundReserve = 0,
     maxIn = -1,
     maxOut = -1,
     maxConnsPerPeer = MaxConnectionsPerPeer,
+    watermark = Opt.none(WatermarkPolicy),
     nameResolver: NameResolver = nil,
     sendSignedPeerRecord = false,
     wssEnabled: bool = false,
@@ -149,7 +177,18 @@ proc newWakuSwitch*(
   if maxIn > 0 and maxOut > 0:
     b = b.withMaxInOut(maxIn, maxOut)
   else:
-    b = b.withMaxConnections(maxConnections)
+    let reserve = clamp(outboundReserve, 0, max(0, maxConnections - 1))
+    b = b.withMaxConnections(maxConnections, outboundReserve = reserve)
+
+  if watermark.isSome():
+    let wm = watermark.get()
+    b = b.withWatermarkPolicy(
+      lowWater = wm.lowWater,
+      highWater = wm.highWater,
+      gracePeriod = wm.gracePeriod,
+      silencePeriod = wm.silencePeriod,
+      periodicTrimInterval = wm.periodicTrimInterval,
+    )
 
   if peerStoreCapacity.isSome():
     b = b.withPeerStore(peerStoreCapacity.get())
