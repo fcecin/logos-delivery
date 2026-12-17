@@ -2796,3 +2796,89 @@ suite "Peer Manager - relay limit":
       not node.switch.isConnected(peers[8].peerInfo.peerId)
 
     await allFutures((@[node] & peers).mapIt(it.stop()))
+
+  asyncTest "pruning spares active mesh peers and evicts non mesh inbound peers":
+    privateAccess(PeerManager)
+    let node = (await newRelayNodes(1, maxConnections = 16))[0]
+    let peers = await newRelayNodes(9)
+    const topic = "/waku/2/rs/0/0"
+
+    proc noHandler(
+        topic: PubsubTopic, msg: WakuMessage
+    ): Future[void] {.async, gcsafe.} =
+      discard
+
+    node.wakuRelay.subscribe(topic, noHandler)
+    for peer in peers[0 ..< 6]:
+      peer.wakuRelay.subscribe(topic, noHandler)
+
+    await node.connectAllTo(peers[0 ..< 8])
+    checkUntilTimeout:
+      node.inRelayPeers() == 8
+      node.wakuRelay.getPeersInMesh(topic).valueOr(@[]).len == 6
+
+    node.peerManager.evictionGrace = ZeroDuration
+    await node.peerManager.connectToRelayPeers()
+
+    check:
+      node.inRelayPeers() == 6
+      peers[0 ..< 6].allIt(node.switch.isConnected(it.peerInfo.peerId))
+      not node.switch.isConnected(peers[6].peerInfo.peerId)
+      not node.switch.isConnected(peers[7].peerInfo.peerId)
+
+    # Backdate the mesh peers past evictionGrace so only mesh membership protects them
+    for peer in peers[0 ..< 6]:
+      node.peerManager.joinedAt[peer.peerInfo.peerId] = Moment.now() - chronos.hours(2)
+    node.peerManager.evictionGrace = chronos.hours(1)
+    await node.connectAllTo(@[peers[8]])
+    checkUntilTimeout:
+      node.inRelayPeers() == 7
+      node.peerManager.connectedSince(peers[8].peerInfo.peerId).isSome()
+
+    let now = Moment.now()
+    check:
+      peers[0 ..< 6].allIt(
+        now - node.peerManager.connectedSince(it.peerInfo.peerId).get() >=
+          node.peerManager.evictionGrace
+      )
+      now - node.peerManager.connectedSince(peers[8].peerInfo.peerId).get() <
+        node.peerManager.evictionGrace
+
+    await node.peerManager.connectToRelayPeers()
+
+    check:
+      node.inRelayPeers() == 7
+      peers[0 ..< 6].allIt(node.switch.isConnected(it.peerInfo.peerId))
+
+    await allFutures((@[node] & peers).mapIt(it.stop()))
+
+  asyncTest "pruning trims excess inbound mesh peers above the inbound target for outbound dials":
+    # maxConnections 16 gives maxRelayPeers 8 (inbound target 6) while dHigh is 8
+    let node = (await newRelayNodes(1, maxConnections = 16))[0]
+    let peers = await newRelayNodes(9)
+    const topic = "/waku/2/rs/0/0"
+
+    proc noHandler(
+        topic: PubsubTopic, msg: WakuMessage
+    ): Future[void] {.async, gcsafe.} =
+      discard
+
+    node.wakuRelay.subscribe(topic, noHandler)
+    for peer in peers[0 ..< 8]:
+      peer.wakuRelay.subscribe(topic, noHandler)
+
+    await node.connectAllTo(peers[0 ..< 8])
+    checkUntilTimeout:
+      node.inRelayPeers() == 8
+      node.wakuRelay.getPeersInMesh(topic).valueOr(@[]).len == 8
+    node.peerManager.addPeer(peers[8].peerInfo.toRemotePeerInfo())
+
+    node.peerManager.evictionGrace = ZeroDuration
+    await node.peerManager.connectToRelayPeers()
+
+    check:
+      node.inRelayPeers() == 6
+    checkUntilTimeout:
+      node.peerManager.connectedPeers(WakuRelayCodec)[1] == @[peers[8].peerInfo.peerId]
+
+    await allFutures((@[node] & peers).mapIt(it.stop()))

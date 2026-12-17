@@ -93,6 +93,8 @@ type ConnectionChangeHandler* = proc(
   peerId: PeerId, peerEvent: PeerEventKind
 ): Future[void] {.gcsafe, raises: [Defect].}
 
+type GetMeshPeers* = proc(): HashSet[PeerId] {.closure, gcsafe, raises: [].}
+
 type PeerManager* = ref object
   brokerCtx: BrokerContext
   switch*: Switch
@@ -117,6 +119,7 @@ type PeerManager* = ref object
   onConnectionChange*: ConnectionChangeHandler
   online: bool ## state managed by online_monitor module
   getShards: GetShards
+  getMeshPeers: GetMeshPeers
   metricTopics*: TopicLabels
   maxConnections: int
   activeStoreRequests*: Table[PeerId, int]
@@ -1357,12 +1360,39 @@ proc relayConnectivityLoop*(pm: PeerManager) {.async.} =
 
 proc pruneInRelayConns(pm: PeerManager, amount: int) {.async.} =
   ## Evicts at most `amount` inbound relay peers and waits for their disconnects.
+  ## Non-mesh peers go first; mesh peers are pruned only above `inRelayPeersTarget`.
   if amount <= 0:
     return
 
   let (inRelayPeers, _) = pm.connectedPeers(WakuRelayCodec)
-  let evictable = inRelayPeers.filterIt(pm.isEvictable(it, WakuRelayCodec))
-  let chosen = evictable[0 ..< min(amount, evictable.len)]
+  let meshPeers =
+    if pm.getMeshPeers.isNil():
+      initHashSet[PeerId]()
+    else:
+      pm.getMeshPeers()
+
+  var nonMeshEvictable = newSeqOfCap[PeerId](inRelayPeers.len)
+  var meshEvictable = newSeqOfCap[PeerId](inRelayPeers.len)
+  var inMeshCount = 0
+  for p in inRelayPeers:
+    let inMesh = p in meshPeers
+    if inMesh:
+      inMeshCount.inc()
+    if pm.isEvictable(p, WakuRelayCodec):
+      if inMesh:
+        meshEvictable.add(p)
+      else:
+        nonMeshEvictable.add(p)
+
+  # Prune non-mesh peers first to avoid disrupting active GossipSub meshes.
+  # Trim mesh peers only above `inRelayPeersTarget` so outbound slots cannot starve.
+  var chosen = nonMeshEvictable[0 ..< min(amount, nonMeshEvictable.len)]
+  let remaining = amount - chosen.len
+  let excessInMesh = inMeshCount - pm.inRelayPeersTarget
+  if remaining > 0 and excessInMesh > 0:
+    let meshToPrune = min(min(remaining, excessInMesh), meshEvictable.len)
+    chosen.add(meshEvictable[0 ..< meshToPrune])
+
   if chosen.len == 0:
     return
 
@@ -1383,6 +1413,9 @@ proc addExtPeerEventHandler*(
 
 proc setShardGetter*(pm: PeerManager, c: GetShards) =
   pm.getShards = c
+
+proc setMeshPeersGetter*(pm: PeerManager, getter: GetMeshPeers) =
+  pm.getMeshPeers = getter
 
 proc start*(pm: PeerManager) =
   pm.started = true

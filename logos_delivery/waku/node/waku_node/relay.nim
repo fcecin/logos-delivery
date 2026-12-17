@@ -1,7 +1,7 @@
 {.push raises: [].}
 
 import
-  std/net,
+  std/[net, sets],
   chronos,
   chronicles,
   metrics,
@@ -201,6 +201,16 @@ proc mountRelay*(
   ).valueOr:
     error "failed mounting relay protocol", error = error
     return err("failed mounting relay protocol: " & error)
+
+  let relay = node.wakuRelay
+  node.peerManager.setMeshPeersGetter(
+    proc(): HashSet[PeerId] {.gcsafe, raises: [].} =
+      var peers = initHashSet[PeerId]()
+      for _, topicMesh in relay.mesh.pairs:
+        for peer in topicMesh:
+          peers.incl(peer.peerId)
+      return peers
+  )
 
   ## Add peer exchange handler
   if peerExchangeHandler.isSome():
