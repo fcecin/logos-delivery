@@ -2378,10 +2378,10 @@ procSuite "Peer Manager":
       slotSelected.get().peerId == slotted.peerId
 
 proc newRelayNodes(
-    count: int, maxConnections = MaxConnections, sharded = false
+    count: int, maxConnections = MaxConnections, sharded = false, shards = @[0'u16]
 ): Future[seq[WakuNode]] {.async.} =
   ## Started relay nodes whose own peer managers do not dial or prune. With
-  ## `sharded`, each node mounts metadata for shard 0 of cluster 0 and
+  ## `sharded`, each node mounts metadata for `shards` on cluster 0 and
   ## advertises relay in its ENR, as sharded peer management needs.
   let wakuFlags =
     if sharded:
@@ -2390,12 +2390,15 @@ proc newRelayNodes(
       Opt.none(CapabilitiesBitfield)
   let nodes = toSeq(0 ..< count).mapIt(
       newTestWakuNode(
-        generateSecp256k1Key(), maxConnections = maxConnections, wakuFlags = wakuFlags
+        generateSecp256k1Key(),
+        maxConnections = maxConnections,
+        subscribeShards = shards,
+        wakuFlags = wakuFlags,
       )
     )
   if sharded:
     for node in nodes:
-      node.mountMetadata(0, @[0'u16]).isOkOr:
+      node.mountMetadata(0, shards).isOkOr:
         raiseAssert "failed to mount metadata: " & error
   await allFutures(nodes.mapIt(it.start()))
   for node in nodes:
@@ -2622,6 +2625,53 @@ suite "Peer Manager - relay limit":
       node.peerManager.connectedPeers(WakuRelayCodec)[1] == @[peers[8].peerInfo.peerId]
 
     await allFutures((@[node] & peers).mapIt(it.stop()))
+
+  asyncTest "sharded peer management counts multi shard inbound peers once against the inbound target":
+    # maxConnections 16 gives an inbound relay target of 6.
+    let shards = @[0'u16, 1'u16]
+    let node =
+      (await newRelayNodes(1, maxConnections = 16, sharded = true, shards = shards))[0]
+    let peers = await newRelayNodes(7, sharded = true, shards = shards)
+    defer:
+      await allFutures((@[node] & peers).mapIt(it.stop()))
+
+    node.peerManager.evictionGrace = ZeroDuration
+    proc noHandler(
+        topic: PubsubTopic, msg: WakuMessage
+    ): Future[void] {.async, gcsafe.} =
+      discard
+
+    node.wakuRelay.subscribe("/waku/2/rs/0/0", noHandler)
+    node.wakuRelay.subscribe("/waku/2/rs/0/1", noHandler)
+
+    # Six inbound peers on both shards sit at target 6, so none are pruned.
+    await node.connectAllTo(peers[0 ..< 6])
+    let peerStore = node.peerManager.switch.peerStore
+    checkUntilTimeout:
+      node.inRelayPeers() == 6
+      peers[0 ..< 6].allIt(
+        peerStore.hasShard(it.peerInfo.peerId, 0, 0) and
+          peerStore.hasShard(it.peerInfo.peerId, 0, 1) and
+          not node.peerManager.hasStreamOtherThan(it.peerInfo.peerId, WakuRelayCodec)
+      )
+
+    await node.peerManager.manageRelayPeers()
+    check:
+      node.inRelayPeers() == 6
+      peers[0 ..< 6].allIt(node.switch.isConnected(it.peerInfo.peerId))
+
+    # A seventh multi-shard peer puts inbound 1 over target, so only 1 peer is pruned.
+    await node.connectAllTo(@[peers[6]])
+    checkUntilTimeout:
+      node.inRelayPeers() == 7
+      peerStore.hasShard(peers[6].peerInfo.peerId, 0, 0)
+      peerStore.hasShard(peers[6].peerInfo.peerId, 0, 1)
+      not node.peerManager.hasStreamOtherThan(peers[6].peerInfo.peerId, WakuRelayCodec)
+
+    await node.peerManager.manageRelayPeers()
+    checkUntilTimeout:
+      node.inRelayPeers() == 6
+    check peers.countIt(node.switch.isConnected(it.peerInfo.peerId)) == 6
 
   asyncTest "pruneIdleConns() closes a relay peer with no stream and keeps one with a service stream":
     let node = (await newRelayNodes(1))[0]
