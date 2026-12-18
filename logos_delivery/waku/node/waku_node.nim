@@ -587,7 +587,7 @@ proc mountMetadata*(
   node.peerManager.wakuMetadata = metadata
 
   let catchRes = catch:
-    node.switch.mount(node.wakuMetadata, protocolMatcher(WakuMetadataCodec))
+    node.switch.mount(node.wakuMetadata)
   catchRes.isOkOr:
     return err(error.msg)
 
@@ -1043,9 +1043,7 @@ proc mountStoreSync*(
   node.wakuStoreReconciliation = recon
 
   let reconMountRes = catch:
-    node.switch.mount(
-      node.wakuStoreReconciliation, protocolMatcher(WakuReconciliationCodec)
-    )
+    node.switch.mount(node.wakuStoreReconciliation)
   reconMountRes.isOkOr:
     return err(error.msg)
 
@@ -1064,7 +1062,7 @@ proc mountStoreSync*(
   node.wakuStoreTransfer = transfer
 
   let transMountRes = catch:
-    node.switch.mount(node.wakuStoreTransfer, protocolMatcher(WakuTransferCodec))
+    node.switch.mount(node.wakuStoreTransfer)
   transMountRes.isOkOr:
     return err(error.msg)
 
@@ -1074,7 +1072,7 @@ proc reconnectRelayPeers*(node: WakuNode) {.async.} =
   ## Reconnect to previously-seen WakuRelay peers.
   if node.wakuRelay.isNil():
     return
-  if not node.peerManager.switch.peerStore.hasPeers(protocolMatcher(WakuRelayCodec)):
+  if not node.peerManager.switch.peerStore.hasPeers(WakuRelayCodec):
     return
   info "Found previous WakuRelay peers. Reconnecting."
   let backoffPeriod =
@@ -1123,7 +1121,7 @@ proc mountRendezvous*(
       error "Failed to start wakuRendezvous", error = exc.msg
 
   try:
-    node.switch.mount(node.wakuRendezvous, protocolMatcher(WakuRendezVousCodec))
+    node.switch.mount(node.wakuRendezvous)
   except LPError:
     error "Failed to mount wakuRendezvous", error = getCurrentExceptionMsg()
 
