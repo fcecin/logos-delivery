@@ -2673,6 +2673,104 @@ suite "Peer Manager - relay limit":
       node.inRelayPeers() == 6
     check peers.countIt(node.switch.isConnected(it.peerInfo.peerId)) == 6
 
+  asyncTest "sharded peer management fills outbound target across multi shard peers":
+    # maxConnections 24 gives an outbound relay target of 4, below 5 shards.
+    let shards = @[0'u16, 1'u16, 2'u16, 3'u16, 4'u16]
+    let node =
+      (await newRelayNodes(1, maxConnections = 24, sharded = true, shards = shards))[0]
+    let peers = await newRelayNodes(5, sharded = true, shards = shards)
+    defer:
+      await allFutures((@[node] & peers).mapIt(it.stop()))
+
+    proc noHandler(
+        topic: PubsubTopic, msg: WakuMessage
+    ): Future[void] {.async, gcsafe.} =
+      discard
+
+    for shard in shards:
+      node.wakuRelay.subscribe("/waku/2/rs/0/" & $shard, noHandler)
+
+    for peer in peers:
+      let dialable = peer.peerInfo.toRemotePeerInfo()
+      dialable.enr = Opt.some(peer.enr)
+      node.peerManager.addPeer(dialable)
+
+    await node.peerManager.manageRelayPeers()
+    checkUntilTimeout:
+      node.peerManager.connectedPeers(WakuRelayCodec)[1].len == 4
+    check peers.countIt(node.switch.isConnected(it.peerInfo.peerId)) == 4
+
+  asyncTest "sharded peer management balances outbound dials across shards":
+    # maxConnections 24 gives an outbound relay target of 4 across 2 shards.
+    let shards = @[0'u16, 1'u16]
+    let node =
+      (await newRelayNodes(1, maxConnections = 24, sharded = true, shards = shards))[0]
+    let bothPeers = await newRelayNodes(2, sharded = true, shards = shards)
+    let shard0Peers = await newRelayNodes(2, sharded = true, shards = @[0'u16])
+    let shard1Peers = await newRelayNodes(2, sharded = true, shards = @[1'u16])
+    let allPeers = bothPeers & shard0Peers & shard1Peers
+    defer:
+      await allFutures((@[node] & allPeers).mapIt(it.stop()))
+
+    proc noHandler(
+        topic: PubsubTopic, msg: WakuMessage
+    ): Future[void] {.async, gcsafe.} =
+      discard
+
+    for shard in shards:
+      node.wakuRelay.subscribe("/waku/2/rs/0/" & $shard, noHandler)
+
+    # Two connected multi-shard outbound peers already fill a 4 div 2 per-shard slice.
+    await node.peerManager.connectToNodes(
+      bothPeers.mapIt(it.peerInfo.toRemotePeerInfo())
+    )
+    let peerStore = node.peerManager.switch.peerStore
+    checkUntilTimeout:
+      node.peerManager.connectedPeers(WakuRelayCodec)[1].len == 2
+      bothPeers.allIt(
+        peerStore.hasShard(it.peerInfo.peerId, 0, 0) and
+          peerStore.hasShard(it.peerInfo.peerId, 0, 1)
+      )
+
+    for peer in shard0Peers & shard1Peers:
+      let dialable = peer.peerInfo.toRemotePeerInfo()
+      dialable.enr = Opt.some(peer.enr)
+      node.peerManager.addPeer(dialable)
+
+    await node.peerManager.manageRelayPeers()
+    checkUntilTimeout:
+      node.peerManager.connectedPeers(WakuRelayCodec)[1].len == 4
+    let outPeers = node.peerManager.connectedPeers(WakuRelayCodec)[1]
+    check:
+      shard0Peers.countIt(it.peerInfo.peerId in outPeers) == 1
+      shard1Peers.countIt(it.peerInfo.peerId in outPeers) == 1
+
+  asyncTest "sharded peer management still prunes excess inbound peers with no shards":
+    # maxConnections 16 gives an inbound relay target of 6.
+    let node = (await newRelayNodes(1, maxConnections = 16, sharded = true))[0]
+    let peers = await newRelayNodes(7, sharded = true)
+    defer:
+      await allFutures((@[node] & peers).mapIt(it.stop()))
+
+    node.peerManager.evictionGrace = ZeroDuration
+    node.peerManager.setShardGetter(
+      proc(): seq[uint16] {.closure, gcsafe, raises: [].} =
+        @[]
+    )
+
+    await node.connectAllTo(peers)
+    checkUntilTimeout:
+      node.inRelayPeers() == 7
+      peers.allIt(
+        node.peerManager.connectedSince(it.peerInfo.peerId).isSome() and
+          not node.peerManager.hasStreamOtherThan(it.peerInfo.peerId, WakuRelayCodec)
+      )
+
+    await node.peerManager.manageRelayPeers()
+    checkUntilTimeout:
+      node.inRelayPeers() == 6
+    check peers.countIt(node.switch.isConnected(it.peerInfo.peerId)) == 6
+
   asyncTest "pruneIdleConns() closes a relay peer with no stream and keeps one with a service stream":
     let node = (await newRelayNodes(1))[0]
     await node.mountFilter()

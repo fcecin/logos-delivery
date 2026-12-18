@@ -1103,82 +1103,92 @@ proc getOnlineStateObserver*(pm: PeerManager): OnOnlineStateChange =
 #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~#
 
 proc manageRelayPeers*(pm: PeerManager) {.async.} =
-  let shardsCount = pm.getShards().len
-  #TODO: this check should not be based on whether shards are present, but rather if relay is mounted
-  if shardsCount == 0:
-    return
-
   if not pm.online:
     debug "manageRelayPeers: won't attempt new connections - node is offline"
     return
 
-  var peersToConnect: HashSet[PeerId] # Can't use RemotePeerInfo as they are ref objects
+  let
+    (inPeers, outPeers) = pm.connectedPeers(WakuRelayCodec)
+    totalRelayPeers = inPeers.len + outPeers.len
+    peerStore = pm.switch.peerStore
 
-  # Get all connected peers for Waku Relay
-  var (inPeers, outPeers) = pm.connectedPeers(WakuRelayCodec)
-  let totalRelayPeers = inPeers.len + outPeers.len
+  var
+    orderedShards =
+      if pm.getShards.isNil() or pm.wakuMetadata.isNil():
+        @[]
+      else:
+        pm.getShards().deduplicate()
+    clusterId = 0'u16
+    shardCounts: seq[int]
+    shardCandidates: seq[seq[PeerId]]
 
-  # Calculate outbound target number of peers for each shard
-  let outTarget = pm.outRelayPeersTarget div shardsCount
-
-  var peerStore = pm.switch.peerStore
-
-  for shard in pm.getShards().items:
-    # Filter out peer not on this shard
-    let connectedOutPeers = outPeers.filterIt(
-      peerStore.hasShard(it, uint16(pm.wakuMetadata.clusterId), shard)
-    )
-
-    # Calculate the difference between current outbound count and target
-    let outPeerDiff = outTarget - connectedOutPeers.len
-
-    if outPeerDiff <= 0:
-      continue
-
-    # Get all peers for this shard
-    var connectablePeers =
-      peerStore.getPeersByShard(uint16(pm.wakuMetadata.clusterId), uint16(shard))
-
-    let shardCount = connectablePeers.len
-
-    connectablePeers.keepItIf(
-      not peerStore.isConnected(it.peerId) and pm.canBeConnected(it.peerId)
-    )
-
-    let connectableCount = connectablePeers.len
-
-    connectablePeers.keepItIf(peerStore.hasCapability(it.peerId, Relay))
-
-    let relayCount = connectablePeers.len
-
-    debug "Sharded Peer Management",
-      shard = shard,
-      connectable = $connectableCount & "/" & $shardCount,
-      relayConnectable = $relayCount & "/" & $shardCount,
-      relayOutboundTarget = $connectedOutPeers.len & "/" & $outTarget
-
-    # Always pick random connectable relay peers
-    shuffle(connectablePeers)
-
-    let length = min(outPeerDiff, connectablePeers.len)
-    for peer in connectablePeers[0 ..< length]:
-      trace "Peer To Connect To", peerId = $peer.peerId
-      peersToConnect.incl(peer.peerId)
+  # Collect disconnected candidates before pruning so evicted peers are not redialed.
+  if orderedShards.len > 0 and outPeers.len < pm.outRelayPeersTarget:
+    clusterId = uint16(pm.wakuMetadata.clusterId)
+    # Shuffle shard order so equal-count ties do not favor lower shard ids.
+    shuffle(orderedShards)
+    let connectablePeers = peerStore.peers().filterIt(
+        not pm.switch.isConnected(it.peerId) and pm.canBeConnected(it.peerId) and
+          it.enr.isSome() and it.enr.get().supportsCapability(Relay)
+      )
+    shardCounts = newSeq[int](orderedShards.len)
+    shardCandidates = newSeq[seq[PeerId]](orderedShards.len)
+    for i, shard in orderedShards:
+      shardCounts[i] = outPeers.countIt(peerStore.hasShard(it, clusterId, shard))
+      var candidates =
+        connectablePeers.filterIt(it.supportsShard(clusterId, shard)).mapIt(it.peerId)
+      debug "Sharded Peer Management",
+        shard = shard,
+        relayConnectable = candidates.len,
+        shardOutbound = shardCounts[i],
+        relayOutboundTarget = pm.outRelayPeersTarget
+      shuffle(candidates)
+      shardCandidates[i] = candidates
 
   # Prune against the global inbound target because peers can serve multiple shards.
   let evicted = await pm.pruneInRelayConns(inPeers.len - pm.inRelayPeersTarget)
 
   # Slots under the relay peer limit, with the ones that pruning frees
   let freeRelaySlots = pm.maxRelayPeers - totalRelayPeers + evicted
-  if peersToConnect.len == 0 or freeRelaySlots <= 0:
+  let neededOut = min(pm.outRelayPeersTarget - outPeers.len, freeRelaySlots)
+  if orderedShards.len == 0 or neededOut <= 0:
     return
 
-  let uniquePeers = toSeq(peersToConnect)[0 ..< min(peersToConnect.len, freeRelaySlots)].mapIt(
-    peerStore.getPeer(it)
-  )
+  var
+    peersToConnect: seq[PeerId]
+    selected = initHashSet[PeerId]()
+    nextIdx = newSeq[int](orderedShards.len)
+
+  # Pick one peer at a time for the shard with the fewest outbound peers.
+  while peersToConnect.len < neededOut:
+    var bestShard = -1
+    for i in 0 ..< orderedShards.len:
+      while nextIdx[i] < shardCandidates[i].len and
+          shardCandidates[i][nextIdx[i]] in selected:
+        nextIdx[i].inc()
+      if nextIdx[i] >= shardCandidates[i].len:
+        continue
+      if bestShard < 0 or shardCounts[i] < shardCounts[bestShard]:
+        bestShard = i
+
+    if bestShard < 0:
+      break
+
+    let peerId = shardCandidates[bestShard][nextIdx[bestShard]]
+    nextIdx[bestShard].inc()
+    selected.incl(peerId)
+    peersToConnect.add(peerId)
+    for j, shard in orderedShards:
+      if peerStore.hasShard(peerId, clusterId, shard):
+        shardCounts[j].inc()
+
+  if peersToConnect.len == 0:
+    return
+
+  let uniquePeers = peersToConnect.mapIt(peerStore.getPeer(it))
 
   # Connect to all nodes
-  for i in countup(0, uniquePeers.len, MaxParallelDials):
+  for i in countup(0, uniquePeers.high, MaxParallelDials):
     let stop = min(i + MaxParallelDials, uniquePeers.len)
     trace "Connecting to Peers", peerIds = $uniquePeers[i ..< stop]
     await pm.connectToNodes(uniquePeers[i ..< stop])
