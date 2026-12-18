@@ -297,6 +297,10 @@ proc hasPeer*(peerStore: PeerStore, peerId: PeerID, proto: string): bool =
   # Returns `true` if peer is included in manager for the specified protocol
   return peerStore[ProtoBook][peerId].contains(proto)
 
+proc hasPeer*(peerStore: PeerStore, peerId: PeerID, protocolMatcher: Matcher): bool =
+  # Returns `true` if the peer supports any protocol matching `protocolMatcher`
+  return peerStore[ProtoBook][peerId].anyIt(protocolMatcher(it))
+
 proc hasPeers*(peerStore: PeerStore, protocolMatcher: Matcher): bool =
   # Returns `true` if the peerstore has any peer matching the protocolMatcher
   for protocols in peerStore[ProtoBook].book.values():
