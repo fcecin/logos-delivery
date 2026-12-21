@@ -423,8 +423,8 @@ proc enrBaseline*(node: WakuNode): EnrBaseline =
 
 proc updateMixSelfHop(node: WakuNode) =
   ## Sets mix's own hop, which closes every reply path, to the first address mix
-  ## can encode, in this order: a direct address known from outside, the ENR
-  ## endpoint, a relay route known from outside, then the announced set.
+  ## can encode. When `mixReachability` is `NotReachable`, circuit-relay routes
+  ## rank ahead of direct endpoints; otherwise direct addresses rank first.
   if node.wakuMix.isNil():
     return
   # The hop from before only feeds the log below. Mix has no record to read
@@ -437,14 +437,27 @@ proc updateMixSelfHop(node: WakuNode) =
       Opt.none(MultiAddress)
   let wasMissing = node.wakuMix.selfHopMissing()
   let outside = node.enrAddresses()
-  var preferred = outside.filterIt(not it.isCircuitRelayMA())
+  let directOutside = outside.filterIt(not it.isCircuitRelayMA())
+  let relayedOutside = outside.filterIt(it.isCircuitRelayMA())
   let baseline = node.enrBaseline()
+  var baselineAddrs: seq[MultiAddress]
   if baseline.ip.isSome() and baseline.tcp.isSome():
     let endpoint =
       MultiAddress.init(initTAddress(baseline.ip.get(), baseline.tcp.get()))
     if endpoint.isOk() and endpoint.get() notin outside:
-      preferred.add(endpoint.get())
-  preferred.add(outside.filterIt(it.isCircuitRelayMA()))
+      baselineAddrs.add(endpoint.get())
+  var preferred: seq[MultiAddress]
+  if node.mixReachability == NetworkReachability.NotReachable:
+    preferred.add(relayedOutside)
+    for ma in node.announcedAddresses:
+      if ma.isCircuitRelayMA() and ma notin preferred:
+        preferred.add(ma)
+    preferred.add(directOutside)
+    preferred.add(baselineAddrs)
+  else:
+    preferred.add(directOutside)
+    preferred.add(baselineAddrs)
+    preferred.add(relayedOutside)
   let chosen = node.wakuMix.updateSelfHop(preferred, node.announcedAddresses)
   if chosen.isNone():
     # Warn once, when the hop goes missing; later commits log at debug.
@@ -902,6 +915,9 @@ proc setMixReachability*(node: WakuNode, reachability: NetworkReachability) =
   var emittedAdvert = false
   if not node.wakuMix.isNil():
     info "Reachability changed", before = $before, now = $reachability
+    if before == NetworkReachability.NotReachable or
+        reachability == NetworkReachability.NotReachable:
+      node.updateMixSelfHop()
     if node.mixHopReady() != wasHop or not node.advertHold.isNil():
       node.mixAdvertChanged("reachability")
       emittedAdvert = true

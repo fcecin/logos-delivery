@@ -564,18 +564,24 @@ proc onRelayMsg(
 
 proc waitForHealthUpdate(hm: NodeHealthMonitor) {.async.} =
   ## Also returns when a mesh peer that could still refuse a GRAFT starts to
-  ## count: a peer that accepts a GRAFT sends nothing back, so no event marks it.
-  let next =
+  ## count, or when an excluded relayed Mix hop's cooldown expires.
+  var next =
     if isNil(hm.node.wakuRelay):
       Opt.none(Moment)
     else:
       hm.node.wakuRelay.nextGraftConfirmation()
+  if not isNil(hm.node.wakuMix):
+    let mixNext = hm.node.wakuMix.nextRelayedHopRestore()
+    if mixNext.isSome() and (next.isNone() or mixNext.get() < next.get()):
+      next = mixNext
   if next.isNone():
     await hm.healthUpdateEvent.wait()
     return
-  discard await hm.healthUpdateEvent.wait().withTimeout(
-    next.get() - Moment.now() + 10.milliseconds
-  )
+  let remaining = next.get() - Moment.now() + 10.milliseconds
+  if remaining <= ZeroDuration:
+    return
+  if not await hm.healthUpdateEvent.wait().withTimeout(remaining):
+    trace "Health update wait woke on scheduled deadline"
 
 proc healthLoop(hm: NodeHealthMonitor) {.async.} =
   ## Re-evaluate the global health state of the node when notified of a potential change,
@@ -585,6 +591,9 @@ proc healthLoop(hm: NodeHealthMonitor) {.async.} =
     try:
       await hm.waitForHealthUpdate()
       hm.healthUpdateEvent.clear()
+
+      if not isNil(hm.node.wakuMix):
+        hm.node.wakuMix.restoreExpiredRelayedHops(updateMetric = false)
 
       hm.publishProtocolHealth(await hm.getAllProtocolHealthInfo())
 
@@ -806,6 +815,10 @@ proc startHealthMonitor*(hm: NodeHealthMonitor): Result[void, string] =
   ).valueOr:
     return err("Failed to subscribe to Mix membership events: " & error)
 
+  if not isNil(hm.node.wakuMix):
+    hm.node.wakuMix.onRelayedHopsChanged = proc() {.gcsafe, raises: [].} =
+      hm.onMixPoolChange()
+
   hm.healthUpdateEvent = newAsyncEvent()
   hm.healthUpdateEvent.fire()
 
@@ -844,6 +857,9 @@ proc stopHealthMonitor*(hm: NodeHealthMonitor) {.async.} =
 
   if not isNil(hm.node.wakuRelay) and not isNil(hm.relayObserver):
     hm.node.wakuRelay.removeObserver(hm.relayObserver)
+
+  if not isNil(hm.node.wakuMix):
+    hm.node.wakuMix.onRelayedHopsChanged = nil
 
 proc new*(
     T: type NodeHealthMonitor, node: WakuNode, dnsNameServers: seq[IpAddress] = @[]

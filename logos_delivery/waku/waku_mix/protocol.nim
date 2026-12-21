@@ -1,6 +1,6 @@
 {.push raises: [].}
 
-import std/[sequtils, sets, strutils]
+import std/[sequtils, sets, strutils, tables]
 import chronicles, chronos, results, metrics
 
 import
@@ -16,6 +16,7 @@ import
   libp2p_mix/serialization,
   libp2p_mix/tag_manager,
   libp2p/[multiaddress, peerid, peeraddrpolicy, stream/lpstream, wire],
+  libp2p/protocols/connectivity/relay/relay,
   eth/common/keys
 from libp2p/protocols/service_discovery/types import Default_E
 
@@ -31,6 +32,12 @@ logScope:
 const MinMixPoolSize* = 4
   ## The smallest pool that mix can build a path from. `PathLength` is 3, and
   ## with `exit_is_dest` the exit node is a pool member and not one of the hops.
+
+const
+  RelayedHopExclusionTtl* = chronos.minutes(5)
+    ## How long a mix hop stays excluded from the pool after a failed punch leaves
+    ## it on a relayed connection.
+  MaxRelayedHopExclusions = 256 ## Upper bound on tracked relayed-hop cooldown entries.
 
 const MixAllowAllAddressesHint* =
   "A private, a loopback or a circuit relay address needs --mix-allow-all-addresses"
@@ -71,6 +78,7 @@ type
       ## The hop that mix still holds is then a leftover, unusable even if it
       ## encodes.
     hopAddressPolicy: PeerAddressPolicy
+    baseHopAddressPolicy: PeerAddressPolicy
     excludedLogged: bool
       ## `true` once a log line reported the mix nodes that `countExcluded` counts.
     configuredMixPeers: HashSet[PeerId]
@@ -78,6 +86,15 @@ type
       ## Retained here so the `MixPubKeyBook` handler can restore the `"mix"` protection tag
       ## if a configured peer loses its mix key temporarily and later rejoins with a valid key,
       ## while keeping unconfigured peers learned only from discovery unprotected.
+    relayedHopCooldown: Table[PeerId, tuple[addrs: seq[MultiAddress], until: Moment]]
+      ## Mix hops temporarily excluded from hop selection after a failed punch left
+      ## them on a relayed connection, without mutating `MixPubKeyBook`.
+    excludedDirectAddrs: CountTable[MultiAddress]
+      ## Non-circuit direct addresses of currently excluded hops for O(1) policy lookup.
+    relayedHopTtl*: Duration ## Cooldown duration for `excludeRelayedHop`.
+    onRelayedHopsChanged*: proc() {.gcsafe, raises: [].}
+      ## Callback invoked when relayed-hop exclusions change so the health monitor
+      ## updates pool metrics and arms the next expiry wake-up.
 
   WakuMixResult*[T] = Result[T, string]
 
@@ -173,7 +190,10 @@ proc poolSize*(mix: WakuMix): int =
 
 proc countExcluded*(mix: WakuMix): int =
   ## The number of mix nodes in the peer store that no path can use.
-  return mix.nodePool.peerIds().countIt(mix.nodePool.get(it).isNone())
+  ## Temporarily punch-excluded relayed hops are not counted as address-policy exclusions.
+  return mix.nodePool.peerIds().countIt(
+      it notin mix.relayedHopCooldown and mix.nodePool.get(it).isNone()
+    )
 
 proc updatePoolSize*(mix: WakuMix, size: int) =
   ## Sets `mix_pool_size`; this is its only writer. The mount, `addBootNodes`
@@ -191,6 +211,127 @@ proc updatePoolSize*(mix: WakuMix, size: int) =
   info "Mix knows mix nodes that it cannot use. " & MixAllowAllAddressesHint,
     excluded = excluded
 
+proc hasDirectHopConn(mix: WakuMix, peerId: PeerId): bool =
+  mix.switch.connManager.getConnections(peerId).valueOr(@[]).anyIt(
+    not it.connection.isRelayed()
+  )
+
+proc addExcludedAddrs(mix: WakuMix, addrs: openArray[MultiAddress]) =
+  for maddr in addrs:
+    mix.excludedDirectAddrs.inc(maddr)
+
+proc removeExcludedAddrs(mix: WakuMix, addrs: openArray[MultiAddress]) =
+  for maddr in addrs:
+    let remaining = mix.excludedDirectAddrs.getOrDefault(maddr) - 1
+    if remaining <= 0:
+      mix.excludedDirectAddrs.del(maddr)
+    else:
+      mix.excludedDirectAddrs[maddr] = remaining
+
+# TODO: workaround until nim-libp2p-mix adds per-peer hop exclusion in MixNodePool.
+# PeerAddressPolicy takes only MultiAddress, so exclude non-circuit direct addrs only.
+# Shared /p2p-circuit routes stay unfiltered so unrelated mix hops are never excluded.
+# Then replace excludedDirectAddrs with the pool API, keeping MinMixPoolSize checks.
+proc collectDirectHopAddrs(mix: WakuMix, peerId: PeerId): seq[MultiAddress] =
+  var addrs: seq[MultiAddress]
+  for maddr in mix.switch.peerStore[AddressBook][peerId]:
+    if not maddr.isCircuitRelayMA() and maddr notin addrs:
+      addrs.add(maddr)
+  let lastDialed = mix.switch.peerStore[LastSeenOutboundBook][peerId]
+  if lastDialed.isSome():
+    let maddr = lastDialed.get()
+    if not maddr.isCircuitRelayMA() and maddr notin addrs:
+      addrs.add(maddr)
+  addrs
+
+proc isRelayedHopAddressExcluded(mix: WakuMix, maddr: MultiAddress): bool =
+  mix.excludedDirectAddrs.getOrDefault(maddr) > 0
+
+proc nextRelayedHopRestore*(mix: WakuMix): Opt[Moment] =
+  ## Earliest deadline at which an excluded relayed mix hop's cooldown expires.
+  var earliest = Opt.none(Moment)
+  for entry in mix.relayedHopCooldown.values:
+    if earliest.isNone() or entry.until < earliest.get():
+      earliest = Opt.some(entry.until)
+  earliest
+
+proc restoreExpiredRelayedHops*(
+    mix: WakuMix, now: Moment = Moment.now(), updateMetric = true
+) =
+  ## Prunes relayed-hop cooldowns whose TTL elapsed or whose peer upgraded to direct.
+  if mix.relayedHopCooldown.len == 0:
+    return
+  var expired: seq[PeerId]
+  for pid, entry in mix.relayedHopCooldown:
+    if now >= entry.until or mix.hasDirectHopConn(pid):
+      expired.add(pid)
+  if expired.len == 0:
+    return
+  for pid in expired:
+    var entry: tuple[addrs: seq[MultiAddress], until: Moment]
+    if mix.relayedHopCooldown.pop(pid, entry):
+      mix.removeExcludedAddrs(entry.addrs)
+  if updateMetric:
+    mix.updatePoolSize(mix.poolSize())
+
+proc excludeRelayedHop*(mix: WakuMix, peerId: PeerId, now: Moment = Moment.now()) =
+  ## Excludes `peerId` from mix hop selection while its connection remains relayed
+  ## after a failed punch, keeping `MixPubKeyBook` intact. Never drops a usable
+  ## pool below `MinMixPoolSize`.
+  mix.restoreExpiredRelayedHops(now)
+  if peerId in mix.relayedHopCooldown:
+    return
+  if mix.nodePool.get(peerId).isNone():
+    return
+  if mix.poolSize() <= MinMixPoolSize:
+    debug "Keeping relayed mix hop because pool is at minimum size",
+      peerId = shortLog(peerId), poolSize = mix.poolSize()
+    return
+  let directAddrs = mix.collectDirectHopAddrs(peerId)
+  if directAddrs.len == 0:
+    return
+  mix.relayedHopCooldown[peerId] = (addrs: directAddrs, until: now + mix.relayedHopTtl)
+  mix.addExcludedAddrs(directAddrs)
+  if mix.poolSize() < MinMixPoolSize:
+    mix.relayedHopCooldown.del(peerId)
+    mix.removeExcludedAddrs(directAddrs)
+    debug "Keeping relayed mix hop because pool would drop below minimum size",
+      peerId = shortLog(peerId), poolSize = mix.poolSize()
+    return
+  if mix.relayedHopCooldown.len > MaxRelayedHopExclusions:
+    var oldestPid: PeerId
+    var oldestUntil: Moment
+    var hasOldest = false
+    for pid, entry in mix.relayedHopCooldown:
+      if pid == peerId:
+        continue
+      if not hasOldest or entry.until < oldestUntil:
+        oldestPid = pid
+        oldestUntil = entry.until
+        hasOldest = true
+    if hasOldest:
+      var oldestEntry: tuple[addrs: seq[MultiAddress], until: Moment]
+      if mix.relayedHopCooldown.pop(oldestPid, oldestEntry):
+        mix.removeExcludedAddrs(oldestEntry.addrs)
+        debug "Evicted oldest relayed mix hop cooldown at capacity",
+          peerId = shortLog(oldestPid)
+  mix.updatePoolSize(mix.poolSize())
+  if not mix.onRelayedHopsChanged.isNil():
+    mix.onRelayedHopsChanged()
+  debug "Excluded mix hop that stayed relayed after failed punch",
+    peerId = shortLog(peerId), ttl = mix.relayedHopTtl
+
+proc restoreRelayedHop*(mix: WakuMix, peerId: PeerId) =
+  ## Restores a previously excluded mix hop immediately after a direct upgrade succeeds.
+  var entry: tuple[addrs: seq[MultiAddress], until: Moment]
+  if not mix.relayedHopCooldown.pop(peerId, entry):
+    return
+  mix.removeExcludedAddrs(entry.addrs)
+  mix.updatePoolSize(mix.poolSize())
+  if not mix.onRelayedHopsChanged.isNil():
+    mix.onRelayedHopsChanged()
+  debug "Restored mix hop after direct connection upgrade", peerId = shortLog(peerId)
+
 proc selectHopAddress(
     mix: WakuMix, node: MixPubInfo, addrs: seq[MultiAddress]
 ): Opt[MultiAddress] =
@@ -200,7 +341,7 @@ proc selectHopAddress(
   store[AddressBook][node.peerId] = addrs
   store[LastSeenOutboundBook][node.peerId] =
     mix.switch.peerStore[LastSeenOutboundBook][node.peerId]
-  let pool = MixNodePool.new(store, mix.hopAddressPolicy)
+  let pool = MixNodePool.new(store, mix.baseHopAddressPolicy)
   pool.add(node)
   let hop = pool.get(node.peerId).valueOr:
     return Opt.none(MultiAddress)
@@ -331,7 +472,7 @@ proc new*(
     peermgr.switch.peerInfo.publicKey.skkey, peermgr.switch.peerInfo.privateKey.skkey,
   )
 
-  let hopAddressPolicy =
+  let baseHopAddressPolicy =
     if allowAllAddresses: defaultAddressPolicy else: DirectPublicHopAddressPolicy
   # DefaultMaxTags, the replay cache size without rotation, holds about 101
   # packets per second over the 2 h 45 min each key is accepted; a full table
@@ -349,8 +490,14 @@ proc new*(
       PacketSize + (if spamProtection.isSome(): spamProtection.get().proofSize
       else: 0),
     ring: ring,
-    hopAddressPolicy: hopAddressPolicy,
+    baseHopAddressPolicy: baseHopAddressPolicy,
+    relayedHopTtl: RelayedHopExclusionTtl,
   )
+  let hopAddressPolicy = proc(maddr: MultiAddress): bool {.gcsafe, raises: [].} =
+    if not baseHopAddressPolicy(maddr):
+      return false
+    not m.isRelayedHopAddressExcluded(maddr)
+  m.hopAddressPolicy = hopAddressPolicy
   procCall MixProtocol(m).init(
     localMixNodeInfo,
     peermgr.switch,

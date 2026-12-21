@@ -47,6 +47,16 @@ logosdeliverynode \
 
 A 2 MiB (`2097152` bytes) and 600 s circuit carries roughly 400 Sphinx packets before resetting, while bounding memory and bandwidth per relayed connection.
 
+## Mix replies and privacy trade-offs
+
+When a Mix sender is behind NAT (`NotReachable`), Mix prefers the node's `/p2p-circuit` address as its self-hop and refreshes it whenever reservations change or drop. Mix reuses existing libp2p connections per peer; when the last reply hop dials the sender through the circuit relay, DCUtR attempts to upgrade that connection to a direct one so subsequent packets bypass the relay. If a Mix pool hop fails to upgrade and stays relayed, the node temporarily excludes that hop from path selection while enough direct hops remain.
+
+Using circuit relay for Mix replies carries clear privacy trade-offs:
+
+* The relay server observes connection timing and packet volume for relayed SURB replies reaching the NAT'd sender.
+* The Mix self-hop encodes a single address, so one relay server sees all relayed replies while that reservation is active.
+* Packet contents remain Sphinx-encrypted, so the relay cannot read payloads or link replies to the forward path without external timing correlation.
+
 ## Metrics
 
 Prometheus exposes server-side relay metrics from `nim-libp2p` alongside the client reservation gauge and DCUtR upgrade counters:

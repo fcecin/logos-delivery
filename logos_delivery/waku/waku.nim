@@ -26,6 +26,7 @@ import
   logos_delivery/waku/[
     waku_core,
     waku_node,
+    waku_mix,
     waku_archive,
     rln,
     waku_store,
@@ -179,7 +180,16 @@ proc setupSwitchServices*(waku: Waku, circuitRelay: Relay) =
   node.switch.services.add(Service(reachabilityService))
   node.switch.services.add(Service(hopService))
   if conf.dcutr:
-    let dcutrService = DcutrService.new()
+    let dcutrService = DcutrService.new(
+      onPunchFailed = proc(peerId: PeerId) {.gcsafe, raises: [].} =
+        if not node.wakuMix.isNil():
+          node.wakuMix.excludeRelayedHop(peerId)
+      ,
+      onPunchSucceeded = proc(peerId: PeerId) {.gcsafe, raises: [].} =
+        if not node.wakuMix.isNil():
+          node.wakuMix.restoreRelayedHop(peerId)
+      ,
+    )
     waku.dcutrService = dcutrService
     node.switch.services.add(Service(dcutrService))
 
