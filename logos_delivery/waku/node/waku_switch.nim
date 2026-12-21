@@ -18,8 +18,8 @@ import
   libp2p/transports/[transport, tcptransport, wstransport]
 import ./delivery_dialer
 
-# override nim-libp2p default value (which is also 1)
-const MaxConnectionsPerPeer* = 1
+# Match nim-libp2p DefaultMaxConnectionsPerPeer for direct upgrades and dial-backs.
+const MaxConnectionsPerPeer* = 2
 
 const MaxConnections* = 50
 
@@ -135,6 +135,7 @@ proc newWakuSwitch*(
     .withSignedPeerRecord(sendSignedPeerRecord)
     .withCircuitRelay(circuitRelay)
     .withAutonat()
+    .withIdentifyPusher()
     .withWildcardResolver(false)
 
   # UPnP and NAT-PMP port mapping via libp2p's NATService.

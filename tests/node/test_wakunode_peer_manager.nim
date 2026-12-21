@@ -28,8 +28,11 @@ import
   ../waku_discv5/utils,
   ./peer_manager/peer_store/utils
 
+const DEFAULT_PRE_START_PROTOCOLS: seq[string] =
+  @["/ipfs/id/1.0.0", "/libp2p/autonat/1.0.0", "/libp2p/circuit/relay/0.1.0"]
+
 const DEFAULT_PROTOCOLS: seq[string] =
-  @["/ipfs/id/1.0.0", "/libp2p/autonat/1.0.0", "/libp2p/circuit/relay/0.2.0/hop"]
+  DEFAULT_PRE_START_PROTOCOLS & @[IdentifyPushCodec]
 
 let
   listenIp = parseIpAddress("0.0.0.0")
@@ -504,7 +507,7 @@ suite "Peer Manager":
           chainedComparison(
             clientPeerStore[ProtoBook][server2PeerId],
             server2RemotePeerInfo.protocols,
-            DEFAULT_PROTOCOLS,
+            DEFAULT_PRE_START_PROTOCOLS,
           )
           chainedComparison(
             clientPeerStore[AgentBook][server2PeerId], # FIXME: Not assigned
@@ -847,7 +850,7 @@ suite "Mount Order":
     check:
       clientPeerStore.peerExists(serverPeerId)
       clientPeerStore.getPeer(serverPeerId).protocols ==
-        DEFAULT_PROTOCOLS & @[WakuRelayCodec]
+        DEFAULT_PRE_START_PROTOCOLS & @[WakuRelayCodec, IdentifyPushCodec]
 
     # Cleanup
     await server.stop()
@@ -872,7 +875,7 @@ suite "Mount Order":
     check:
       clientPeerStore.peerExists(serverPeerId)
       clientPeerStore.getPeer(serverPeerId).protocols ==
-        DEFAULT_PROTOCOLS & @[WakuRelayCodec]
+        DEFAULT_PRE_START_PROTOCOLS & @[WakuRelayCodec]
 
     # Cleanup
     await server.stop()
@@ -946,7 +949,7 @@ suite "Mount Order":
     # Then the peer store should contain the peer but not the mounted protocol
     check:
       clientPeerStore.peerExists(serverPeerId)
-      clientPeerStore.getPeer(serverPeerId).protocols == DEFAULT_PROTOCOLS
+      clientPeerStore.getPeer(serverPeerId).protocols == DEFAULT_PRE_START_PROTOCOLS
 
     # Cleanup
     await server.stop()
@@ -970,7 +973,7 @@ suite "Mount Order":
     # Then the peer store should contain the peer but not the mounted protocol
     check:
       clientPeerStore.peerExists(serverPeerId)
-      clientPeerStore.getPeer(serverPeerId).protocols == DEFAULT_PROTOCOLS
+      clientPeerStore.getPeer(serverPeerId).protocols == DEFAULT_PRE_START_PROTOCOLS
 
     # Cleanup
     await server.stop()

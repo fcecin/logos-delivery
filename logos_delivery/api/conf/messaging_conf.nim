@@ -29,6 +29,22 @@ type MessagingClientConf* = object
   quicPort* {.name: "quic-port".}: Opt[Port] ## QUIC (UDP) listening port.
   listenIpv4* {.name: "listen-address".}: Opt[IpAddress] ## Inbound bind address.
   nat* {.name: "nat".}: Opt[string] ## Public address discovery strategy.
+  circuitRelayClient* {.name: "circuit-relay-client".}: Opt[bool]
+    ## Allow reserving circuit-relay slots when behind NAT (default true).
+  circuitRelayMaxRelays* {.name: "circuit-relay-max-relays".}: Opt[int]
+    ## Maximum circuit-relay servers to reserve slots on simultaneously (default 2).
+  circuitRelayHop* {.name: "circuit-relay-hop".}: Opt[bool]
+    ## Enable circuit-relay v2 hop server on reachable core nodes (default true in Core mode).
+  circuitRelayReservationTtlSec* {.name: "circuit-relay-reservation-ttl".}: Opt[uint32]
+    ## Circuit-relay hop reservation lifetime in seconds (default 3600).
+  circuitRelayLimitDurationSec* {.name: "circuit-relay-limit-duration".}: Opt[uint32]
+    ## Maximum duration of a relayed circuit in seconds (default 120).
+  circuitRelayLimitDataBytes* {.name: "circuit-relay-limit-data".}: Opt[uint64]
+    ## Maximum bytes transferred per relayed circuit (default 131072).
+  circuitRelayMaxCircuits* {.name: "circuit-relay-max-circuits".}: Opt[int]
+    ## Maximum total circuit-relay reservations and circuits (default 128).
+  circuitRelayMaxCircuitsPerPeer* {.name: "circuit-relay-max-circuits-per-peer".}:
+    Opt[int] ## Maximum concurrent relayed circuits per peer (default 16).
   extMultiAddrs* {.name: "ext-multiaddr".}: Opt[seq[string]]
     ## External multiaddresses to advertise to the network.
   dns4DomainName* {.name: "dns4-domain-name".}: Opt[string]
@@ -176,6 +192,22 @@ proc toWakuNodeConf*(
     conf.listenAddress = self.listenIpv4.get()
   if self.nat.isSome():
     conf.nat = self.nat.get()
+  if self.circuitRelayClient.isSome():
+    conf.circuitRelayClient = self.circuitRelayClient
+  if self.circuitRelayMaxRelays.isSome():
+    conf.circuitRelayMaxRelays = self.circuitRelayMaxRelays
+  if self.circuitRelayHop.isSome():
+    conf.circuitRelayHop = self.circuitRelayHop
+  if self.circuitRelayReservationTtlSec.isSome():
+    conf.circuitRelayReservationTtlSec = self.circuitRelayReservationTtlSec
+  if self.circuitRelayLimitDurationSec.isSome():
+    conf.circuitRelayLimitDurationSec = self.circuitRelayLimitDurationSec
+  if self.circuitRelayLimitDataBytes.isSome():
+    conf.circuitRelayLimitDataBytes = self.circuitRelayLimitDataBytes
+  if self.circuitRelayMaxCircuits.isSome():
+    conf.circuitRelayMaxCircuits = self.circuitRelayMaxCircuits
+  if self.circuitRelayMaxCircuitsPerPeer.isSome():
+    conf.circuitRelayMaxCircuitsPerPeer = self.circuitRelayMaxCircuitsPerPeer
   if self.extMultiAddrs.isSome():
     conf.extMultiAddrs = self.extMultiAddrs.get()
   if self.dns4DomainName.isSome():

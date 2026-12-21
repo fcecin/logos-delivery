@@ -8,7 +8,7 @@ import
   libp2p/builders,
   libp2p/nameresolving/nameresolver,
   libp2p/transports/wstransport,
-  libp2p/protocols/connectivity/relay/relay,
+  libp2p/protocols/connectivity/relay/[relay, client],
   brokers/broker_context
 
 import
@@ -180,7 +180,7 @@ proc build*(builder: WakuNodeBuilder): Result[WakuNode, string] =
 
   let circuitRelay =
     if builder.circuitRelay.isNil():
-      Relay.new()
+      Relay(RelayClient.new())
     else:
       builder.circuitRelay
 

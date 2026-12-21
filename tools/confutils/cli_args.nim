@@ -255,13 +255,57 @@ type WakuNodeConf* = object
   .}: string
 
   ## Circuit-relay config
+  # Opt-typed; desc states the default since the CLI can't auto-show it for Opt.none().
   circuitRelayClient* {.
-    desc: """Set the node as a circuit-relay client.
-Set it to true for nodes that run behind a NAT or firewall and
-hence would have reachability issues.""",
-    defaultValue: false,
+    desc:
+      "Allow reserving circuit-relay slots when behind NAT: true|false. Default is true.",
+    defaultValue: Opt.none(bool),
     name: "circuit-relay-client"
-  .}: bool
+  .}: Opt[bool]
+
+  circuitRelayMaxRelays* {.
+    desc:
+      "Maximum number of circuit-relay servers to reserve slots on simultaneously. Default is 2.",
+    defaultValue: Opt.none(int),
+    name: "circuit-relay-max-relays"
+  .}: Opt[int]
+
+  circuitRelayHop* {.
+    desc:
+      "Enable circuit-relay v2 hop server on reachable core nodes: true|false. Default is true.",
+    defaultValue: Opt.none(bool),
+    name: "circuit-relay-hop"
+  .}: Opt[bool]
+
+  circuitRelayReservationTtlSec* {.
+    desc: "Circuit-relay reservation lifetime in seconds (61..86400). Default is 3600.",
+    defaultValue: Opt.none(uint32),
+    name: "circuit-relay-reservation-ttl"
+  .}: Opt[uint32]
+
+  circuitRelayLimitDurationSec* {.
+    desc: "Maximum duration of a relayed circuit in seconds. Default is 120.",
+    defaultValue: Opt.none(uint32),
+    name: "circuit-relay-limit-duration"
+  .}: Opt[uint32]
+
+  circuitRelayLimitDataBytes* {.
+    desc: "Maximum bytes transferred per relayed circuit. Default is 131072.",
+    defaultValue: Opt.none(uint64),
+    name: "circuit-relay-limit-data"
+  .}: Opt[uint64]
+
+  circuitRelayMaxCircuits* {.
+    desc: "Maximum total circuit-relay reservations and circuits. Default is 128.",
+    defaultValue: Opt.none(int),
+    name: "circuit-relay-max-circuits"
+  .}: Opt[int]
+
+  circuitRelayMaxCircuitsPerPeer* {.
+    desc: "Maximum concurrent relayed circuits per peer. Default is 16.",
+    defaultValue: Opt.none(int),
+    name: "circuit-relay-max-circuits-per-peer"
+  .}: Opt[int]
 
   ## Relay config
   relay* {.
@@ -999,6 +1043,9 @@ func ignoredFlagWarnings*(
     kad = conf.kademliaDiscoveryConf.isSome() or conf.externalDiscoveryConf.isSome()
     kadParent = "enable-kad-discovery"
     rln = conf.rlnEvmConf.isSome()
+    circuitRelayClient = conf.circuitRelayClient
+    circuitRelayHop = conf.circuitRelayHop.enabled
+    circuitRelayHopParent = if conf.relay: "circuit-relay-hop" else: "relay"
 
   # (flag, parent flag, parent enabled, flag set)
   let dependentFlags = [
@@ -1080,6 +1127,43 @@ func ignoredFlagWarnings*(
     ),
     ("rln-relay-epoch-sec", "rln-relay", rln, changed(rlnEpochSizeSec)),
     ("rln-relay-membership-index", "rln-relay", rln, changed(rlnRelayCredIndex)),
+    (
+      "circuit-relay-max-relays",
+      "circuit-relay-client",
+      circuitRelayClient,
+      changed(circuitRelayMaxRelays),
+    ),
+    ("circuit-relay-hop", "relay", conf.relay, n.circuitRelayHop == Opt.some(true)),
+    (
+      "circuit-relay-reservation-ttl",
+      circuitRelayHopParent,
+      circuitRelayHop,
+      changed(circuitRelayReservationTtlSec),
+    ),
+    (
+      "circuit-relay-limit-duration",
+      circuitRelayHopParent,
+      circuitRelayHop,
+      changed(circuitRelayLimitDurationSec),
+    ),
+    (
+      "circuit-relay-limit-data",
+      circuitRelayHopParent,
+      circuitRelayHop,
+      changed(circuitRelayLimitDataBytes),
+    ),
+    (
+      "circuit-relay-max-circuits",
+      circuitRelayHopParent,
+      circuitRelayHop,
+      changed(circuitRelayMaxCircuits),
+    ),
+    (
+      "circuit-relay-max-circuits-per-peer",
+      circuitRelayHopParent,
+      circuitRelayHop,
+      changed(circuitRelayMaxCircuitsPerPeer),
+    ),
   ]
 
   var warnings: seq[string]
@@ -1154,7 +1238,22 @@ proc toWakuConf*(n: WakuNodeConf): ConfResult[WakuConf] =
   b.withPeerPersistence(n.peerPersistence)
   b.withDnsAddrsNameServers(n.dnsAddrsNameServers)
   b.withDns4DomainName(n.dns4DomainName)
-  b.withCircuitRelayClient(n.circuitRelayClient)
+  if n.circuitRelayClient.isSome():
+    b.withCircuitRelayClient(n.circuitRelayClient.get())
+  if n.circuitRelayMaxRelays.isSome():
+    b.withCircuitRelayMaxRelays(n.circuitRelayMaxRelays.get())
+  if n.circuitRelayHop.isSome():
+    b.withCircuitRelayHop(n.circuitRelayHop.get())
+  if n.circuitRelayReservationTtlSec.isSome():
+    b.withCircuitRelayReservationTtlSec(n.circuitRelayReservationTtlSec.get())
+  if n.circuitRelayLimitDurationSec.isSome():
+    b.withCircuitRelayLimitDurationSec(n.circuitRelayLimitDurationSec.get())
+  if n.circuitRelayLimitDataBytes.isSome():
+    b.withCircuitRelayLimitDataBytes(n.circuitRelayLimitDataBytes.get())
+  if n.circuitRelayMaxCircuits.isSome():
+    b.withCircuitRelayMaxCircuits(n.circuitRelayMaxCircuits.get())
+  if n.circuitRelayMaxCircuitsPerPeer.isSome():
+    b.withCircuitRelayMaxCircuitsPerPeer(n.circuitRelayMaxCircuitsPerPeer.get())
   if n.relay.isSome():
     b.withRelay(n.relay.get())
   b.withRelayShardedPeerManagement(n.relayShardedPeerManagement)

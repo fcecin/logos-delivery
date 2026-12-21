@@ -67,7 +67,6 @@ const
   DefaultAgentString*: string = "logos-delivery-" & git_version
   DefaultRelayShardedPeerManagement: bool = false
   DefaultRelayServiceRatio: string = "50:50"
-  DefaultCircuitRelayClient: bool = false
   DefaultNumShardsInCluster: uint16 = 1
   DefaultShardingConfKind: ShardingConfKind = AutoSharding
 
@@ -176,6 +175,13 @@ type WakuConfBuilder* = object
   relayShardedPeerManagement: Opt[bool]
   relayServiceRatio: Opt[string]
   circuitRelayClient: Opt[bool]
+  circuitRelayMaxRelays: Opt[int]
+  circuitRelayHop: Opt[bool]
+  circuitRelayReservationTtlSec: Opt[uint32]
+  circuitRelayLimitDurationSec: Opt[uint32]
+  circuitRelayLimitDataBytes: Opt[uint64]
+  circuitRelayMaxCircuits: Opt[int]
+  circuitRelayMaxCircuitsPerPeer: Opt[int]
 
   localStoragePath: Opt[string]
 
@@ -328,6 +334,29 @@ proc withRelayServiceRatio*(b: var WakuConfBuilder, relayServiceRatio: string) =
 
 proc withCircuitRelayClient*(b: var WakuConfBuilder, circuitRelayClient: bool) =
   b.circuitRelayClient = Opt.some(circuitRelayClient)
+
+proc withCircuitRelayMaxRelays*(b: var WakuConfBuilder, maxRelays: int) =
+  b.circuitRelayMaxRelays = Opt.some(maxRelays)
+
+proc withCircuitRelayHop*(b: var WakuConfBuilder, enabled: bool) =
+  b.circuitRelayHop = Opt.some(enabled)
+
+proc withCircuitRelayReservationTtlSec*(b: var WakuConfBuilder, ttlSec: uint32) =
+  b.circuitRelayReservationTtlSec = Opt.some(ttlSec)
+
+proc withCircuitRelayLimitDurationSec*(b: var WakuConfBuilder, durationSec: uint32) =
+  b.circuitRelayLimitDurationSec = Opt.some(durationSec)
+
+proc withCircuitRelayLimitDataBytes*(b: var WakuConfBuilder, dataBytes: uint64) =
+  b.circuitRelayLimitDataBytes = Opt.some(dataBytes)
+
+proc withCircuitRelayMaxCircuits*(b: var WakuConfBuilder, maxCircuits: int) =
+  b.circuitRelayMaxCircuits = Opt.some(maxCircuits)
+
+proc withCircuitRelayMaxCircuitsPerPeer*(
+    b: var WakuConfBuilder, maxCircuitsPerPeer: int
+) =
+  b.circuitRelayMaxCircuitsPerPeer = Opt.some(maxCircuitsPerPeer)
 
 proc withRelayShardedPeerManagement*(
     b: var WakuConfBuilder, relayShardedPeerManagement: bool
@@ -1000,6 +1029,21 @@ proc build*(
     relayServiceRatio: builder.relayServiceRatio.get(DefaultRelayServiceRatio),
     rateLimit: rateLimit,
     circuitRelayClient: builder.circuitRelayClient.get(DefaultCircuitRelayClient),
+    circuitRelayMaxRelays:
+      builder.circuitRelayMaxRelays.get(DefaultCircuitRelayMaxRelays),
+    circuitRelayHop: CircuitRelayHopConf(
+      enabled: builder.circuitRelayHop.get(DefaultCircuitRelayHop) and relay,
+      reservationTtlSec:
+        builder.circuitRelayReservationTtlSec.get(DefaultCircuitRelayReservationTtlSec),
+      limitDurationSec:
+        builder.circuitRelayLimitDurationSec.get(DefaultCircuitRelayLimitDurationSec),
+      limitDataBytes:
+        builder.circuitRelayLimitDataBytes.get(DefaultCircuitRelayLimitDataBytes),
+      maxCircuits: builder.circuitRelayMaxCircuits.get(DefaultCircuitRelayMaxCircuits),
+      maxCircuitsPerPeer: builder.circuitRelayMaxCircuitsPerPeer.get(
+        DefaultCircuitRelayMaxCircuitsPerPeer
+      ),
+    ),
     staticNodes: builder.staticNodes,
     relayShardedPeerManagement: relayShardedPeerManagement,
     wakuFlags: wakuFlags,

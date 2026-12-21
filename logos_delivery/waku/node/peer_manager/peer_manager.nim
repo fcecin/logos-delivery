@@ -199,6 +199,15 @@ proc unprotect*(pm: PeerManager, peerId: PeerId, tag: string) {.gcsafe.} =
   if removeKey:
     pm.protectedPeers.del(peerId)
 
+const CircuitRelayProtectionTag* = "circuit-relay"
+  ## Protects peers holding an active circuit-relay reservation from eviction.
+
+proc hasProtectionTag*(pm: PeerManager, peerId: PeerId, tag: string): bool {.gcsafe.} =
+  ## Returns true when `peerId` is protected under `tag`.
+  pm.protectedPeers.withValue(peerId, tags):
+    return tag in tags[]
+  false
+
 proc isProtected*(pm: PeerManager, peerId: PeerId): bool {.gcsafe.} =
   ## Returns true when `peerId` holds at least one protection tag.
   peerId in pm.protectedPeers
@@ -865,15 +874,12 @@ proc getPeerIp(pm: PeerManager, peerId: PeerId): Opt[string] =
     return Opt.none(string)
 
   let conns = pm.switch.connManager.getConnections().getOrDefault(peerId)
-  if conns.len == 0:
-    return Opt.none(string)
+  # Relayed connections carry no observed IP, so check every connection to the peer.
+  for conn in conns:
+    if (let obAddr = conn.connection.observedAddr; obAddr.isSome()):
+      return Opt.some(obAddr.get().getHostname())
 
-  let obAddr = conns[0].connection.observedAddr.valueOr:
-    return Opt.none(string)
-
-  # TODO: think if circuit relay ips should be handled differently
-
-  return Opt.some(obAddr.getHostname())
+  return Opt.none(string)
 
 #~~~~~~~~~~~~~~~~~#
 # Event Handling  #
@@ -1314,7 +1320,10 @@ proc hasStreamOtherThan*(pm: PeerManager, peerId: PeerId, protocol: string): boo
 
 proc isEvictable(pm: PeerManager, peerId: PeerId, protocol: string): bool =
   ## Returns whether pruning the peers of `protocol` may evict the peer: it joined
-  ## more than `evictionGrace` ago and holds no stream of another protocol.
+  ## more than `evictionGrace` ago, holds no active circuit-relay reservation,
+  ## and holds no stream of another protocol.
+  if pm.hasProtectionTag(peerId, CircuitRelayProtectionTag):
+    return false
   let joined = pm.connectedSince(peerId).valueOr:
     # A peer whose join is not recorded yet has only just connected
     return false
@@ -1340,6 +1349,8 @@ proc pruneIdleConns*(pm: PeerManager, protocol: string) {.async.} =
 
   for peerId in toSeq(pm.switch.connManager.getConnections().keys):
     if peerId in streamPeers or not pm.switch.peerStore.hasPeer(peerId, protocol):
+      continue
+    if pm.hasProtectionTag(peerId, CircuitRelayProtectionTag):
       continue
     let joined = pm.connectedSince(peerId).valueOr:
       continue

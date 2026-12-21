@@ -113,6 +113,26 @@ type FilterServiceConf* {.requiresInit.} = object
   subscriptionTimeout*: uint16
   maxCriteria*: uint32
 
+const
+  DefaultCircuitRelayClient* = true
+  DefaultCircuitRelayMaxRelays* = 2
+  DefaultCircuitRelayHop* = true
+  DefaultCircuitRelayReservationTtlSec* = 3600'u32
+  MinCircuitRelayReservationTtlSec* = 61'u32
+  MaxCircuitRelayReservationTtlSec* = 86400'u32
+  DefaultCircuitRelayLimitDurationSec* = 120'u32
+  DefaultCircuitRelayLimitDataBytes* = 131072'u64
+  DefaultCircuitRelayMaxCircuits* = 128
+  DefaultCircuitRelayMaxCircuitsPerPeer* = 16
+
+type CircuitRelayHopConf* = object
+  enabled*: bool
+  reservationTtlSec*: uint32
+  limitDurationSec*: uint32
+  limitDataBytes*: uint64
+  maxCircuits*: int
+  maxCircuitsPerPeer*: int
+
 type EndpointConf* = object
   natStrategy*: NatStrategy
   natDiscoveryTimeoutMs*: uint32
@@ -151,6 +171,8 @@ type WakuConf* {.requiresInit.} = ref object
   relayPeerExchange*: bool
   rendezvous*: bool
   circuitRelayClient*: bool
+  circuitRelayMaxRelays*: int
+  circuitRelayHop*: CircuitRelayHopConf
 
   discv5Conf*: Opt[Discv5Conf]
   dnsDiscoveryConf*: Opt[DnsDiscoveryConf]
@@ -346,6 +368,33 @@ proc validateStoreSyncShards(wakuConf: WakuConf): Result[void, string] =
     )
   return ok()
 
+proc validateCircuitRelay(wakuConf: WakuConf): Result[void, string] =
+  if wakuConf.circuitRelayClient and wakuConf.circuitRelayMaxRelays < 1:
+    return err("circuit-relay-max-relays must be at least 1")
+  if not wakuConf.circuitRelayHop.enabled:
+    return ok()
+  let hop = wakuConf.circuitRelayHop
+  if hop.reservationTtlSec < MinCircuitRelayReservationTtlSec or
+      hop.reservationTtlSec > MaxCircuitRelayReservationTtlSec:
+    return err(
+      "circuit-relay-reservation-ttl must be between " &
+        $MinCircuitRelayReservationTtlSec & " and " & $MaxCircuitRelayReservationTtlSec &
+        " seconds"
+    )
+  if hop.limitDurationSec == 0:
+    return err("circuit-relay-limit-duration must be greater than 0")
+  if hop.limitDataBytes == 0:
+    return err("circuit-relay-limit-data must be greater than 0")
+  if hop.maxCircuits < 1:
+    return err("circuit-relay-max-circuits must be at least 1")
+  if hop.maxCircuitsPerPeer < 1:
+    return err("circuit-relay-max-circuits-per-peer must be at least 1")
+  if hop.maxCircuitsPerPeer > hop.maxCircuits:
+    return err(
+      "circuit-relay-max-circuits-per-peer cannot exceed circuit-relay-max-circuits"
+    )
+  return ok()
+
 proc validate*(wakuConf: WakuConf): Result[void, string] =
   ?wakuConf.validateNodeKey()
   ?wakuConf.shardingConf.validateShards(wakuConf.subscribeShards)
@@ -353,4 +402,5 @@ proc validate*(wakuConf: WakuConf): Result[void, string] =
   ?wakuConf.validateStoreSyncShards()
   ?wakuConf.validateNoEmptyStrings()
   ?wakuConf.validateExtMultiAddrsOnly()
+  ?wakuConf.validateCircuitRelay()
   return ok()
