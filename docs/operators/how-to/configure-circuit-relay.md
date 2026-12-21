@@ -23,6 +23,7 @@ The hop server only runs on core nodes (`--relay=true`, Core mode) when `--circu
 | `--circuit-relay-max-circuits-per-peer` | `16` | Maximum concurrent relayed circuits per peer |
 | `--circuit-relay-client` | `true` | Reserve relay slots automatically when behind NAT |
 | `--circuit-relay-max-relays` | `2` | Maximum relay servers reserved simultaneously by the client |
+| `--dcutr` | `true` | Enable DCUtR direct connection upgrades on all nodes |
 
 To disable the hop server on a public core node:
 
@@ -48,7 +49,7 @@ A 2 MiB (`2097152` bytes) and 600 s circuit carries roughly 400 Sphinx packets b
 
 ## Metrics
 
-Prometheus exposes server-side relay metrics from `nim-libp2p` alongside the client reservation gauge:
+Prometheus exposes server-side relay metrics from `nim-libp2p` alongside the client reservation gauge and DCUtR upgrade counters:
 
 * `libp2p_relay_reservations_active`: active hop reservations on this server
 * `libp2p_relay_reservation_attempts_total{result}`: reservation requests by outcome (`success`, `limit`, `permission_denied`, `signing_error`)
@@ -56,3 +57,5 @@ Prometheus exposes server-side relay metrics from `nim-libp2p` alongside the cli
 * `libp2p_relay_connections_total{result}`: circuit connect attempts by outcome
 * `libp2p_relay_bytes_total{direction}`: bytes forwarded (`in`, `out`)
 * `logos_delivery_circuit_relay_client_reservations`: active reservations held by this node as a client
+* `logos_delivery_dcutr_punch_attempts_total{role,method}`: direct-upgrade and DCUtR punch attempts (`role`: `initiator` or `receiver`; `method`: `direct` or `dcutr`)
+* `logos_delivery_dcutr_punch_results_total{role,result}`: punch outcomes (`direct_ok`, `dcutr_ok`, `skipped`, `failed`)

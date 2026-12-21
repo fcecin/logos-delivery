@@ -33,6 +33,8 @@ type MessagingClientConf* = object
     ## Allow reserving circuit-relay slots when behind NAT (default true).
   circuitRelayMaxRelays* {.name: "circuit-relay-max-relays".}: Opt[int]
     ## Maximum circuit-relay servers to reserve slots on simultaneously (default 2).
+  dcutr* {.name: "dcutr".}: Opt[bool]
+    ## Enable DCUtR direct connection upgrades over circuit relay (default true).
   circuitRelayHop* {.name: "circuit-relay-hop".}: Opt[bool]
     ## Enable circuit-relay v2 hop server on reachable core nodes (default true in Core mode).
   circuitRelayReservationTtlSec* {.name: "circuit-relay-reservation-ttl".}: Opt[uint32]
@@ -196,6 +198,8 @@ proc toWakuNodeConf*(
     conf.circuitRelayClient = self.circuitRelayClient
   if self.circuitRelayMaxRelays.isSome():
     conf.circuitRelayMaxRelays = self.circuitRelayMaxRelays
+  if self.dcutr.isSome():
+    conf.dcutr = self.dcutr
   if self.circuitRelayHop.isSome():
     conf.circuitRelayHop = self.circuitRelayHop
   if self.circuitRelayReservationTtlSec.isSome():

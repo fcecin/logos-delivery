@@ -176,6 +176,7 @@ type WakuConfBuilder* = object
   relayServiceRatio: Opt[string]
   circuitRelayClient: Opt[bool]
   circuitRelayMaxRelays: Opt[int]
+  dcutr: Opt[bool]
   circuitRelayHop: Opt[bool]
   circuitRelayReservationTtlSec: Opt[uint32]
   circuitRelayLimitDurationSec: Opt[uint32]
@@ -337,6 +338,9 @@ proc withCircuitRelayClient*(b: var WakuConfBuilder, circuitRelayClient: bool) =
 
 proc withCircuitRelayMaxRelays*(b: var WakuConfBuilder, maxRelays: int) =
   b.circuitRelayMaxRelays = Opt.some(maxRelays)
+
+proc withDcutr*(b: var WakuConfBuilder, enabled: bool) =
+  b.dcutr = Opt.some(enabled)
 
 proc withCircuitRelayHop*(b: var WakuConfBuilder, enabled: bool) =
   b.circuitRelayHop = Opt.some(enabled)
@@ -1031,6 +1035,7 @@ proc build*(
     circuitRelayClient: builder.circuitRelayClient.get(DefaultCircuitRelayClient),
     circuitRelayMaxRelays:
       builder.circuitRelayMaxRelays.get(DefaultCircuitRelayMaxRelays),
+    dcutr: builder.dcutr.get(DefaultDcutr),
     circuitRelayHop: CircuitRelayHopConf(
       enabled: builder.circuitRelayHop.get(DefaultCircuitRelayHop) and relay,
       reservationTtlSec:

@@ -12,7 +12,6 @@ import
   libp2p/protocols/pubsub/gossipsub,
   libp2p/protocols/ping,
   libp2p/services/autorelayservice,
-  libp2p/services/hpservice,
   libp2p/peerid,
   libp2p/wire,
   eth/p2p/discoveryv5/enr,
@@ -36,6 +35,8 @@ import
     common/logging,
     node/peer_manager,
     node/circuit_relay_hop,
+    node/dcutr_service,
+    node/reachability_service,
     node/health_monitor,
     node/enr_addresses,
     net/net_config,
@@ -103,6 +104,8 @@ type Waku* = ref object ## Implements `KernelApi` (ops in `waku/api/*`).
 
   node*: WakuNode
   circuitRelayHop*: CircuitRelayHopService
+  dcutrService*: DcutrService
+  reachabilityService*: ReachabilityService
   protectedRelayPeers: HashSet[PeerId]
 
   healthMonitor*: NodeHealthMonitor
@@ -141,29 +144,35 @@ proc setupSwitchServices*(waku: Waku, circuitRelay: Relay) =
   )
   waku.circuitRelayHop = hopService
 
-  # AutoNAT's result decides whether this node advertises its mix key and serves hop.
-  let autonatService = getAutonatService(
-    rng,
-    proc(reachability: NetworkReachability) {.gcsafe, raises: [].} =
-      node.setMixReachability(reachability)
-      hopService.onReachabilityChanged(reachability)
-      if reachability == NetworkReachability.Reachable:
-        waku.syncRelayPeerProtection(@[])
-    ,
-  )
-  let reachabilityService =
+  # AutoNAT's result decides whether this node advertises its mix key, serves hop,
+  # and requests circuit-relay reservations.
+  let autonatService = getAutonatService(rng)
+  let autoRelayService =
     if conf.circuitRelayClient:
-      let autoRelayService = AutoRelayService.new(
+      AutoRelayService.new(
         conf.circuitRelayMaxRelays, RelayClient(circuitRelay), onReservation, rng
       )
-      Service(HPService.new(autonatService, autoRelayService))
     else:
-      Service(autonatService)
+      nil
+  let reachabilityService = ReachabilityService.new(
+    autonatService = autonatService,
+    autoRelayService = autoRelayService,
+    onReachability = proc(reachability: NetworkReachability) {.gcsafe, raises: [].} =
+      node.setMixReachability(reachability)
+      hopService.onReachabilityChanged(reachability),
+    onAutoRelayStopped = proc() {.gcsafe, raises: [].} =
+      waku.syncRelayPeerProtection(@[]),
+  )
+  waku.reachabilityService = reachabilityService
 
   # Switch.start configures and starts every service that is in this list, so
   # the services must be added before the node starts.
-  node.switch.services.add(reachabilityService)
+  node.switch.services.add(Service(reachabilityService))
   node.switch.services.add(Service(hopService))
+  if conf.dcutr:
+    let dcutrService = DcutrService.new()
+    waku.dcutrService = dcutrService
+    node.switch.services.add(Service(dcutrService))
 
 ## Initialisation
 

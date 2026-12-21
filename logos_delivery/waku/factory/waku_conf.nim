@@ -116,6 +116,7 @@ type FilterServiceConf* {.requiresInit.} = object
 const
   DefaultCircuitRelayClient* = true
   DefaultCircuitRelayMaxRelays* = 2
+  DefaultDcutr* = true
   DefaultCircuitRelayHop* = true
   DefaultCircuitRelayReservationTtlSec* = 3600'u32
   MinCircuitRelayReservationTtlSec* = 61'u32
@@ -172,6 +173,7 @@ type WakuConf* {.requiresInit.} = ref object
   rendezvous*: bool
   circuitRelayClient*: bool
   circuitRelayMaxRelays*: int
+  dcutr*: bool
   circuitRelayHop*: CircuitRelayHopConf
 
   discv5Conf*: Opt[Discv5Conf]

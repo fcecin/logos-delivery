@@ -270,6 +270,13 @@ type WakuNodeConf* = object
     name: "circuit-relay-max-relays"
   .}: Opt[int]
 
+  dcutr* {.
+    desc:
+      "Enable DCUtR direct connection upgrades over circuit relay: true|false. Default is true.",
+    defaultValue: Opt.none(bool),
+    name: "dcutr"
+  .}: Opt[bool]
+
   circuitRelayHop* {.
     desc:
       "Enable circuit-relay v2 hop server on reachable core nodes: true|false. Default is true.",
@@ -1242,6 +1249,8 @@ proc toWakuConf*(n: WakuNodeConf): ConfResult[WakuConf] =
     b.withCircuitRelayClient(n.circuitRelayClient.get())
   if n.circuitRelayMaxRelays.isSome():
     b.withCircuitRelayMaxRelays(n.circuitRelayMaxRelays.get())
+  if n.dcutr.isSome():
+    b.withDcutr(n.dcutr.get())
   if n.circuitRelayHop.isSome():
     b.withCircuitRelayHop(n.circuitRelayHop.get())
   if n.circuitRelayReservationTtlSec.isSome():
