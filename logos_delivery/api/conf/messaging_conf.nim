@@ -4,10 +4,11 @@ import results, libp2p/crypto/crypto
 import logos_delivery/api/conf/kernel_conf
 import logos_delivery/waku/common/logging
 import logos_delivery/waku/factory/networks_config
+import logos_delivery/waku/net/reachability
 import logos_delivery/waku/waku_mix
 import logos_delivery/messaging/rate_limit_manager/rate_limit_config
 
-export kernel_conf, rate_limit_config
+export kernel_conf, rate_limit_config, reachability
 
 type MessagingClientConf* = object
   clusterId* {.name: "cluster-id".}: Opt[uint16] ## Network cluster id.
@@ -35,6 +36,8 @@ type MessagingClientConf* = object
     ## Maximum circuit-relay servers to reserve slots on simultaneously (default 2).
   dcutr* {.name: "dcutr".}: Opt[bool]
     ## Enable DCUtR direct connection upgrades over circuit relay (default true).
+  forceReachability* {.name: "force-reachability".}: Opt[ForceReachability]
+    ## Testing override for AutoNAT reachability (`public` or `private`).
   circuitRelayHop* {.name: "circuit-relay-hop".}: Opt[bool]
     ## Enable circuit-relay v2 hop server on reachable core nodes (default true in Core mode).
   circuitRelayReservationTtlSec* {.name: "circuit-relay-reservation-ttl".}: Opt[uint32]
@@ -200,6 +203,8 @@ proc toWakuNodeConf*(
     conf.circuitRelayMaxRelays = self.circuitRelayMaxRelays
   if self.dcutr.isSome():
     conf.dcutr = self.dcutr
+  if self.forceReachability.isSome():
+    conf.forceReachability = self.forceReachability
   if self.circuitRelayHop.isSome():
     conf.circuitRelayHop = self.circuitRelayHop
   if self.circuitRelayReservationTtlSec.isSome():

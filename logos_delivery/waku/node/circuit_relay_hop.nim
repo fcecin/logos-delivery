@@ -55,6 +55,7 @@ func extractRelayPeerIds*(addresses: openArray[MultiAddress]): seq[PeerId] =
 type CircuitRelayHopService* = ref object of Service
   conf: CircuitRelayHopConf
   hasExternalAddress: bool
+  initialReachability: NetworkReachability
   reachability: NetworkReachability
   switch: Switch
   hopRelay: Relay
@@ -66,11 +67,13 @@ proc new*(
     T: typedesc[CircuitRelayHopService],
     conf: CircuitRelayHopConf,
     hasExternalAddress: bool,
+    initialReachability = NetworkReachability.Unknown,
 ): T =
   T(
     conf: conf,
     hasExternalAddress: hasExternalAddress,
-    reachability: NetworkReachability.Unknown,
+    initialReachability: initialReachability,
+    reachability: initialReachability,
   )
 
 func shouldServe*(self: CircuitRelayHopService): bool =
@@ -196,7 +199,7 @@ method stop*(
     await noCancel self.syncFut.cancelAndWait()
     self.syncFut = nil
   await noCancel self.unmountHop()
-  self.reachability = NetworkReachability.Unknown
+  self.reachability = self.initialReachability
   self.switch = nil
 
 {.pop.}

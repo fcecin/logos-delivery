@@ -8,6 +8,7 @@
 import std/[sequtils, strutils]
 import chronos, chronicles, results
 import libp2p/[peerid, multiaddress, peerinfo, extended_peer_record]
+import libp2p/protocols/connectivity/autonat/types as autonat_types
 from libp2p/protocols/kademlia import updatePeers
 from libp2p/protocols/service_discovery import lookupRandom
 import brokers/broker_implement
@@ -125,9 +126,13 @@ BrokerImplement ServicePeerDiscovery of IPeerDiscovery:
     ## and libp2p publishes it verbatim under this one service. The switch is
     ## ours here, so identity and key are read from it directly.
     let serviceId = ?serviceIdOf(key)
-    let peerInfo = self.inner.protocol.switch.peerInfo
+    let switch = self.inner.protocol.switch
+    let peerInfo = switch.peerInfo
+    let notReachable = switch.transports.anyIt(
+      it.networkReachability == NetworkReachability.NotReachable
+    )
     let record = signedServiceRecord(
-      peerInfo, peerInfo.privateKey, serviceId, data, extraServices
+      peerInfo, peerInfo.privateKey, serviceId, data, extraServices, notReachable
     ).valueOr:
       # The record that is advertised is outdated, so it stops even though the
       # new one cannot be signed.

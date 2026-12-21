@@ -16,6 +16,7 @@ import
 import
   ../net/nat_strategy,
   ../net/net_config,
+  ../net/reachability,
   ../rln/rln_evm/rln_evm,
   ../rln/rln_plugin,
   rest/rest_server_conf,
@@ -31,7 +32,7 @@ import
 export RlnConf, RlnCreds, RlnCommonConf, RestServerConf, Discv5Conf, MetricsServerConf
 # Export only the NatStrategy type and its parse and render procs.
 # The mapper machinery stays in net/nat_config.
-export nat_strategy
+export nat_strategy, reachability
 
 const ServingCapabilities* =
   [Capabilities.Relay, Capabilities.Store, Capabilities.Filter, Capabilities.Lightpush]
@@ -174,6 +175,7 @@ type WakuConf* {.requiresInit.} = ref object
   circuitRelayClient*: bool
   circuitRelayMaxRelays*: int
   dcutr*: bool
+  forceReachability*: Opt[ForceReachability]
   circuitRelayHop*: CircuitRelayHopConf
 
   discv5Conf*: Opt[Discv5Conf]

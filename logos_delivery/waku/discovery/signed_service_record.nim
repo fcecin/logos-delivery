@@ -17,7 +17,7 @@
 
 import std/sequtils
 import results
-import libp2p/[peerinfo, crypto/crypto, extended_peer_record, signed_envelope]
+import libp2p/[peerinfo, wire, crypto/crypto, extended_peer_record, signed_envelope]
 import logos_delivery/waku/discovery/peer_discovery_interface
 
 proc signedServiceRecord*(
@@ -26,15 +26,23 @@ proc signedServiceRecord*(
     serviceId: string,
     data: seq[byte],
     extraServices: seq[DiscoveredService] = @[],
+    notReachable: bool = false,
 ): Result[seq[byte], string] =
   if peerInfo.isNil():
     return err("signed record: node has no peer info")
   if peerInfo.addrs.len == 0:
     return err("signed record: node has no addresses to advertise")
 
+  let advertisedAddrs =
+    if notReachable:
+      let relayed = peerInfo.addrs.filterIt(it.isCircuitRelayMA())
+      if relayed.len > 0: relayed else: peerInfo.addrs
+    else:
+      peerInfo.addrs
+
   let record = ExtendedPeerRecord.init(
     peerInfo.peerId,
-    peerInfo.addrs,
+    advertisedAddrs,
     services =
       @[ServiceInfo(id: serviceId, data: Opt.some(data))] &
       extraServices.mapIt(ServiceInfo(id: it.id, data: Opt.some(it.data))),

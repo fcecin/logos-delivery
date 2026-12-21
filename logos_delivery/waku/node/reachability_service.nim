@@ -8,6 +8,7 @@ import
   libp2p/protocols/connectivity/autonat/
     [service as autonat_service, types as autonat_types],
   libp2p/services/[autorelayservice, reachabilityobservers]
+import ../net/reachability
 
 logScope:
   topics = "waku reachability"
@@ -20,6 +21,7 @@ type
   ReachabilityService* = ref object of Service
     autonatService: AutonatService
     autoRelayService*: AutoRelayService
+    forceReachability: Opt[ForceReachability]
     onReachability: OnReachabilityCallback
     onAutoRelayStopped: OnAutoRelayStoppedCallback
     statusHandler: reachabilityobservers.ReachabilityHandler
@@ -28,16 +30,23 @@ type
     syncFut: Future[void]
     started: bool
 
+func toNetworkReachability*(forced: ForceReachability): NetworkReachability =
+  case forced
+  of ForceReachability.Public: NetworkReachability.Reachable
+  of ForceReachability.Private: NetworkReachability.NotReachable
+
 proc new*(
     T: typedesc[ReachabilityService],
     autonatService: AutonatService,
     autoRelayService: AutoRelayService = nil,
+    forceReachability = Opt.none(ForceReachability),
     onReachability: OnReachabilityCallback = nil,
     onAutoRelayStopped: OnAutoRelayStoppedCallback = nil,
 ): T =
   T(
     autonatService: autonatService,
     autoRelayService: autoRelayService,
+    forceReachability: forceReachability,
     onReachability: onReachability,
     onAutoRelayStopped: onAutoRelayStopped,
   )
@@ -83,6 +92,12 @@ method start*(
     return
   self.started = true
 
+  if self.forceReachability.isSome():
+    let forced = self.forceReachability.get()
+    info "Forcing node reachability", reachability = $forced
+    await self.applyReachability(switch, forced.toNetworkReachability())
+    return
+
   self.statusHandler = proc(
       networkReachability: NetworkReachability,
       confidence: Opt[float],
@@ -107,7 +122,8 @@ method stop*(
       debug "Reachability observer was not registered"
     self.statusHandler = nil
 
-  await self.autonatService.stop(switch)
+  if self.forceReachability.isNone():
+    await self.autonatService.stop(switch)
 
   if not self.syncFut.isNil():
     await noCancel self.syncFut.join()

@@ -139,8 +139,16 @@ proc setupSwitchServices*(waku: Waku, circuitRelay: Relay) =
     debug "Circuit relay reservation changed", addrs = $addresses
     waku.syncRelayPeerProtection(addresses)
 
+  let initialReachability =
+    if conf.forceReachability.isSome():
+      conf.forceReachability.get().toNetworkReachability()
+    else:
+      NetworkReachability.Unknown
+
   let hopService = CircuitRelayHopService.new(
-    conf.circuitRelayHop, hasConfiguredExternalAddress(conf.endpointConf)
+    conf.circuitRelayHop,
+    hasConfiguredExternalAddress(conf.endpointConf),
+    initialReachability = initialReachability,
   )
   waku.circuitRelayHop = hopService
 
@@ -157,6 +165,7 @@ proc setupSwitchServices*(waku: Waku, circuitRelay: Relay) =
   let reachabilityService = ReachabilityService.new(
     autonatService = autonatService,
     autoRelayService = autoRelayService,
+    forceReachability = conf.forceReachability,
     onReachability = proc(reachability: NetworkReachability) {.gcsafe, raises: [].} =
       node.setMixReachability(reachability)
       hopService.onReachabilityChanged(reachability),
@@ -396,7 +405,12 @@ proc refreshEnrAddrs*(
   ## With discv5, update its live record and copy the result back. A host
   ## discv5 learned from its peers stays the host of the record.
   if wakuDiscv5.isNil():
-    return node.enr.updateEnrAddresses(key, node.enrAddresses(), node.enrBaseline())
+    return node.enr.updateEnrAddresses(
+      key,
+      node.enrAddresses(),
+      node.enrBaseline(),
+      preferRelayOnly = node.preferRelayOnlyEnr(),
+    )
 
   node.captureLearnedEndpoint(wakuDiscv5)
 
@@ -405,7 +419,11 @@ proc refreshEnrAddrs*(
   ## about to write, so reading it back would feed our own host in as though
   ## peers had voted for it, and no later address could ever replace it.
   ?local.record.updateEnrAddresses(
-    key, node.enrAddresses(), node.enrBaseline(), node.enrLearnedEndpoint
+    key,
+    node.enrAddresses(),
+    node.enrBaseline(),
+    node.enrLearnedEndpoint,
+    preferRelayOnly = node.preferRelayOnlyEnr(),
   )
   node.enr = local.record
   local.address = recordEndpoint(local.record)

@@ -177,6 +177,7 @@ type WakuConfBuilder* = object
   circuitRelayClient: Opt[bool]
   circuitRelayMaxRelays: Opt[int]
   dcutr: Opt[bool]
+  forceReachability: Opt[ForceReachability]
   circuitRelayHop: Opt[bool]
   circuitRelayReservationTtlSec: Opt[uint32]
   circuitRelayLimitDurationSec: Opt[uint32]
@@ -341,6 +342,9 @@ proc withCircuitRelayMaxRelays*(b: var WakuConfBuilder, maxRelays: int) =
 
 proc withDcutr*(b: var WakuConfBuilder, enabled: bool) =
   b.dcutr = Opt.some(enabled)
+
+proc withForceReachability*(b: var WakuConfBuilder, reachability: ForceReachability) =
+  b.forceReachability = Opt.some(reachability)
 
 proc withCircuitRelayHop*(b: var WakuConfBuilder, enabled: bool) =
   b.circuitRelayHop = Opt.some(enabled)
@@ -1036,6 +1040,7 @@ proc build*(
     circuitRelayMaxRelays:
       builder.circuitRelayMaxRelays.get(DefaultCircuitRelayMaxRelays),
     dcutr: builder.dcutr.get(DefaultDcutr),
+    forceReachability: builder.forceReachability,
     circuitRelayHop: CircuitRelayHopConf(
       enabled: builder.circuitRelayHop.get(DefaultCircuitRelayHop) and relay,
       reservationTtlSec:

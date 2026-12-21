@@ -339,6 +339,16 @@ proc mixPubKeyHex*(node: WakuNode): Opt[string] =
     return Opt.none(string)
   return Opt.some(key.to0xHex())
 
+proc discoveryAddresses*(node: WakuNode): seq[MultiAddress] =
+  ## Addresses published through discovery. When this node is not directly
+  ## reachable and holds circuit-relay reservations, publish only the relay
+  ## routes so peers do not stall on unreachable direct endpoints.
+  if node.mixReachability == NetworkReachability.NotReachable:
+    let relayed = node.announcedAddresses.filterIt(it.isCircuitRelayMA())
+    if relayed.len > 0:
+      return relayed
+  node.announcedAddresses
+
 proc getWakuPeerRecordGetter(node: WakuNode, clusterId: uint16): GetWakuPeerRecord =
   return proc(): WakuPeerRecord {.closure, gcsafe, raises: [].} =
     var
@@ -352,7 +362,7 @@ proc getWakuPeerRecordGetter(node: WakuNode, clusterId: uint16): GetWakuPeerReco
       mixKey = ""
     var record = WakuPeerRecord.init(
       peerId = node.switch.peerInfo.peerId,
-      addresses = node.announcedAddresses,
+      addresses = node.discoveryAddresses(),
       mixKey = mixKey,
     )
     # Rendezvous advertises the cluster and capability flags without shards.
@@ -386,7 +396,16 @@ proc enrAddresses*(node: WakuNode): seq[MultiAddress] =
     node.onLearnedHost(ma).ifValue(moved):
       if moved notin addrs:
         addrs.add(moved)
+  if node.mixReachability == NetworkReachability.NotReachable:
+    let relayed = addrs.filterIt(it.isCircuitRelayMA())
+    if relayed.len > 0:
+      return relayed
   return addrs
+
+func preferRelayOnlyEnr*(node: WakuNode): bool =
+  ## True when the node is not directly reachable and holds circuit-relay routes.
+  node.mixReachability == NetworkReachability.NotReachable and
+    node.announcedAddresses.anyIt(it.isCircuitRelayMA())
 
 proc enrBaseline*(node: WakuNode): EnrBaseline =
   ## What the scalars say when nothing else decides them. A configured
@@ -468,7 +487,10 @@ proc copyCommittedAddresses*(node: WakuNode) =
     node.onCommittedAddresses()
   else:
     node.enr.updateEnrAddresses(
-      node.switch.peerInfo.privateKey, node.enrAddresses(), node.enrBaseline()
+      node.switch.peerInfo.privateKey,
+      node.enrAddresses(),
+      node.enrBaseline(),
+      preferRelayOnly = node.preferRelayOnlyEnr(),
     ).isOkOr:
       error "failed to refresh the ENR addresses", error = error
   if changed:
@@ -866,17 +888,39 @@ proc mixAdvertChanged*(node: WakuNode, reason: string) =
 proc setMixReachability*(node: WakuNode, reachability: NetworkReachability) =
   ## Takes AutoNAT's verdict on this node. A change decides again whether the
   ## node advertises its mix key: a node that is not reachable is no hop for
-  ## others. The record changes only when that decision does, or when the first
-  ## advert waits for the verdict.
+  ## others. The record changes only when that decision does, when discovery
+  ## addresses switch to or from relay-only mode, or when the first advert waits
+  ## for the verdict.
   if reachability == node.mixReachability:
     return
   let before = node.mixReachability
   let wasHop = node.mixHopReady()
+  let beforeEnr = node.enrAddresses()
+  let beforePreferRelayOnly = node.preferRelayOnlyEnr()
+  let beforeDiscovery = node.discoveryAddresses()
   node.mixReachability = reachability
+  var emittedAdvert = false
   if not node.wakuMix.isNil():
     info "Reachability changed", before = $before, now = $reachability
     if node.mixHopReady() != wasHop or not node.advertHold.isNil():
       node.mixAdvertChanged("reachability")
+      emittedAdvert = true
+  if node.baseAnnounced.isSome() and (
+    node.enrAddresses() != beforeEnr or
+    node.preferRelayOnlyEnr() != beforePreferRelayOnly
+  ):
+    if not node.onCommittedAddresses.isNil():
+      node.onCommittedAddresses()
+    else:
+      node.enr.updateEnrAddresses(
+        node.switch.peerInfo.privateKey,
+        node.enrAddresses(),
+        node.enrBaseline(),
+        preferRelayOnly = node.preferRelayOnlyEnr(),
+      ).isOkOr:
+        error "Failed to refresh the ENR addresses", error = error
+  if not emittedAdvert and node.discoveryAddresses() != beforeDiscovery:
+    AdvertChangedEvent.emit(node.advertCtx, AdvertChangedEvent(reason: "reachability"))
 
 const MixMembershipAdvertHold* = 2.minutes
   ## How long a mix node holds its first advert back for its Mix RLN membership

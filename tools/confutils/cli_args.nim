@@ -277,6 +277,13 @@ type WakuNodeConf* = object
     name: "dcutr"
   .}: Opt[bool]
 
+  forceReachability* {.
+    hidden,
+    desc: "Force AutoNAT reachability for testing: public|private.",
+    defaultValue: Opt.none(ForceReachability),
+    name: "force-reachability"
+  .}: Opt[ForceReachability]
+
   circuitRelayHop* {.
     desc:
       "Enable circuit-relay v2 hop server on reachable core nodes: true|false. Default is true.",
@@ -940,6 +947,22 @@ proc readValue*(
   except CatchableError:
     raise newException(SerializationError, getCurrentExceptionMsg())
 
+proc readValue*(
+    r: var TomlReader, value: var ForceReachability
+) {.raises: [SerializationError].} =
+  try:
+    value = parseCmdArg(ForceReachability, r.readValue(string))
+  except CatchableError:
+    raise newException(SerializationError, getCurrentExceptionMsg())
+
+proc readValue*(
+    r: var EnvvarReader, value: var ForceReachability
+) {.raises: [SerializationError].} =
+  try:
+    value = parseCmdArg(ForceReachability, r.readValue(string))
+  except CatchableError:
+    raise newException(SerializationError, getCurrentExceptionMsg())
+
 proc load*(T: type WakuNodeConf, version = ""): ConfResult[T] =
   try:
     var conf = WakuNodeConf.load(
@@ -1251,6 +1274,8 @@ proc toWakuConf*(n: WakuNodeConf): ConfResult[WakuConf] =
     b.withCircuitRelayMaxRelays(n.circuitRelayMaxRelays.get())
   if n.dcutr.isSome():
     b.withDcutr(n.dcutr.get())
+  if n.forceReachability.isSome():
+    b.withForceReachability(n.forceReachability.get())
   if n.circuitRelayHop.isSome():
     b.withCircuitRelayHop(n.circuitRelayHop.get())
   if n.circuitRelayReservationTtlSec.isSome():

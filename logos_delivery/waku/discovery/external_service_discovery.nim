@@ -22,6 +22,7 @@ import std/[sequtils, strutils, tables]
 import chronos, chronicles, results
 import brokers/broker_implement
 import libp2p/[peerid, peerinfo]
+import libp2p/protocols/connectivity/autonat/types as autonat_types
 import
   logos_delivery/waku/discovery/peer_discovery_interface,
   logos_delivery/waku/discovery/peer_discovery_conversion,
@@ -71,6 +72,9 @@ type Advert = object
   extraServices: seq[DiscoveredService]
     ## Further services listed in the signed record. The plugin never sees
     ## them apart from the record.
+  notReachable: bool
+    ## Reachability filter last signed into the record, so flipping reachability
+    ## with unchanged addresses and payload still triggers a re-sign.
   taken: bool ## the plugin holds this advert; no call until something changes
   resign: bool
     ## The plugin may hold an older record for the key -- the node's addresses
@@ -274,6 +278,13 @@ proc runRandomLookupLoop(self: ExternalServiceDiscovery) {.async: (raises: []).}
       continue
     self.emitPeers("", peers)
 
+proc isNotReachable(self: ExternalServiceDiscovery): bool =
+  let switchRes = GetNodeSwitch.request(self.nodeCtx)
+  switchRes.isOk() and not switchRes.get().isNil() and
+    switchRes.get().transports.anyIt(
+      it.networkReachability == NetworkReachability.NotReachable
+    )
+
 proc signRecord(
     self: ExternalServiceDiscovery,
     key: string,
@@ -286,12 +297,16 @@ proc signRecord(
   let serviceId = key[ServiceKeyPrefix.len ..^ 1]
   let peerInfo = ?GetNodePeerInfo.request(self.nodeCtx)
   let nodeKey = ?GetNodeKey.request(self.nodeCtx)
-  signedServiceRecord(peerInfo, nodeKey, serviceId, data, extraServices)
+  signedServiceRecord(
+    peerInfo, nodeKey, serviceId, data, extraServices, self.isNotReachable()
+  )
 
 proc resignAll(self: ExternalServiceDiscovery) =
   ## Every advert is handed to the plugin again, stopped first and signed
   ## afresh.
+  let notReachable = self.isNotReachable()
   for advert in self.adverts.mvalues():
+    advert.notReachable = notReachable
     advert.taken = false
     advert.resign = true
     inc advert.version
@@ -634,16 +649,20 @@ BrokerImplement ExternalServiceDiscovery of IPeerDiscovery:
     ## record sent is signed when it is sent.
     self.signRecord(key, data, extraServices).isOkOr:
       return err("external backend: cannot sign advert for: " & key & ": " & error)
+    let notReachable = self.isNotReachable()
     self.adverts.withValue(key, advert):
-      if advert.data != data or advert.extraServices != extraServices:
+      if advert.data != data or advert.extraServices != extraServices or
+          advert.notReachable != notReachable:
         ## The plugin holds the old record under this key.
         advert.data = data
         advert.extraServices = extraServices
+        advert.notReachable = notReachable
         advert.taken = false
         advert.resign = true
         inc advert.version
     do:
-      self.adverts[key] = Advert(data: data, extraServices: extraServices)
+      self.adverts[key] =
+        Advert(data: data, extraServices: extraServices, notReachable: notReachable)
     self.announceWanted.fire()
     ok()
 

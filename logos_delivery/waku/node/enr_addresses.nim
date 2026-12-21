@@ -89,14 +89,23 @@ proc updateEnrAddresses*(
     addrs: seq[MultiAddress],
     baseline: EnrBaseline,
     learned = Opt.none(DiscoveryEndpoint),
+    preferRelayOnly = false,
 ): Result[void, string] =
   ## Write `addrs` into `record`: the multiaddrs field, and one endpoint in
   ## the scalars. A port is written only next to the host it belongs to.
+  ## When `preferRelayOnly` is set and circuit-relay routes exist, unreachable
+  ## direct endpoints and the direct `tcp` scalar are omitted.
   let pk = ?key.toEnrKey()
   let typed = record.toTyped().valueOr:
     return err("failed to read the record: " & $error)
   let usable = addrs.filterIt(it.isConcreteEndpoint())
-  let endpoints = tcpEndpoints(usable)
+  let relayed = usable.filterIt(it.isCircuitRelayMA())
+  let relayOnly = preferRelayOnly and relayed.len > 0
+  let endpoints =
+    if relayOnly:
+      newSeq[TcpEndpoint]()
+    else:
+      tcpEndpoints(usable)
   let udp =
     if typed.udp.isSome():
       Opt.some(Port(typed.udp.get()))
@@ -104,7 +113,16 @@ proc updateEnrAddresses*(
       Opt.none(Port)
 
   let scalars: Scalars =
-    if learned.isSome():
+    if relayOnly:
+      if learned.isSome():
+        (
+          ip: Opt.some(learned.get().ip),
+          tcp: Opt.none(Port),
+          udp: Opt.some(learned.get().udp),
+        )
+      else:
+        (ip: Opt.none(IpAddress), tcp: Opt.none(Port), udp: udp)
+    elif learned.isSome():
       let host = learned.get().ip
       let onHost = endpoints.filterIt(it.ip == host)
       let tcp =
@@ -119,7 +137,10 @@ proc updateEnrAddresses*(
       (ip: baseline.ip, tcp: baseline.tcp, udp: udp)
 
   let sorted =
-    usable.filterIt(it.isCircuitRelayMA()) & usable.filterIt(not it.isCircuitRelayMA())
+    if relayOnly:
+      relayed
+    else:
+      relayed & usable.filterIt(not it.isCircuitRelayMA())
   ## Dropping tail entries only helps when the record is too large.
   for retained in countdown(sorted.len, 0):
     let fields =
