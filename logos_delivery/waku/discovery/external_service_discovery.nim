@@ -9,9 +9,8 @@
 ## thread through `(mt)` request brokers, so a 30 s DHT bootstrap blocks that
 ## thread and never the node's event loop.
 ##
-## The one thing this backend does that the internal one does not: it signs
-## this node's own peer record before advertising, because the provider's
-## discovery node is not this node. That is its only libp2p dependency.
+## Like the internal backend, it signs this node's own peer record before advertising.
+## The provider's discovery node is not this node, so it cannot sign that record.
 ##
 ## Adverts and interests are kept as what the node wants, not sent once. The
 ## node cannot tell when the provider is ready -- a plugin can start before its
@@ -21,7 +20,7 @@
 import std/[sequtils, strutils, tables]
 import chronos, chronicles, results
 import brokers/broker_implement
-import libp2p/[peerid, peerinfo]
+import libp2p/[multiaddress, peerid, peerinfo]
 import
   logos_delivery/waku/discovery/peer_discovery_interface,
   logos_delivery/waku/discovery/peer_discovery_conversion,
@@ -119,6 +118,8 @@ type ExternalServiceDiscovery* = ref object of IPeerDiscovery
   addressObserver: PeerInfoObserver
     ## Set while running: the plugin publishes the record it was handed and
     ## never refreshes it, so adverts are re-signed when the addresses move.
+  lastDiscoveryAddresses: seq[MultiAddress]
+    ## The last addresses that `followAddresses` saw.
   serviceLookupInterval: Duration
   randomLookupInterval: Duration
   serviceLookupLoop: Future[void]
@@ -170,6 +171,7 @@ proc admitPeers(self: ExternalServiceDiscovery, peers: seq[DiscoveredPeer]) =
       debug "discarding discovered peer", reason = error
       continue
 
+    peerManager.switch.peerStore.keepNewerRecord(peerInfo, peer.seqNo)
     peerManager.addPeer(peerInfo, PeerOrigin.Kademlia)
 
     debug "Peer added via external service discovery",
@@ -290,6 +292,17 @@ proc runRandomLookupLoop(self: ExternalServiceDiscovery) {.async: (raises: []).}
       continue
     self.emitPeers("", peers)
 
+proc discoveryAddresses(
+    self: ExternalServiceDiscovery
+): Result[seq[MultiAddress], string] =
+  ## The addresses to sign, which are the ones of the node that signs the record.
+  ## A host without a provider for them gives the addresses of its switch.
+  let peerInfo = ?GetNodePeerInfo.request(self.nodeCtx)
+  if peerInfo.isNil():
+    return err("node has no peer info")
+  let published = GetNodeDiscoveryAddresses.request(self.nodeCtx, peerInfo.peerId)
+  return ok(published.valueOr(peerInfo.addrs))
+
 proc signRecord(
     self: ExternalServiceDiscovery,
     key: string,
@@ -302,7 +315,8 @@ proc signRecord(
   let serviceId = key[ServiceKeyPrefix.len ..^ 1]
   let peerInfo = ?GetNodePeerInfo.request(self.nodeCtx)
   let nodeKey = ?GetNodeKey.request(self.nodeCtx)
-  signedServiceRecord(peerInfo, nodeKey, serviceId, data, extraServices)
+  let addresses = ?self.discoveryAddresses()
+  signedServiceRecord(peerInfo, nodeKey, addresses, serviceId, data, extraServices)
 
 proc resignAll(self: ExternalServiceDiscovery) =
   ## Every advert is handed to the plugin again, stopped first and signed
@@ -313,6 +327,19 @@ proc resignAll(self: ExternalServiceDiscovery) =
     inc advert.version
   self.announceWanted.fire()
 
+proc followAddresses(self: ExternalServiceDiscovery) =
+  ## Signs the adverts again when the published addresses changed.
+  let addresses = self.discoveryAddresses().valueOr:
+    debug "Node addresses unreachable, adverts keep the old ones", reason = error
+    return
+  if addresses == self.lastDiscoveryAddresses:
+    return
+  self.lastDiscoveryAddresses = addresses
+  if self.running and self.adverts.len > 0:
+    debug "Node addresses changed, re-signing external adverts",
+      adverts = self.adverts.len
+    self.resignAll()
+
 proc observeAddresses(self: ExternalServiceDiscovery) =
   ## Libp2p calls observers after a commit that changed the node's addresses.
   ## A protocol change also calls them, and it changes no advert.
@@ -322,15 +349,9 @@ proc observeAddresses(self: ExternalServiceDiscovery) =
     return
   if peerInfo.isNil():
     return
-  var known = peerInfo.addrs
+  self.lastDiscoveryAddresses = self.discoveryAddresses().valueOr(peerInfo.addrs)
   self.addressObserver = proc(p: PeerInfo) {.gcsafe, raises: [].} =
-    if p.addrs == known:
-      return
-    known = p.addrs
-    if self.running and self.adverts.len > 0:
-      debug "node addresses changed, re-signing external adverts",
-        adverts = self.adverts.len
-      self.resignAll()
+    self.followAddresses()
   self.observedPeerInfo = peerInfo
   peerInfo.addObserver(self.addressObserver)
 
@@ -655,6 +676,9 @@ BrokerImplement ExternalServiceDiscovery of IPeerDiscovery:
     ## record sent is signed when it is sent.
     self.signRecord(key, data, extraServices).isOkOr:
       return err("external backend: cannot sign advert for: " & key & ": " & error)
+    ## A reachability change also changes the published addresses.
+    ## No observer sees it, but the node advertises its record again.
+    self.followAddresses()
     self.adverts.withValue(key, advert):
       if advert.data != data or advert.extraServices != extraServices:
         ## The plugin holds the old record under this key.
