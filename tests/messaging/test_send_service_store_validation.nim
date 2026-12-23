@@ -20,15 +20,13 @@ import ../waku_store/store_utils
 import ../waku_lightpush/lightpush_utils
 import logos_delivery/waku/waku_lightpush/[client, common]
 import logos_delivery/waku/node/waku_node/lightpush
-import tools/confutils/kernel_conf_from_cli
 import ../testlib/resolved_conf
 
 ## Store-based reliability asks a store node for a propagated message's hash, in
 ## clear from this node's own address. It must never ask for a mixed message.
 
 proc testConf(): KernelConf =
-  KernelConf.init(defaultTestWakuNodeConf()).valueOr:
-    raiseAssert error
+  return defaultTestWakuNodeConf()
 
 proc newTask(id: string, pubsubTopic = PubsubTopic("/waku/2/rs/3/0")): DeliveryTask =
   ## A message from now, so its delivery window does not end in the test.

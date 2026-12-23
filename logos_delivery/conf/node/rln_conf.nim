@@ -5,6 +5,8 @@
 import results
 import logos_delivery/waku/rln/rln_evm/config
 
+const DefaultEthClientUrl* = "http://localhost:8540/"
+
 type RlnConf* = object
   userMessageLimit*: Opt[uint64] ## Unset: the network's.
   credPath*: string
