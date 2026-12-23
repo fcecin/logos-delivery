@@ -66,6 +66,7 @@ type NodeHealthMonitor* = ref object
   peerEventListener: WakuPeerEventListener
   shardHealthListener: EventShardTopicHealthChangeListener
   mixMembershipListener: MixMembershipChangedEventListener
+  mixSelfHopListener: MixSelfHopChangedEventListener
   eventLoopLagExceeded: bool
     ## set to true when the chronos event loop lag exceeds the severe threshold,
     ## causing the node health to be reported as EVENT_LOOP_LAGGING until lag recovers.
@@ -806,6 +807,13 @@ proc startHealthMonitor*(hm: NodeHealthMonitor): Result[void, string] =
   ).valueOr:
     return err("Failed to subscribe to Mix membership events: " & error)
 
+  hm.mixSelfHopListener = MixSelfHopChangedEvent.listen(
+    hm.node.brokerCtx,
+    proc(evt: MixSelfHopChangedEvent): Future[void] {.async: (raises: []), gcsafe.} =
+      hm.healthUpdateEvent.fire(),
+  ).valueOr:
+    return err("Failed to subscribe to Mix self hop events: " & error)
+
   hm.healthUpdateEvent = newAsyncEvent()
   hm.healthUpdateEvent.fire()
 
@@ -841,6 +849,7 @@ proc stopHealthMonitor*(hm: NodeHealthMonitor) {.async.} =
   await MixMembershipChangedEvent.dropListener(
     hm.node.brokerCtx, hm.mixMembershipListener
   )
+  await MixSelfHopChangedEvent.dropListener(hm.node.brokerCtx, hm.mixSelfHopListener)
 
   if not isNil(hm.node.wakuRelay) and not isNil(hm.relayObserver):
     hm.node.wakuRelay.removeObserver(hm.relayObserver)
