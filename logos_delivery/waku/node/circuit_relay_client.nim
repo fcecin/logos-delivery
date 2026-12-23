@@ -19,9 +19,9 @@ logScope:
   topics = "waku circuit relay"
 
 const
-  MaxClientInboundStop = 128
+  MaxClientInboundStop* = 128
     ## The STOP streams that a node accepts from all its relays together.
-  MaxClientInboundStopPerPeer = 32
+  MaxClientInboundStopPerPeer* = 32
 
 type
   RelayStopAuthorizer = proc(peerId: PeerId): bool {.gcsafe, raises: [].}
