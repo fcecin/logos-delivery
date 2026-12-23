@@ -21,12 +21,12 @@ import
   logos_delivery/waku/rln/rln_plugin
 import tests/testlib/[wakunodeconf, rest_service]
 
-proc lifecycleConf(rest = false, plugin = false): NodeAppConf =
+proc lifecycleConf(rest = false, plugin = false): LogosDeliveryConf =
   var kernel = defaultTestWakuNodeConf(rest = rest)
-  kernel.discv5Discovery = Opt.some(true)
-  kernel.enableKadDiscovery = Opt.some(true)
+  kernel.networkConf.discovery.discv5 = true
+  kernel.networkConf.discovery.kademlia = true
   if plugin:
-    kernel.pluginKadDiscovery = Opt.some(true)
+    kernel.nodeConf.discovery.kademliaInPlugin = true
   testNodeConf(kernel)
 
 proc holdMessagingSubscribe(ctx: BrokerContext) =
@@ -300,7 +300,7 @@ suite "LogosDelivery - broker lifecycle":
       let ctx = globalBrokerContext()
       # The dial to a static node on a closed port makes the start wait.
       var kernel = defaultTestWakuNodeConf()
-      kernel.entryNodes =
+      kernel.networkConf.entryNodes =
         @["/ip4/127.0.0.1/tcp/1/p2p/" & $PeerId.random(crypto.newRng()).get()]
       let node = (await LogosDelivery.new(testNodeConf(kernel))).valueOr:
         raiseAssert error
@@ -349,8 +349,8 @@ suite "LogosDelivery - broker lifecycle":
       held.bindAddr()
       held.listen()
       var kernel = defaultTestWakuNodeConf()
-      kernel.tcpPort = held.getLocalAddr()[1]
-      kernel.rendezvous = Opt.some(true)
+      kernel.nodeConf.transport.tcpPort = held.getLocalAddr()[1]
+      kernel.networkConf.discovery.rendezvous = Opt.some(true)
       let node = (await LogosDelivery.new(testNodeConf(kernel))).valueOr:
         raiseAssert error
       let rendezvous = node.waku.node.wakuRendezvousClient
@@ -498,7 +498,9 @@ suite "LogosDelivery - broker lifecycle":
     lockNewGlobalBrokerContext:
       let ctx = globalBrokerContext()
       var conf = lifecycleConf()
-      conf.anonymityLevel = Opt.some(AnonymityLevel.Required)
+      var messaging = conf.messagingConf.get()
+      messaging.anonymityLevel = AnonymityLevel.Required
+      conf.messagingConf = Opt.some(messaging)
       let res = await LogosDelivery.new(conf)
       check:
         "does not mount mix" in res.errorOr("accepted")
@@ -510,8 +512,9 @@ suite "LogosDelivery - broker lifecycle":
       let ctx = globalBrokerContext()
       var messaging = MessagingConf()
       messaging.backfillRequestTimeoutSec = 0
-      let conf = LogosDeliveryConf.init(lifecycleConf().kernel, messaging).valueOr:
-        raiseAssert error
+      let conf = LogosDeliveryConf(
+        kernelConf: lifecycleConf().kernelConf, messagingConf: Opt.some(messaging)
+      )
       let res = await LogosDelivery.new(conf)
       check:
         "backfillRequestTimeoutSeconds out of range" in res.errorOr("accepted")

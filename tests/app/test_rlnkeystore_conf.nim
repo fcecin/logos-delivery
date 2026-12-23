@@ -1,10 +1,8 @@
 {.used.}
 
-import std/os, testutils/unittests, results, confutils
+import std/os, testutils/unittests, results
 
-import tools/confutils/node_app_conf
-
-import ../../apps/rlnkeystore/rlnkeystore, ../../logos_delivery/waku/common/logging
+import ../../apps/rlnkeystore/rlnkeystore
 
 suite "rlnkeystore config - former generateRlnKeystore options":
   test "accepts the node options the subcommand accepted":

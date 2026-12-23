@@ -21,9 +21,8 @@ func lightpushService*(self: ProtocolsConf): bool =
   return self.lightpush.enabled and self.relay
 
 func init*(T: typedesc[ProtocolsConf], mode: LogosDeliveryMode): ProtocolsConf =
-  ## The protocols `mode` runs, from the same flags the mode sets on the CLI
-  ## config (`protocolFlags`). Peer exchange and discv5 live in
-  ## `DiscoveryNodeConf` and `DiscoveryNetworkConf`, both on by default.
+  ## Returns the protocols `mode` runs from `protocolFlags`.
+  ## Peer exchange and discv5 live in discovery configs and stay on by default.
   let flags = protocolFlags(mode)
   return ProtocolsConf(
     relay: flags.relay.get(false),

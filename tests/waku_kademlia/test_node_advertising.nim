@@ -16,7 +16,6 @@ import
     peer_discovery_interface,
   ],
   logos_delivery/waku/waku_enr/capabilities,
-  tools/confutils/node_app_conf,
   ../testlib/[wakucore, wakunode, testasync]
 import ../testlib/resolved_conf
 
@@ -187,11 +186,9 @@ suite "Waku Kademlia node advertising":
       )
     ).isOkOr:
       raiseAssert "Failed to mount mix: " & $error
-    let conf = defaultKernelConf()
-      .expect("kernel conf")
-      .resolveAll()
-      .expect("conf")
-      .withCapabilities(CapabilitiesBitfield.init(relay = true, mix = true))
+    let conf = KernelConfDraft.init().resolveAll().expect("conf").withCapabilities(
+        CapabilitiesBitfield.init(relay = true, mix = true)
+      )
     let shards = @[0'u16]
     let provided = GetSelfAdvert.provideIt(node.advertCtx):
       return ok(deliveryAdvertPart(conf, shards))
@@ -229,11 +226,9 @@ suite "Waku Kademlia node advertising":
       )
     ).isOkOr:
       raiseAssert "Failed to mount mix: " & $error
-    let conf = defaultKernelConf()
-      .expect("kernel conf")
-      .resolveAll()
-      .expect("conf")
-      .withCapabilities(CapabilitiesBitfield.init(relay = true, mix = true))
+    let conf = KernelConfDraft.init().resolveAll().expect("conf").withCapabilities(
+        CapabilitiesBitfield.init(relay = true, mix = true)
+      )
     let shards = @[0'u16]
     let provided = GetSelfAdvert.provideIt(node.advertCtx):
       return ok(deliveryAdvertPart(conf, shards))
@@ -302,11 +297,9 @@ suite "Waku Kademlia node advertising":
             return err("no backend in this test"),
         )
         .expect("a valid Mix RLN config")
-    let conf = defaultKernelConf()
-      .expect("kernel conf")
-      .resolveAll()
-      .expect("conf")
-      .withCapabilities(CapabilitiesBitfield.init(relay = true, mix = true))
+    let conf = KernelConfDraft.init().resolveAll().expect("conf").withCapabilities(
+        CapabilitiesBitfield.init(relay = true, mix = true)
+      )
     let shards = @[0'u16]
     let provided = GetSelfAdvert.provideIt(node.advertCtx):
       return ok(deliveryAdvertPart(conf, shards))
@@ -415,7 +408,7 @@ suite "Waku Kademlia node advertising":
     ## one with the new addresses.
     let service = ServiceInfo(id: "/test/service/1.0.0", data: Opt.none(seq[byte]))
     let node = newAdvertisingNode(parseIpAddress("127.0.0.1"), service)
-    let conf = defaultKernelConf().expect("kernel conf").resolveAll().expect("conf")
+    let conf = KernelConfDraft.init().resolveAll().expect("conf")
     let provided = GetSelfAdvert.provideIt(node.advertCtx):
       return ok(deliveryAdvertPart(conf, @[0'u16]))
     node.keepAdvertProvider(provided.expect("provides the delivery part"))
@@ -441,7 +434,7 @@ suite "Waku Kademlia node advertising":
     ## record. A record with two delivery parts is not advertised at all.
     let service = ServiceInfo(id: "/test/service/1.0.0", data: Opt.none(seq[byte]))
     let node = newAdvertisingNode(parseIpAddress("127.0.0.1"), service)
-    let conf = defaultKernelConf().expect("kernel conf").resolveAll().expect("conf")
+    let conf = KernelConfDraft.init().resolveAll().expect("conf")
     let foreign = GetSelfAdvert.provideIt(node.brokerCtx):
       return ok(deliveryAdvertPart(conf, @[7'u16]))
     defer:

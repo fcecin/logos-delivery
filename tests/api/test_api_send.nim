@@ -23,7 +23,6 @@ import
   rest/client,
   rest/kernel_api/relay/client as relay_rest_client
 import logos_delivery/waku/api/subscriptions
-import tools/confutils/node_app_conf
 import logos_delivery/api/conf/modes
 import logos_delivery/api/events/messaging_client_events
 import logos_delivery/messaging/delivery_service/send_service/send_service
@@ -173,10 +172,12 @@ proc connectBystander(node: LogosDelivery, bystander: WakuNode) {.async.} =
     await sleepAsync(100.milliseconds)
   raiseAssert "the bystander never connected"
 
-proc reliableNodeConf(): NodeAppConf =
+proc reliableNodeConf(): LogosDeliveryConf =
   ## A test node that confirms each send against a Store node.
   var conf = defaultTestNodeConf()
-  conf.reliabilityEnabled = Opt.some(true)
+  var messaging = conf.messagingConf.get(MessagingConf())
+  messaging.reliability = true
+  conf.messagingConf = Opt.some(messaging)
   return conf
 
 suite "Waku API - Send":
@@ -320,8 +321,9 @@ suite "Waku API - Send":
     var node: LogosDelivery
     lockNewGlobalBrokerContext:
       var conf = defaultTestNodeConf()
-      conf.kernel.store = Opt.some(true)
-      conf.kernel.storeMessageDbUrl = "sqlite://" & (root / "store.sqlite3")
+      conf.kernelConf.protocolsConf.store.enabled = true
+      conf.kernelConf.nodeConf.archive.messageDbUrl =
+        "sqlite://" & (root / "store.sqlite3")
       node = (await LogosDelivery.new(conf)).valueOr:
         raiseAssert error
       node.shortenIntervals()
@@ -1140,7 +1142,7 @@ suite "Waku API - Send":
     await lightpushNode.stop()
 
     var conf = defaultTestNodeConf(modes.LogosDeliveryMode.Edge)
-    conf.kernel.entryNodes = @[lightpushNodeAddr]
+    conf.kernelConf.networkConf.entryNodes = @[lightpushNodeAddr]
     var node: LogosDelivery
     lockNewGlobalBrokerContext:
       node = (await LogosDelivery.new(conf)).valueOr:
@@ -1191,8 +1193,8 @@ proc refusalNode(
   lockNewGlobalBrokerContext:
     node = (
       await LogosDelivery.new(
-        LogosDeliveryConf.init(defaultTestNodeConf().kernel, messaging).expect(
-          "node conf"
+        LogosDeliveryConf(
+          kernelConf: defaultTestWakuNodeConf(), messagingConf: Opt.some(messaging)
         )
       )
     ).expect("LogosDelivery.new")

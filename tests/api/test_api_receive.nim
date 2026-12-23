@@ -36,7 +36,6 @@ import
     waku_archive,
     waku_archive/common as archive_common,
   ]
-import tools/confutils/node_app_conf
 
 const TestTimeout = FUTURE_TIMEOUT_LONG ## the longest wait for an expected event
 const IdleTimeout = FUTURE_TIMEOUT_LONG ## the longest wait for an idle worker
@@ -86,24 +85,22 @@ proc waitForEvents(
 
 proc createApiNodeConf(
     numShards: uint16 = 1, mode = LogosDeliveryMode.Core
-): NodeCliConf =
+): KernelConf =
   ## The shared test defaults, plus a resolver that stays on this machine: the
   ## restarted child process must not wait on a real DNS server.
   var conf = defaultTestWakuNodeConf(mode = mode, numShards = numShards)
-  conf.dnsAddrsNameServers = @[parseIpAddress("127.0.0.1")]
+  conf.nodeConf.transport.dnsNameServers = @[parseIpAddress("127.0.0.1")]
   return conf
 
 proc backfillOverrides(enabled = true): MessagingConf =
   return MessagingConf(backfill: enabled)
 
-proc nodeConf(kernel: NodeCliConf, messaging: MessagingConf): LogosDeliveryConf =
-  var kernelCli = kernel
+proc nodeConf(kernel: KernelConf, messaging: MessagingConf): LogosDeliveryConf =
+  var resolvedKernel = kernel
   if messaging.anonymityLevel != AnonymityLevel.None:
-    kernelCli.mix = Opt.some(true)
-  return LogosDeliveryConf(
-    kernelConf: KernelConf.init(kernelCli).expect("kernel conf"),
-    messagingConf: Opt.some(messaging),
-  )
+    resolvedKernel.protocolsConf.mix.enabled = true
+  return
+    LogosDeliveryConf(kernelConf: resolvedKernel, messagingConf: Opt.some(messaging))
 
 type TestNetwork = ref object
   storeNode: WakuNode
@@ -204,7 +201,7 @@ proc setupNetwork(
   var subscriber: LogosDelivery
   lockNewGlobalBrokerContext:
     var conf = createApiNodeConf(numShards, mode)
-    conf.localStoragePath = root
+    conf.nodeConf.storagePath = root
     subscriber = (await LogosDelivery.new(nodeConf(conf, messaging))).expect(
       "Failed to create subscriber"
     )
@@ -285,7 +282,7 @@ proc runRestartedReceiver(
   ## exactly `expectedCount` messages by the backfill, and every
   ## archived message must be among them.
   var conf = createApiNodeConf()
-  conf.localStoragePath = storageRoot
+  conf.nodeConf.storagePath = storageRoot
   let subscriber = (await LogosDelivery.new(nodeConf(conf, backfillOverrides()))).expect(
     "new process subscriber"
   )
@@ -516,7 +513,7 @@ proc restartSubscriber(
     (await net.subscriber.stop()).expect("stop subscriber")
     net.subscriber = nil
   var conf = createApiNodeConf()
-  conf.localStoragePath = root
+  conf.nodeConf.storagePath = root
   lockNewGlobalBrokerContext:
     net.subscriber =
       (await LogosDelivery.new(nodeConf(conf, messaging))).expect("create subscriber")
@@ -1077,7 +1074,7 @@ suite "Messaging API, Receive Service (backfill)":
         removeDir(root)
       createDir(root / "messaging.db")
       var conf = createApiNodeConf()
-      conf.localStoragePath = root
+      conf.nodeConf.storagePath = root
       var node: LogosDelivery
       lockNewGlobalBrokerContext:
         node = (await LogosDelivery.new(nodeConf(conf, backfillOverrides()))).expect(

@@ -14,7 +14,6 @@ import
   logos_delivery/messaging/delivery_service/send_service/send_service,
   ./[wakucore, wakunode, testasync, wakunodeconf]
 import logos_delivery/conf/kernel_conf
-import tools/confutils/kernel_conf_from_cli
 
 type MixSizeNetwork* = object
   nodes*: seq[WakuNode]
@@ -84,9 +83,8 @@ proc stop*(net: MixSizeNetwork, senders: seq[WakuNode]) {.async.} =
 proc senderConf(): KernelConf =
   ## The configuration of a sender on the cluster of the mix nodes.
   var nodeConf = defaultTestWakuNodeConf()
-  nodeConf.clusterId = Opt.some(DefaultClusterId)
-  return KernelConf.init(nodeConf).valueOr:
-    raiseAssert error
+  nodeConf.networkConf.clusterId = DefaultClusterId
+  return nodeConf
 
 proc startMixSender*(net: MixSizeNetwork): Future[Waku] {.async.} =
   ## Starts a sender with `net` as its mix pool and the exit as its lightpush peer.

@@ -34,8 +34,6 @@ when not defined(android) and not defined(ios):
 # metrics that nimTypeNames also enables are only reported under refc.
 switch("define", "metrics")
 switch("define", "nimTypeNames")
-# https://github.com/status-im/nim-confutils/issues/9
-switch("define", "nimOldCaseObjects")
 
 switch("warning", "CaseTransition:off")
 # https://github.com/nim-lang/RFCs/issues/230

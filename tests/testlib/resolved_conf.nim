@@ -2,12 +2,11 @@
 
 import results, libp2p/crypto/crypto
 import
+  logos_delivery/api/conf/modes,
   logos_delivery/waku/waku_enr/capabilities,
-  logos_delivery/conf/kernel_conf,
-  tools/confutils/kernel_conf_from_cli,
-  tools/confutils/node_app_conf
+  logos_delivery/conf/[kernel_conf, kernel_conf_resolve]
 
-export kernel_conf
+export kernel_conf, kernel_conf_resolve
 
 proc resolveAll*(k: KernelConf): Result[KernelConf, string] =
   ## `k` as the kernel reads it: validated, with the node key set.
@@ -18,10 +17,12 @@ proc resolveAll*(k: KernelConf): Result[KernelConf, string] =
     return err("invalid kernel config: " & error)
   return ok(conf)
 
-proc resolveAll*(n: NodeCliConf): Result[KernelConf, string] =
-  let k = KernelConf.init(n).valueOr:
+proc resolveAll*(
+    draft: KernelConfDraft, mode = Opt.none(LogosDeliveryMode)
+): Result[KernelConf, string] =
+  let res = draft.resolve(mode = mode).valueOr:
     return err("could not resolve the kernel config: " & error)
-  return k.resolveAll()
+  return res.conf.resolveAll()
 
 proc withCapabilities*(k: KernelConf, flags: CapabilitiesBitfield): KernelConf =
   ## `k` running the protocols whose capabilities `flags` lists.
@@ -38,3 +39,5 @@ proc withCapabilities*(k: KernelConf, flags: CapabilitiesBitfield): KernelConf =
       Opt.none(StoreSyncConf)
   conf.protocolsConf.mix.enabled = flags.supportsCapability(Capabilities.Mix)
   return conf
+
+{.pop.}

@@ -452,7 +452,7 @@ suite "Waku Mix - end to end transport":
     # The same cluster as the cores: a metadata mismatch would disconnect them
     # and empty the pool.
     var nodeConf = defaultTestWakuNodeConf()
-    nodeConf.clusterId = Opt.some(DefaultClusterId)
+    nodeConf.networkConf.clusterId = DefaultClusterId
     let conf = nodeConf.resolveAll().valueOr:
       raiseAssert error
     # The sender gets its own `BrokerContext`, the scope of its event listeners.

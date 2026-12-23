@@ -1,45 +1,47 @@
-## Node configuration for tests. The shipped defaults suit a deployed node, not
-## a test process: nodes in one process share the working directory, so storage
-## stays in memory, and no test node should look for a real NAT gateway, so NAT
-## discovery is off. Override the returned configuration for anything else.
+## Node configuration helpers for tests.
+## Returns `KernelConf` and `LogosDeliveryConf` with in-memory storage and NAT off.
+## Override the returned configuration for anything else.
+
+{.push raises: [].}
 
 import std/net, results
 import
-  logos_delivery/waku/persistency/persistency,
-  tools/confutils/[node_app_conf, logos_delivery_from_cli]
+  logos_delivery/api/conf/[logos_delivery_conf, modes],
+  logos_delivery/conf/[kernel_conf, kernel_conf_resolve],
+  logos_delivery/waku/persistency/persistency
 
-export node_app_conf, logos_delivery_from_cli
+export logos_delivery_conf, modes, kernel_conf, kernel_conf_resolve
 
 const TestClusterId* = 3'u16
 
 proc defaultTestWakuNodeConf*(
     mode = LogosDeliveryMode.Core, numShards: uint16 = 1, rest = false
-): NodeCliConf =
-  var conf = defaultApiNodeCliConf().valueOr:
+): KernelConf =
+  var draft = KernelConfDraft.init(ephemeralPorts = true)
+  draft.listenAddress = static parseIpAddress("0.0.0.0")
+  draft.nat = NatStrategy(kind: NatNone)
+  draft.storagePath = InMemoryStoragePath
+  draft.clusterId = Opt.some(TestClusterId)
+  draft.numShardsInNetwork = numShards
+  draft.restEnabled = rest
+  draft.restConf.listenAddress = static parseIpAddress("127.0.0.1")
+  draft.restConf.port = Port(0) # bind to an ephemeral port
+  let res = draft.resolve(mode = Opt.some(mode), logWarnings = false).valueOr:
     raiseAssert error
-  applyMode(conf, mode)
-  applyModeFlags(conf, DefaultKernelModeFlags)
-  conf.listenAddress = parseIpAddress("0.0.0.0")
-  conf.tcpPort = Port(0)
-  conf.discv5UdpPort = Port(0)
-  conf.clusterId = Opt.some(TestClusterId)
-  conf.numShardsInNetwork = numShards
-  conf.nat = "none"
-  conf.localStoragePath = InMemoryStoragePath
-  conf.rest = rest
-  conf.restAddress = parseIpAddress("127.0.0.1")
-  conf.restPort = 0'u16 # bind to an ephemeral port
-  return conf
+  return res.conf
 
-proc testNodeConf*(kernel: NodeCliConf, messagingApi = true): NodeAppConf =
-  ## The command-line config of a test node around `kernel`.
-  return NodeAppConf(messagingApi: messagingApi, kernel: kernel)
+func testNodeConf*(kernel: KernelConf, messagingApi = true): LogosDeliveryConf =
+  if messagingApi:
+    return
+      LogosDeliveryConf(kernelConf: kernel, messagingConf: Opt.some(MessagingConf()))
+  return LogosDeliveryConf(kernelConf: kernel)
 
 proc defaultTestNodeConf*(
     mode = LogosDeliveryMode.Core,
     numShards: uint16 = 1,
     messagingApi = true,
     rest = false,
-): NodeAppConf =
-  ## The command-line config of a test node.
+): LogosDeliveryConf =
   return testNodeConf(defaultTestWakuNodeConf(mode, numShards, rest), messagingApi)
+
+{.pop.}
