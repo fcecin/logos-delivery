@@ -1,6 +1,6 @@
 {.push raises: [].}
 
-import std/[sequtils, strutils]
+import std/sequtils
 import chronos, results
 import
   libp2p/dial,
@@ -12,6 +12,7 @@ import
   libp2p/muxers/muxer,
   libp2p/transports/transport,
   libp2p/transports/quictransport
+import ../net/[net_config, relay_route]
 
 export dialer
 
@@ -20,17 +21,25 @@ const QuicDialTimeout* = 3.seconds
   ## address. An unreachable quic address otherwise stalls for lsquic's 10s
   ## handshake timeout, which is the peer manager's whole dial budget.
 
-proc isQuic(ma: MultiAddress): bool =
-  "/quic-v1" in $ma
-
 proc sortQuicFirst(addrs: seq[MultiAddress]): seq[MultiAddress] =
-  ## Keeps a single quic address when there is something to fall back to, so a
-  ## peer listing several dead quic addresses costs one QuicDialTimeout.
-  let quicAddrs = addrs.filterIt(it.isQuic())
-  let otherAddrs = addrs.filterIt(not it.isQuic())
-  if quicAddrs.len > 0 and otherAddrs.len > 0:
-    return quicAddrs[0 .. 0] & otherAddrs
-  return quicAddrs & otherAddrs
+  ## Puts one quic address first, and keeps the order of the other addresses.
+  ## Each host keeps one quic address when there is something to fall back to.
+  ## So a host that lists several dead quic addresses costs one QuicDialTimeout.
+  ## A host is the peer itself, or the relay of a circuit relay route.
+  let quicAddrs = addrs.filterIt(it.isQuicAddress())
+  if quicAddrs.len == 0 or quicAddrs.len == addrs.len:
+    return addrs
+  var
+    hosts = @[quicAddrs[0].relayOf()]
+    sorted = quicAddrs[0 .. 0]
+  for address in addrs:
+    if address.isQuicAddress():
+      let relay = address.relayOf()
+      if relay in hosts:
+        continue
+      hosts.add(relay)
+    sorted.add(address)
+  return sorted
 
 type QuicDialBudget = ref object of Transport
   ## The dialer's view of the quic transport: bounds the outgoing handshake
@@ -73,7 +82,6 @@ type DeliveryDialer* = ref object of Dialer
   ## Logos Delivery dial policy layer. Replaces the switch dialer, so connect
   ## and dial go through here. Dials quic addresses before tcp, and bounds the
   ## quic handshake so tcp is still tried when quic does not answer.
-  aborted: bool
   abortEvent: AsyncEvent
 
 proc install*(
@@ -99,15 +107,11 @@ proc abortDials*(switch: Switch) =
   ## switch waits, under `noCancel`, for the dials it started, and a dial to a
   ## peer that stalls outlasts the whole shutdown.
   if switch.dialer of DeliveryDialer:
-    let dialer = DeliveryDialer(switch.dialer)
-    dialer.aborted = true
-    dialer.abortEvent.fire()
+    DeliveryDialer(switch.dialer).abortEvent.fire()
 
 proc resumeDials*(switch: Switch) =
   if switch.dialer of DeliveryDialer:
-    let dialer = DeliveryDialer(switch.dialer)
-    dialer.aborted = false
-    dialer.abortEvent.clear()
+    DeliveryDialer(switch.dialer).abortEvent.clear()
 
 proc finishesBeforeAbort(
     self: DeliveryDialer, dial: FutureBase
@@ -127,6 +131,19 @@ proc finishesBeforeAbort(
     dial.cancelSoon()
     return false
   return true
+
+proc dialOn*(
+    dialer: Dialer, muxer: Muxer, protos: seq[string]
+): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
+  ## Opens a stream on the connection of `muxer`.
+  ## `dial` selects the connection itself.
+  try:
+    let stream = await muxer.newStream()
+    return await dialer.negotiateStream(stream, protos)
+  except DialFailedError as e:
+    raise e
+  except LPError as e:
+    raise newException(DialFailedError, "failed dial on the connection: " & e.msg, e)
 
 method connect*(
     self: DeliveryDialer,

@@ -9,12 +9,18 @@ import
   libp2p/[muxers/muxer, nameresolving/nameresolver, peerstore],
   libp2p/protocols/[identify, ping],
   brokers/broker_context
+from libp2p/protocols/connectivity/autonat/types import AutonatCodec
+from libp2p/protocols/connectivity/autonatv2/types import AutonatV2Codec
+from libp2p/protocols/connectivity/dcutr/core import DcutrCodec
+from libp2p/protocols/connectivity/relay/utils import
+  RelayV1Codec, RelayV2HopCodec, RelayV2StopCodec
 
 import
   logos_delivery/waku/[
     waku_core,
     waku_relay,
     waku_metadata,
+    waku_metadata/rpc,
     waku_relay/protocol,
     waku_enr/sharding,
     waku_enr/capabilities,
@@ -24,6 +30,7 @@ import
     common/enr,
     common/callbacks,
     common/utils/parse_size_units,
+    node/delivery_dialer,
     node/health_monitor/online_monitor,
     node/waku_switch,
   ],
@@ -39,12 +46,12 @@ declarePublicCounter logos_delivery_node_conns_initiated,
 declarePublicCounter logos_delivery_peers_errors,
   "Number of peer manager errors", ["type"]
 declarePublicGauge logos_delivery_connected_peers,
-  "Number of physical connections per direction and protocol",
+  "Number of distinct peers with a stream, per connection direction and protocol",
   labels = ["direction", "protocol"]
 declarePublicGauge logos_delivery_connected_peers_per_shard,
-  "Number of physical connections per shard", labels = ["shard"]
+  "Number of distinct connected peers per shard", labels = ["shard"]
 declarePublicGauge logos_delivery_connected_peers_per_agent,
-  "Number of physical connections per agent", labels = ["agent"]
+  "Number of distinct connected peers per agent", labels = ["agent"]
 declarePublicGauge logos_delivery_streams_peers,
   "Number of streams per direction and protocol", labels = ["direction", "protocol"]
 declarePublicGauge logos_delivery_peer_store_size,
@@ -79,6 +86,9 @@ const
 
   # Connection age from which a peer that holds no stream is closed
   IdleConnTimeout = chronos.minutes(1)
+
+  # Time that an older connection has to answer Identify after a newer one opens
+  ConnProbeTimeout = chronos.seconds(5)
 
   # How often the peer store is pruned
   PrunePeerStoreInterval = chronos.minutes(10)
@@ -125,6 +135,8 @@ type PeerManager* = ref object
     ## Time a new peer gets to open a stream before pruning may pick it.
   idleConnTimeout*: chronos.Duration
     ## Connection age from which `pruneIdleConns` closes a peer that holds no stream.
+  connProbeTimeout*: chronos.Duration
+    ## Time that an older connection has to answer Identify after a newer one opens.
   protectedPeers: Table[PeerId, HashSet[string]]
     ## Peers kept through the disconnected passes of `prunePeerStore`, by tag.
 
@@ -645,13 +657,14 @@ proc connectedPeers*(
   var outPeers: seq[PeerId]
 
   for peerId, muxers in pm.switch.connManager.getConnections():
-    for peerConn in muxers:
-      let streams = peerConn.getStreams()
-      if protocol.len == 0 or streams.anyIt(it.protocol == protocol):
-        if peerConn.connection.transportDir == Direction.In:
-          inPeers.add(peerId)
-        elif peerConn.connection.transportDir == Direction.Out:
-          outPeers.add(peerId)
+    let used = muxers.filterIt(
+      protocol.len == 0 or it.getStreams().anyIt(it.protocol == protocol)
+    )
+    # A peer can have two connections, and it counts once for each direction.
+    if used.anyIt(it.connection.transportDir == Direction.In):
+      inPeers.add(peerId)
+    if used.anyIt(it.connection.transportDir == Direction.Out):
+      outPeers.add(peerId)
 
   return (inPeers, outPeers)
 
@@ -680,11 +693,11 @@ proc capablePeers*(pm: PeerManager, protocol: string): (seq[PeerId], seq[PeerId]
   for peerId, muxers in pm.switch.connManager.getConnections():
     # filter out peers that don't have the capability registered in the peer store
     if pm.switch.peerStore.hasPeer(peerId, protocol):
-      for peerConn in muxers:
-        if peerConn.connection.transportDir == Direction.In:
-          inPeers.add(peerId)
-        elif peerConn.connection.transportDir == Direction.Out:
-          outPeers.add(peerId)
+      # A peer can have two connections, and it counts once for each direction.
+      if muxers.anyIt(it.connection.transportDir == Direction.In):
+        inPeers.add(peerId)
+      if muxers.anyIt(it.connection.transportDir == Direction.Out):
+        outPeers.add(peerId)
 
   return (inPeers, outPeers)
 
@@ -712,7 +725,7 @@ proc getCapablePeersCount*(pm: PeerManager, protocol: string): int =
 
 proc getPeersForShard*(pm: PeerManager, protocolId: string, shard: PubsubTopic): int =
   let (inPeers, outPeers) = pm.connectedPeers(protocolId)
-  let connectedProtocolPeers = inPeers & outPeers
+  let connectedProtocolPeers = (inPeers & outPeers).toHashSet()
   if connectedProtocolPeers.len == 0:
     return 0
 
@@ -730,7 +743,7 @@ proc getPeersForShard*(pm: PeerManager, protocolId: string, shard: PubsubTopic):
 
 proc disconnectAllPeers*(pm: PeerManager) {.async.} =
   let (inPeerIds, outPeerIds) = pm.connectedPeers()
-  let connectedPeers = concat(inPeerIds, outPeerIds)
+  let connectedPeers = deduplicate(concat(inPeerIds, outPeerIds))
 
   let futs = connectedPeers.mapIt(pm.disconnectNode(it))
   await allFutures(futs)
@@ -784,7 +797,7 @@ proc connectToRelayPeers*(pm: PeerManager) {.async.} =
     return
 
   var (inRelayPeers, outRelayPeers) = pm.connectedPeers(WakuRelayCodec)
-  let totalRelayPeers = inRelayPeers.len + outRelayPeers.len
+  let totalRelayPeers = (inRelayPeers, outRelayPeers).uniquePeersCount()
 
   # Read before pruning, so that the list holds no peer that this call evicts
   let notConnectedPeers = pm.switch.peerStore.getDisconnectedPeers()
@@ -860,37 +873,90 @@ proc getNumStreams*(pm: PeerManager, protocol: string): (int, int) =
             numStreamsOut += 1
   return (numStreamsIn, numStreamsOut)
 
+proc observedIps(pm: PeerManager, peerId: PeerId): seq[string] =
+  ## The IP address of each connection to `peerId`.
+  ## A relayed connection has none.
+  var ips: seq[string]
+  for muxer in pm.switch.connManager.getConnections(peerId).valueOr(@[]):
+    let observed = muxer.connection.observedAddr.valueOr:
+      continue
+    ips.add(observed.getHostname())
+  return ips
+
 proc getPeerIp(pm: PeerManager, peerId: PeerId): Opt[string] =
-  if not pm.switch.connManager.getConnections().hasKey(peerId):
+  let ips = pm.observedIps(peerId)
+  if ips.len == 0:
     return Opt.none(string)
-
-  let conns = pm.switch.connManager.getConnections().getOrDefault(peerId)
-  if conns.len == 0:
-    return Opt.none(string)
-
-  let obAddr = conns[0].connection.observedAddr.valueOr:
-    return Opt.none(string)
-
-  # TODO: think if circuit relay ips should be handled differently
-
-  return Opt.some(obAddr.getHostname())
+  return Opt.some(ips[0])
 
 #~~~~~~~~~~~~~~~~~#
 # Event Handling  #
 #~~~~~~~~~~~~~~~~~#
 
+proc connsNewestFirst(pm: PeerManager, peerId: PeerId): seq[Muxer] =
+  ## The connections to `peerId`, with the one that opened last at the front.
+  proc byOpening(a, b: Muxer): int =
+    cmp(a.connection.openedAt, b.connection.openedAt)
+
+  return pm.switch.connManager.getConnections(peerId).valueOr(@[]).sorted(
+      byOpening, SortOrder.Descending
+    )
+
+proc probeConn(
+    pm: PeerManager, muxer: Muxer
+) {.async: (raises: [CancelledError, LPError]).} =
+  ## Asks Identify on this connection, and keeps the answer out of the peer store.
+  ## The answer would replace the address of the last dial with that of an older one.
+  let stream = await pm.switch.dialer.dialOn(muxer, @[IdentifyCodec])
+  defer:
+    await stream.close()
+  discard await pm.switch.peerStore.identify.identify(stream, stream.peerId)
+
+proc closeDeadConns(
+    pm: PeerManager, peerId: PeerId
+) {.async: (raises: [CancelledError]).} =
+  ## Closes each older connection to `peerId` that does not answer Identify.
+  ## A TCP connection can stay open for minutes after the peer changed its network.
+  ## libp2p opens the streams of this node on the oldest connection.
+  let conns = pm.connsNewestFirst(peerId)
+  for i in 1 ..< conns.len:
+    let muxer = conns[i]
+    let probe = pm.probeConn(muxer)
+    if await probe.join().withTimeout(pm.connProbeTimeout):
+      continue
+    # The newer connection can be gone, because an AutoNAT dial-back is short.
+    if pm.connsNewestFirst(peerId).find(muxer) > 0:
+      debug "Closing an older connection that does not answer",
+        peerId = shortLog(peerId)
+      # A full socket buffer also delays the end of the probe, so the close is first.
+      await muxer.connection.close()
+    await probe.cancelAndWait()
+
+proc requestMetadata(
+    pm: PeerManager, peerId: PeerId
+): Future[Result[WakuMetadataResponse, string]] {.async.} =
+  ## Asks on the newest connection first, because an older one can be dead.
+  ## Asks on the next one when that fails, because an AutoNAT dial-back closes early.
+  var reason = "no connection to the peer"
+  for muxer in pm.connsNewestFirst(peerId):
+    let stream = catch:
+      await pm.switch.dialer.dialOn(muxer, @[WakuMetadataCodec])
+    if stream.isErr():
+      reason = "dial failed: " & stream.error.msg
+      continue
+    let response = await pm.wakuMetadata.request(stream.get())
+    if response.isOk():
+      return response
+    reason = "waku metadata request failed: " & response.error
+  return err(reason)
+
 proc refreshPeerMetadata(pm: PeerManager, peerId: PeerId) {.async.} =
-  let res = catch:
-    await pm.switch.dial(peerId, WakuMetadataCodec)
+  let response = await pm.requestMetadata(peerId)
 
   var reason: string
   block guardClauses:
-    let conn = res.valueOr:
-      reason = "dial failed: " & error.msg
-      break guardClauses
-
-    let metadata = (await pm.wakuMetadata.request(conn)).valueOr:
-      reason = "waku metatdata request failed: " & error
+    let metadata = response.valueOr:
+      reason = error
       break guardClauses
 
     let clusterId = metadata.clusterId.valueOr:
@@ -918,14 +984,27 @@ proc refreshPeerMetadata(pm: PeerManager, peerId: PeerId) {.async.} =
   asyncSpawn(pm.switch.disconnect(peerId))
   pm.switch.peerStore.delete(peerId)
 
-const BaseLibp2pProtocols = [IdentifyCodec, IdentifyPushCodec, PingCodec]
-  ## Spoken by every libp2p peer, so sharing them says nothing about usefulness.
+const BaseLibp2pProtocols = @[
+  IdentifyCodec,
+  IdentifyPushCodec,
+  PingCodec,
+  AutonatCodec,
+  $AutonatV2Codec.DialRequest,
+  $AutonatV2Codec.DialBack,
+  DcutrCodec,
+]
+  ## Control-plane libp2p protocols ignored when checking active non-relay work.
+  ## Excludes HOP and STOP so open forwarded circuits keep a connection alive.
+
+const ConnectivityOnlyProtocols =
+  BaseLibp2pProtocols &
+  @[RelayV1Codec, RelayV2StopCodec, RelayV2HopCodec]
+    ## Protocols that carry no Waku app capability for inbound metadata filtering.
 
 proc sharesAppProtocol(pm: PeerManager, peerId: PeerId): bool =
-  ## Whether the peer advertises a protocol this node also mounts, beyond the
-  ## base libp2p ones.
+  ## Whether both sides mount a protocol that is not in `ConnectivityOnlyProtocols`.
   for proto in pm.switch.peerStore[ProtoBook][peerId]:
-    if proto in BaseLibp2pProtocols:
+    if proto in ConnectivityOnlyProtocols:
       continue
     for holder in pm.switch.ms.handlers:
       if proto in holder.protos or (not holder.match.isNil() and holder.match(proto)):
@@ -975,6 +1054,55 @@ proc reportColocationLimitExceeded(
     ],
   )
 
+func recordedIpFor(pm: PeerManager, peerId: PeerId): Opt[string] =
+  for ip, peerIds in pm.ipTable.pairs:
+    if peerId in peerIds:
+      return Opt.some(ip)
+  return Opt.none(string)
+
+proc removeRecordedIp(pm: PeerManager, peerId: PeerId) =
+  let ip = pm.recordedIpFor(peerId).valueOr:
+    return
+  var empty = false
+  pm.ipTable.withValue(ip, peerIds):
+    peerIds[] = peerIds[].filterIt(it != peerId)
+    empty = peerIds[].len == 0
+  if empty:
+    pm.ipTable.del(ip)
+
+proc recordPeerIp(pm: PeerManager, peerId: PeerId) =
+  # Reconcile IP colocation once per peer, including relayed to direct upgrades.
+  if pm.recordedIpFor(peerId).isSome():
+    return
+  let ip = pm.getPeerIp(peerId).valueOr:
+    return
+  pm.ipTable.mgetOrPut(ip, newSeq[PeerId]()).add(peerId)
+
+  # in theory this should always be one, but just in case
+  let peersBehindIp = pm.ipTable.getOrDefault(ip)
+
+  # pm.colocationLimit == 0 disables the ip colocation limit
+  if pm.colocationLimit != 0 and peersBehindIp.len > pm.colocationLimit:
+    let prunedPeers = peersBehindIp[0 ..< (peersBehindIp.len - pm.colocationLimit)]
+    for prunedPeerId in prunedPeers:
+      debug "Pruning connection due to ip colocation",
+        peerId = shortLog(prunedPeerId), ip = ip
+      asyncSpawn(pm.evictPeer(prunedPeerId))
+      pm.switch.peerStore.delete(prunedPeerId)
+    pm.reportColocationLimitExceeded(ip, peersBehindIp.len, prunedPeers)
+
+proc reconcilePeerIp(pm: PeerManager, peerId: PeerId) =
+  ## Drops a stale recorded IP when one of a peer's connections closes.
+  if not pm.switch.isConnected(peerId):
+    return
+  let recorded = pm.recordedIpFor(peerId).valueOr:
+    pm.recordPeerIp(peerId)
+    return
+  if recorded in pm.observedIps(peerId):
+    return
+  pm.removeRecordedIp(peerId)
+  pm.recordPeerIp(peerId)
+
 # called when a peer i) first connects to us ii) disconnects all connections from us
 proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
   var peerStore = pm.switch.peerStore
@@ -987,22 +1115,6 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
     connectedness = Connected
     pm.joinedAt[peerId] = Moment.now()
 
-    ## Apply max ip colocation limit
-    if (let ip = pm.getPeerIp(peerId); ip.isSome()):
-      pm.ipTable.mgetOrPut(ip.get, newSeq[PeerId]()).add(peerId)
-
-      # in theory this should always be one, but just in case
-      let peersBehindIp = pm.ipTable[ip.get]
-
-      # pm.colocationLimit == 0 disables the ip colocation limit
-      if pm.colocationLimit != 0 and peersBehindIp.len > pm.colocationLimit:
-        let prunedPeers = peersBehindIp[0 ..< (peersBehindIp.len - pm.colocationLimit)]
-        for peerId in prunedPeers:
-          debug "Pruning connection due to ip colocation", peerId = peerId, ip = ip
-          asyncSpawn(pm.evictPeer(peerId))
-          peerStore.delete(peerId)
-        pm.reportColocationLimitExceeded(ip.get, peersBehindIp.len, prunedPeers)
-
     WakuPeerEvent.emit(pm.brokerCtx, peerId, WakuPeerEventKind.EventConnected)
 
     if not pm.onConnectionChange.isNil():
@@ -1014,12 +1126,7 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
     pm.joinedAt.del(peerId)
 
     # note we cant access the peerId ip here as the connection was already closed
-    for ip, peerIds in pm.ipTable.pairs:
-      if peerIds.contains(peerId):
-        pm.ipTable[ip] = pm.ipTable[ip].filterIt(it != peerId)
-        if pm.ipTable[ip].len == 0:
-          pm.ipTable.del(ip)
-        break
+    pm.removeRecordedIp(peerId)
 
     WakuPeerEvent.emit(pm.brokerCtx, peerId, WakuPeerEventKind.EventDisconnected)
 
@@ -1029,8 +1136,12 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
   of PeerEventKind.Identified:
     debug "Event identified", peerId = peerId
 
+    # Relayed peers gain an observed IP only after a direct upgrade triggers Identified.
+    pm.recordPeerIp(peerId)
+
     WakuPeerEvent.emit(pm.brokerCtx, peerId, WakuPeerEventKind.EventIdentified)
 
+    asyncSpawn pm.closeDeadConns(peerId)
     await pm.onPeerIdentified(peerId)
 
   if event.kind != PeerEventKind.Identified:
@@ -1046,6 +1157,11 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
 
     pm.storage.insertOrReplace(remotePeerInfo)
 
+  if event.kind == PeerEventKind.Joined:
+    # The colocation limit can close a peer here, and `Left` then runs in this call.
+    # So this comes after the state and the events of the new peer.
+    pm.recordPeerIp(peerId)
+
 #~~~~~~~~~~~~~~~~~#
 # Metrics Logging #
 #~~~~~~~~~~~~~~~~~#
@@ -1059,7 +1175,7 @@ proc logAndMetrics(pm: PeerManager) {.async.} =
       peerStore.getDisconnectedPeers().mapIt(RemotePeerInfo.init(it.peerId, it.addrs))
     let outsideBackoffPeers = notConnectedPeers.filterIt(pm.canBeConnected(it.peerId))
     let connections = pm.switch.connManager.getConnections()
-    let totalConnections = connections.len
+    let totalConnections = sum(toSeq(connections.values).mapIt(it.len))
 
     info "Relay peer connections",
       inRelayConns = $inRelayPeers.len & "/" & $pm.inRelayPeersTarget,
@@ -1328,8 +1444,8 @@ proc dialOutboundBatches(pm: PeerManager, peersToConnect: seq[PeerId]) {.async.}
     if idx > 0:
       if not pm.online:
         break
-      let (inNow, outNow) = pm.connectedPeers(WakuRelayCodec)
-      let remaining = pm.maxRelayPeers - (inNow.len + outNow.len)
+      let remaining =
+        pm.maxRelayPeers - pm.connectedPeers(WakuRelayCodec).uniquePeersCount()
       if remaining <= 0:
         break
       batchLimit = min(batchLimit, remaining)
@@ -1356,7 +1472,7 @@ proc manageRelayPeers*(pm: PeerManager) {.async.} =
 
   let
     (inRelayPeers, outRelayPeers) = pm.connectedPeers(WakuRelayCodec)
-    totalRelayPeers = inRelayPeers.len + outRelayPeers.len
+    totalRelayPeers = (inRelayPeers, outRelayPeers).uniquePeersCount()
     local = pm.localRelayShards()
 
   # Collect disconnected candidates before pruning so evicted peers are not redialed.
@@ -1575,11 +1691,13 @@ proc relayConnectivityLoop*(pm: PeerManager) {.async.} =
 
 proc pruneInRelayConns(pm: PeerManager, amount: int): Future[int] {.async.} =
   ## Evicts at most `amount` inbound relay peers and returns how many it evicts.
+  ## Keeps a peer that also holds an outbound relay connection.
   if amount <= 0:
     return 0
 
-  let (inRelayPeers, _) = pm.connectedPeers(WakuRelayCodec)
-  let evictable = inRelayPeers.filterIt(pm.isEvictable(it, WakuRelayCodec))
+  let (inRelayPeers, outRelayPeers) = pm.connectedPeers(WakuRelayCodec)
+  let evictable =
+    inRelayPeers.filterIt(it notin outRelayPeers and pm.isEvictable(it, WakuRelayCodec))
   let connsToPrune = min(amount, evictable.len)
 
   for p in evictable[0 ..< connsToPrune]:
@@ -1724,6 +1842,7 @@ proc new*(
     # libp2p retries a refused relay stream at least once every 16 s, so a waiting
     # peer gets several chances at a slot that frees up.
     idleConnTimeout: IdleConnTimeout,
+    connProbeTimeout: ConnProbeTimeout,
   )
 
   proc peerHook(
@@ -1741,10 +1860,16 @@ proc new*(
       toSeq(peerStore[AddressBook].book.keys).len.int64
     )
 
+  proc connHook(
+      peerId: PeerId, _: ConnEvent
+  ): Future[void] {.gcsafe, async: (raises: [CancelledError]).} =
+    pm.reconcilePeerIp(peerId)
+
   pm.switch.addPeerEventHandler(peerHook, PeerEventKind.Joined)
   pm.switch.addPeerEventHandler(peerHook, PeerEventKind.Left)
   # identify writes the protocol book, then libp2p emits `Identified`
   pm.switch.addPeerEventHandler(peerHook, PeerEventKind.Identified)
+  pm.switch.addConnEventHandler(connHook, ConnEventKind.Disconnected)
 
   # called every time the peerstore is updated
   peerStore[AddressBook].addHandler(peerStoreChanged)
