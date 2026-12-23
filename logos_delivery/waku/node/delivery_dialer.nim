@@ -29,20 +29,26 @@ proc sortQuicFirst(addrs: seq[MultiAddress]): seq[MultiAddress] =
   ## Each host keeps one quic address when there is something to fall back to.
   ## So a host that lists several dead quic addresses costs one QuicDialTimeout.
   ## A host is the peer itself, or the relay of a circuit relay route.
+  ## When the first address goes over a relay, the routes over other relays come next.
+  ## The first relay can be down, and a tcp dial to it can use all the dial time.
   let quicAddrs = addrs.filterIt(it.isQuicAddress())
   if quicAddrs.len == 0 or quicAddrs.len == addrs.len:
     return addrs
+  let firstRelay = quicAddrs[0].relayOf()
   var
-    hosts = @[quicAddrs[0].relayOf()]
-    sorted = quicAddrs[0 .. 0]
+    hosts = @[firstRelay]
+    otherRelays, others: seq[MultiAddress]
   for address in addrs:
+    let relay = address.relayOf()
     if address.isQuicAddress():
-      let relay = address.relayOf()
       if relay in hosts:
         continue
       hosts.add(relay)
-    sorted.add(address)
-  return sorted
+    if firstRelay.isSome() and relay.isSome() and relay != firstRelay:
+      otherRelays.add(address)
+    else:
+      others.add(address)
+  return quicAddrs[0 .. 0] & otherRelays & others
 
 type QuicDialBudget = ref object of Transport
   ## The dialer's view of the quic transport: bounds the outgoing handshake

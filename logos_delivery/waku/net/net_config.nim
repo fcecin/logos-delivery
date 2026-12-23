@@ -100,6 +100,16 @@ func isConcreteEndpoint*(ma: MultiAddress): bool =
     return true
   return not ip.isWildcard()
 
+func isDirectAddress*(ma: MultiAddress): bool =
+  ## True for a network address without a relay.
+  ## A path such as `/unix/x` takes all the text after it, also a `/p2p-circuit`.
+  ## Thus an address with a path is not a direct address.
+  const NotDirect =
+    [multiCodec("p2p-circuit"), multiCodec("unix"), multiCodec("memorytransport")]
+  if NotDirect.anyIt(ma.contains(it).get(true)):
+    return false
+  return ma.hasTransport() or DNSADDR.matchPartial(ma)
+
 func publicIp*(ma: MultiAddress): Opt[IpAddress] =
   ## The IP address of `ma`, if nodes on the Internet can route to it.
   ## The mapped form of an IPv4 address, `::ffff:a.b.c.d`, gives the IPv4 address.
@@ -213,10 +223,12 @@ func resolveAnnouncedAddresses*(
   resolved
 
 proc containsWsAddress(extMultiAddrs: seq[MultiAddress]): bool =
-  return extMultiAddrs.filterIt(it.isWsAddress()).len > 0
+  ## A relay route has the transport of its relay, so it does not count.
+  return extMultiAddrs.anyIt(it.isWsAddress() and not it.isCircuitRelayMA())
 
 proc containsQuicAddress(extMultiAddrs: seq[MultiAddress]): bool =
-  return extMultiAddrs.filterIt(it.isQuicAddress()).len > 0
+  ## A relay route has the transport of its relay, so it does not count.
+  return extMultiAddrs.anyIt(it.isQuicAddress() and not it.isCircuitRelayMA())
 
 const DefaultWsBindPort = static(Port(8000))
 # TODO: migrate to builder pattern with nested configs
