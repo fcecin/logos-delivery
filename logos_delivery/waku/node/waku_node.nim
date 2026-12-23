@@ -151,9 +151,9 @@ type
     baseMapper: AddressMapper
       ## First mapper in the AddressManager. NAT and relay mappers run after it.
     baseAnnounced: Opt[seq[MultiAddress]]
-      ## What the base mapper last resolved: the configured addresses made
-      ## concrete against the bound listen addresses. None until the first
-      ## mapper run of a start, and again after a stop.
+      ## The last result of the base mapper.
+      ## It has the configured addresses with the hosts and ports of the bind.
+      ## None until a start knows each listen port, and again after a stop.
     explicitAnnounced: seq[MultiAddress]
       ## The configured addresses with a host the operator chose. A base
       ## entry that is not here stands in for a wildcard bind host.
@@ -534,7 +534,13 @@ proc new*(
     node.explicitAnnounced = resolveAnnouncedAddresses(
       node.configuredAnnounced.filterIt(not it.isWildcardHost()), listenAddrs
     )
-    node.baseAnnounced = Opt.some(base)
+    # A service can run this before the bind, while a port is still 0.
+    # `base` has no entry for that port, so it is not the result yet.
+    node.baseAnnounced =
+      if listenAddrs.anyIt(it.hasZeroPort()):
+        Opt.none(seq[MultiAddress])
+      else:
+        Opt.some(base)
     return base
 
   ## The AddressManager puts its mapper first and removes only that one when it stops.
@@ -545,8 +551,15 @@ proc new*(
     ): Future[seq[MultiAddress]] {.gcsafe, async: (raises: [CancelledError]).} =
       return node.withConfiguredAddresses(addrs)
   )
+
+  # `peerInfo.addrs` at the last change, which is empty before the first commit.
+  var lastCommitted = switch.peerInfo.addrs
   switch.peerInfo.addObserver(
     proc(p: PeerInfo) {.gcsafe, raises: [].} =
+      # A protocol change also calls this, and it commits no addresses.
+      if p.addrs == lastCommitted:
+        return
+      lastCommitted = p.addrs
       node.copyCommittedAddresses()
   )
 
