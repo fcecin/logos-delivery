@@ -68,10 +68,11 @@ import
   logos_delivery/waku/discovery/peer_discovery_interface,
   logos_delivery/waku/discovery/self_advertisement,
   logos_delivery/waku/discovery/waku_kademlia,
-  logos_delivery/waku/net/[bound_ports, net_config],
+  logos_delivery/waku/net/[bound_ports, net_config, relay_route],
   ./circuit_relay_client,
   ./delivery_dialer,
   ./enr_addresses,
+  ./mix_relay_routes,
   ./peer_manager,
   ./relay_reservations,
   ./relay_routes,
@@ -106,6 +107,9 @@ const MixNodeResolveTimeout = chronos.seconds(10)
   ## default, is bounded by libc's own retry schedule, which is of the same
   ## order (glibc: 5 s times 2 attempts per server).
 
+const DefaultRelaySearchTime = 1.minutes
+  ## The time that AutoRelay has to find a relay before this node warns.
+
 type
   MixNodeName = tuple[entry: MixNodePubInfo, address: MultiAddress]
 
@@ -114,6 +118,12 @@ type
     listenAddresses*: seq[string]
     enrUri*: string #multiaddrStrings*: seq[string]
     mixPubKey*: Opt[string]
+
+  MixReplyFallback {.pure.} = enum
+    ## Why the Mix replies of a node behind NAT go to a direct address.
+    NoRelayClient
+    NoRelayRoute
+    UnusableRelayRoute
 
   # NOTE based on Eth2Node in NBC eth2_network.nim
   WakuNode* = ref object
@@ -201,6 +211,13 @@ type
     mixNeedsReachability: bool
       ## Whether this node advertises its mix key only while AutoNAT reports
       ## it reachable. Set by `mountMix`: false with `allowAllAddresses`.
+    mixFallbacksWarned: set[MixReplyFallback]
+      ## The reasons that this node warned about since Mix last used a relay route.
+    relaySearchTime: Duration
+      ## How long this node waits for a relay route before it warns.
+    relaySearch: Future[void].Raising([])
+      ## Runs while this node waits for a relay route for its Mix replies.
+      ## `nil` otherwise.
     advertListener: Opt[AdvertChangedEventListener]
       ## Advertises this node's record again when a part of it changed. Held
       ## from `startRecordAdvertising` until `stop`.
@@ -447,32 +464,128 @@ proc enrBaseline*(node: WakuNode): EnrBaseline =
       Opt.none(Port)
   return (ip: node.enrHost, tcp: bound)
 
+proc mixRelayRoutes(node: WakuNode): seq[MultiAddress] =
+  ## The relay routes that Mix can use, the best one first.
+  ## The relays that gave this node a reservation come first.
+  ## The other connected relays come next, because they can give a reservation soon.
+  ## The configured routes come last, in the order of the operator.
+  let relayed = node.announcedAddresses.filterIt(it.isCircuitRelayMA())
+  var reserved: seq[MultiAddress]
+  if not node.relayReservations.isNil():
+    reserved = relayed.routesOver(toSeq(node.relayReservations.relays()))
+  # AutoRelay changes the order of `relayed`.
+  let configured = node.explicitAnnounced.filterIt(it in relayed and it.isMixRoute())
+  return
+    node.switch.selectMixRoutes(reserved) & node.switch.selectMixRoutes(relayed) &
+    configured
+
+proc mixReplyFallback(node: WakuNode, hop: MultiAddress): Opt[MixReplyFallback] =
+  ## Why the replies to a node behind NAT go to the direct address `hop`.
+  ## None for a relay route, and for a node that its peers can dial.
+  if hop.isCircuitRelayMA() or not node.prefersRelayRoutes():
+    return Opt.none(MixReplyFallback)
+  if node.relayRoutes().len > 0:
+    return Opt.some(MixReplyFallback.UnusableRelayRoute)
+  if node.relayReservations.isNil():
+    return Opt.some(MixReplyFallback.NoRelayClient)
+  return Opt.some(MixReplyFallback.NoRelayRoute)
+
+proc warnMixReplyFallback(
+    node: WakuNode, fallback: MixReplyFallback, hop: MultiAddress
+) =
+  ## Warns one time for each reason, until Mix uses a relay route.
+  if fallback in node.mixFallbacksWarned:
+    debug "Mix still uses a direct address for its replies",
+      reason = $fallback, hop = $hop
+    return
+  node.mixFallbacksWarned.incl(fallback)
+  case fallback
+  of MixReplyFallback.NoRelayClient:
+    warn "Mix has no relay route for its replies, so they can fail behind NAT. " &
+      "Enable circuit-relay-client, and connect to a node that runs the hop server",
+      hop = $hop
+  of MixReplyFallback.NoRelayRoute:
+    warn "Mix has no relay route for its replies, so they can fail behind NAT. " &
+      "Connect to a node that runs the hop server", hop = $hop
+  of MixReplyFallback.UnusableRelayRoute:
+    let routes = node.relayRoutes()
+    warn "Mix cannot use a relay route for its replies, so they can fail behind NAT. " &
+      "Use a relay with an IPv4 TCP or QUIC-v1 address and a secp256k1 peer ID",
+      hop = $hop, routes = $routes
+
+proc warnAfterRelaySearch(node: WakuNode) {.async: (raises: []).} =
+  try:
+    await sleepAsync(node.relaySearchTime)
+  except CancelledError:
+    return
+  node.relaySearch = nil
+  # The addresses of the node can change during the wait.
+  let hop = node.wakuMix.selfHop().valueOr:
+    return
+  # The node can get a relay route at the moment when the wait ends.
+  if node.mixReplyFallback(hop) == Opt.some(MixReplyFallback.NoRelayRoute):
+    node.warnMixReplyFallback(MixReplyFallback.NoRelayRoute, hop)
+
+proc endRelaySearch(node: WakuNode) =
+  if node.relaySearch.isNil():
+    return
+  node.relaySearch.cancelSoon()
+  node.relaySearch = nil
+
+proc reportMixSelfHopFallback(node: WakuNode, hop: MultiAddress) =
+  ## Warns while the Mix replies to a node behind NAT go to a direct address.
+  ## A healthy node with a relay client can also have no relay route for a moment.
+  ## This occurs before the first reservation, and when AutoRelay restarts.
+  ## So such a node warns only when it finds no relay in `relaySearchTime`.
+  if hop.isCircuitRelayMA():
+    node.mixFallbacksWarned = {}
+  let fallback = node.mixReplyFallback(hop).valueOr:
+    node.endRelaySearch()
+    return
+  if fallback != MixReplyFallback.NoRelayRoute or fallback in node.mixFallbacksWarned:
+    node.endRelaySearch()
+    node.warnMixReplyFallback(fallback, hop)
+  elif node.relaySearch.isNil():
+    debug "Waiting for a relay route for the Mix replies",
+      hop = $hop, atMost = node.relaySearchTime
+    node.relaySearch = node.warnAfterRelaySearch()
+
 proc updateMixSelfHop(node: WakuNode) =
   ## Sets mix's own hop, which closes every reply path, to the first address mix
   ## can encode, in this order: a direct address known from outside, the ENR
-  ## endpoint, a relay route known from outside, then the announced set.
+  ## endpoint, a relay route, then the direct addresses of the announced set.
+  ## The relay routes come first while no peer can dial this node directly.
   if node.wakuMix.isNil():
     return
   # The hop from before only feeds the log below. Mix has no record to read
   # while it has no mix key, and the hop must still be set then.
-  let beforeInfo = node.wakuMix.localMixPubInfo()
-  let before =
-    if beforeInfo.isOk():
-      Opt.some(beforeInfo.get().multiAddr)
-    else:
-      Opt.none(MultiAddress)
+  let before = node.wakuMix.selfHop()
+  let wasUsable = node.wakuMix.selfHopUsable()
   let wasMissing = node.wakuMix.selfHopMissing()
   let outside = node.enrAddresses()
-  var preferred = outside.filterIt(not it.isCircuitRelayMA())
+  var direct = outside.filterIt(it.isDirectAddress())
   let baseline = node.enrBaseline()
   if baseline.ip.isSome() and baseline.tcp.isSome():
     let endpoint =
       MultiAddress.init(initTAddress(baseline.ip.get(), baseline.tcp.get()))
     if endpoint.isOk() and endpoint.get() notin outside:
-      preferred.add(endpoint.get())
-  preferred.add(outside.filterIt(it.isCircuitRelayMA()))
-  let chosen = node.wakuMix.updateSelfHop(preferred, node.announcedAddresses)
+      direct.add(endpoint.get())
+  let relayed = node.mixRelayRoutes()
+  let preferred =
+    if node.prefersRelayRoutes():
+      relayed & direct
+    else:
+      direct & relayed
+  # Relays choose their routes, so no route enters without the checks above.
+  let announced = node.announcedAddresses.filterIt(it.isDirectAddress())
+  let chosen = node.wakuMix.updateSelfHop(preferred, announced)
+  let usable = node.wakuMix.selfHopUsable()
+  if usable != wasUsable:
+    # The Mix health reads the hop, and no other event tells the health loop.
+    MixSelfHopChangedEvent.emit(node.brokerCtx, MixSelfHopChangedEvent(usable: usable))
   if chosen.isNone():
+    # The warning below replaces the one that the wait gives.
+    node.endRelaySearch()
     # Warn once, when the hop goes missing; later commits log at debug.
     if wasMissing:
       debug "Still no announced address can carry mix replies",
@@ -482,6 +595,7 @@ proc updateMixSelfHop(node: WakuNode) =
         "Announce an IPv4 TCP or QUIC-v1 address that peers can reach",
         announced = $node.announcedAddresses
     return
+  node.reportMixSelfHopFallback(chosen.get())
   if chosen != before or wasMissing:
     let beforeText =
       if before.isSome():
@@ -521,10 +635,11 @@ proc refreshEnr(node: WakuNode) =
     error "failed to refresh the ENR addresses", error = error
 
 proc refreshPublishedAddresses(node: WakuNode): bool =
-  ## Refreshes the ENR, once the base mapper has resolved the addresses.
+  ## Refreshes mix's own hop and the ENR, once the base mapper resolved the addresses.
   ## True when this node must advertise its record again.
   if node.baseAnnounced.isNone():
     return false
+  node.updateMixSelfHop()
   node.refreshEnr()
   let addresses = node.discoveryAddresses()
   let changed = addresses != node.lastDiscoveryAddresses
@@ -538,7 +653,6 @@ proc copyCommittedAddresses*(node: WakuNode) =
   if node.baseAnnounced.isNone():
     return
   node.announcedAddresses = node.switch.peerInfo.addrs
-  node.updateMixSelfHop()
   if node.refreshPublishedAddresses():
     AdvertChangedEvent.emit(node.advertCtx, AdvertChangedEvent(reason: "addresses"))
 
@@ -584,6 +698,7 @@ proc new*(
     enrHost: netConfig.enrIp,
     enrPort: netConfig.enrPort,
     rateLimitSettings: rateLimitSettings,
+    relaySearchTime: DefaultRelaySearchTime,
     ports: BoundPorts.init(),
   )
 
@@ -1392,6 +1507,7 @@ proc start*(node: WakuNode) {.async.} =
       await node.wakuStoreResume.stopWait()
     if not node.wakuRendezvousClient.isNil():
       await node.wakuRendezvousClient.stopWait()
+    node.endRelaySearch()
     raise exc
 
   ## Copy again: the observer skips an unchanged restart.
@@ -1463,6 +1579,9 @@ proc stop*(node: WakuNode) {.async.} =
   ## NOTE: This will dispatch gossipsub stop to the WakuRelay.stop method override
   await node.switch.stop()
 
+  # The stop of AutoRelay drops the relay routes, which starts this wait.
+  node.endRelaySearch()
+
   node.peerManager.stop()
 
   if node.rlnPlugin.isSome() and not node.rlnPlugin.get().stop.isNil():
@@ -1483,6 +1602,7 @@ proc stop*(node: WakuNode) {.async.} =
 
   node.started = false
   node.recordReachability(NetworkReachability.Unknown)
+  node.mixFallbacksWarned = {}
   node.baseAnnounced = Opt.none(seq[MultiAddress])
   node.explicitAnnounced = @[]
   node.enrLearnedEndpoint = Opt.none(DiscoveryEndpoint)
