@@ -56,7 +56,7 @@ type
     ## Uses AutoNAT v1, and also AutoNAT v2 while two outbound peers support it.
     ## The peers on one public IP address count as one peer.
     ## A result of AutoNAT v2 has priority over all results of AutoNAT v1.
-    autonatService*: AutonatService
+    autonatService: AutonatService
     autonatV2Service: AutonatV2Service
     reachabilityObservers*: ReachabilityObservers
       ## The subscribers of each result that is not `Unknown`.
