@@ -1,190 +1,93 @@
-import
-  chronicles,
-  chronicles/topics_registry,
-  confutils,
-  chronos,
-  std/strutils,
-  results,
-  regex
+{.push raises: [].}
+
+import std/net, chronicles, chronos, results
+import logos_delivery/conf/[conf_ontology, value_parsers]
+
+export IpAddress, Port, formatRedacted
 
 const git_version* {.strdefine.} = "n/a"
 
-type EthRpcUrl* = distinct string
+func parseConfigScalar*(
+    T: type chronos.Duration, s: ConfigScalar
+): Result[chronos.Duration, string] =
+  return ok(chronos.seconds(?parseDurationSeconds(s)))
 
-proc `$`*(u: EthRpcUrl): string =
-  string(u)
+configType NetworkMonitorConf:
+  opt logLevel, LogLevel, "Sets the log level.", abbr = "l", default = LogLevel.INFO
+  opt timeout,
+    chronos.Duration,
+    "Connection timeout in seconds.",
+    abbr = "t",
+    default = chronos.seconds(10)
+  opt bootstrapNodes,
+    seq[string],
+    "Bootstrap ENR node.",
+    name = "bootstrap-node",
+    abbr = "b",
+    default = @[""]
+  opt dnsDiscoveryUrl, string, "URL for DNS node list (enrtree://<key>@<fqdn>)."
+  opt shards, seq[uint16], "Shard indices to subscribe to.", name = "shard"
+  opt numShardsInNetwork, uint32, "Number of shards in the network.", default = 8'u32
+  opt refreshInterval,
+    int, "Peer discovery refresh interval in seconds.", abbr = "r", default = 5
+  opt clusterId, uint16, "Cluster id that the node is running in.", default = 1'u16
+  opt rlnRelay, bool, "Enable spam protection through RLN relay.", default = true
+  opt rlnRelayDynamic,
+    bool, "Enable on-chain dynamic RLN group management.", default = true
+  opt ethClientUrls,
+    seq[string],
+    "HTTP address of an Ethereum testnet client.",
+    name = "rln-relay-eth-client-address",
+    tag = "eth-rpc-url"
+  opt rlnRelayEthContractAddress, string, "Address of RLN membership contract."
+  opt rlnEpochSizeSec,
+    uint64,
+    "RLN rate-limit epoch size in seconds.",
+    name = "rln-relay-epoch-sec",
+    default = 1'u64
+  opt rlnRelayUserMessageLimit,
+    uint64, "User message limit for RLN registration.", default = 1'u64
+  opt metricsServer, bool, "Enable the metrics server.", default = true
+  opt metricsServerAddress,
+    IpAddress,
+    "Metrics server listening address.",
+    default = static parseIpAddress("127.0.0.1")
+  opt metricsServerPort, uint16, "Metrics server HTTP port.", default = 8008'u16
+  opt metricsRestAddress,
+    string, "Metrics REST server listening address.", default = "127.0.0.1"
+  opt metricsRestPort, uint16, "Metrics REST server HTTP port.", default = 8009'u16
 
-type NetworkMonitorConf* = object
-  logLevel* {.
-    desc: "Sets the log level",
-    defaultValue: LogLevel.INFO,
-    name: "log-level",
-    abbr: "l"
-  .}: LogLevel
+static:
+  assertSchemaUnique(schemaMetas(NetworkMonitorConf()))
 
-  timeout* {.
-    desc: "Timeout to consider that the connection failed",
-    defaultValue: chronos.seconds(10),
-    name: "timeout",
-    abbr: "t"
-  .}: chronos.Duration
+proc loadNetworkMonitorConf*(
+    args: openArray[string], readEnv = true
+): Result[CliLoadOutput[NetworkMonitorConf], string] =
+  loadCliSchema(
+    NetworkMonitorConf(),
+    "networkmonitor",
+    git_version,
+    ["networkmonitor"],
+    args,
+    readEnv = readEnv,
+  )
 
-  bootstrapNodes* {.
-    desc: "Bootstrap ENR node. Argument may be repeated.",
-    defaultValue: @[""],
-    name: "bootstrap-node",
-    abbr: "b"
-  .}: seq[string]
-
-  dnsDiscoveryUrl* {.
-    desc: "URL for DNS node list in format 'enrtree://<key>@<fqdn>'",
-    defaultValue: "",
-    name: "dns-discovery-url"
-  .}: string
-
-  shards* {.
-    desc:
-      "Shards index to subscribe to [0..NUM_SHARDS_IN_NETWORK-1]. Argument may be repeated.",
-    name: "shard"
-  .}: seq[uint16]
-
-  numShardsInNetwork* {.
-    desc: "Number of shards in the network",
-    name: "num-shards-in-network",
-    defaultValue: 8
-  .}: uint32
-
-  refreshInterval* {.
-    desc: "How often new peers are discovered and connected to (in seconds)",
-    defaultValue: 5,
-    name: "refresh-interval",
-    abbr: "r"
-  .}: int
-
-  clusterId* {.
-    desc:
-      "Cluster id that the node is running in. Node in a different cluster id is disconnected.",
-    defaultValue: 1,
-    name: "cluster-id"
-  .}: uint16
-
-  rlnRelay* {.
-    desc: "Enable spam protection through rln-relay: true|false",
-    defaultValue: true,
-    name: "rln-relay"
-  .}: bool
-
-  rlnRelayDynamic* {.
-    desc: "Enable  waku-rln-relay with on-chain dynamic group management: true|false",
-    defaultValue: true,
-    name: "rln-relay-dynamic"
-  .}: bool
-
-  ethClientUrls* {.
-    desc:
-      "HTTP address of an Ethereum testnet client e.g., http://localhost:8540/. Argument may be repeated.",
-    defaultValue: newSeq[EthRpcUrl](0),
-    name: "rln-relay-eth-client-address"
-  .}: seq[EthRpcUrl]
-
-  rlnRelayEthContractAddress* {.
-    desc: "Address of membership contract on an Ethereum testnet",
-    defaultValue: "",
-    name: "rln-relay-eth-contract-address"
-  .}: string
-
-  rlnEpochSizeSec* {.
-    desc:
-      "Epoch size in seconds used to rate limit RLN memberships. Default is 1 second.",
-    defaultValue: 1,
-    name: "rln-relay-epoch-sec"
-  .}: uint64
-
-  rlnRelayUserMessageLimit* {.
-    desc:
-      "Set a user message limit for the rln membership registration. Must be a positive integer. Default is 1.",
-    defaultValue: 1,
-    name: "rln-relay-user-message-limit"
-  .}: uint64
-
-  ## Prometheus metrics config
-  metricsServer* {.
-    desc: "Enable the metrics server: true|false",
-    defaultValue: true,
-    name: "metrics-server"
-  .}: bool
-
-  metricsServerAddress* {.
-    desc: "Listening address of the metrics server.",
-    defaultValue: IpAddress(family: IpAddressFamily.IPv4, address_v4: [127'u8, 0, 0, 1]),
-    name: "metrics-server-address"
-  .}: IpAddress
-
-  metricsServerPort* {.
-    desc: "Listening HTTP port of the metrics server.",
-    defaultValue: 8008,
-    name: "metrics-server-port"
-  .}: uint16
-
-  ## Custom metrics rest server
-  metricsRestAddress* {.
-    desc: "Listening address of the metrics rest server.",
-    defaultValue: "127.0.0.1",
-    name: "metrics-rest-address"
-  .}: string
-  metricsRestPort* {.
-    desc: "Listening HTTP port of the metrics rest server.",
-    defaultValue: 8009,
-    name: "metrics-rest-port"
-  .}: uint16
-
-proc parseCmdArg*(T: type IpAddress, p: string): T =
-  try:
-    result = parseIpAddress(p)
-  except CatchableError as e:
-    raise newException(ValueError, "Invalid IP address")
-
-proc completeCmdArg*(T: type IpAddress, val: string): seq[string] =
-  return @[]
-
-proc parseCmdArg*(T: type chronos.Duration, p: string): T =
-  try:
-    result = chronos.seconds(parseInt(p))
-  except CatchableError as e:
-    raise newException(ValueError, "Invalid duration value")
-
-proc completeCmdArg*(T: type chronos.Duration, val: string): seq[string] =
-  return @[]
-
-proc completeCmdArg*(T: type EthRpcUrl, val: string): seq[string] =
-  return @[]
-
-proc parseCmdArg*(T: type EthRpcUrl, s: string): T =
-  ## allowed patterns:
-  ## http://url:port
-  ## https://url:port
-  ## http://url:port/path
-  ## https://url:port/path
-  ## http://url/with/path
-  ## http://url:port/path?query
-  ## https://url:port/path?query
-  ## disallowed patterns:
-  ## any valid/invalid ws or wss url
-  var httpPattern =
-    re2"^(https?):\/\/((localhost)|([\w_-]+(?:(?:\.[\w_-]+)+)))(:[0-9]{1,5})?([\w.,@?^=%&:\/~+#-]*[\w@?^=%&\/~+#-])*"
-  var wsPattern =
-    re2"^(wss?):\/\/((localhost)|([\w_-]+(?:(?:\.[\w_-]+)+)))(:[0-9]{1,5})?([\w.,@?^=%&:\/~+#-]*[\w@?^=%&\/~+#-])*"
-  if regex.match(s, wsPattern):
-    raise newException(
-      ValueError, "Websocket RPC URL is not supported, Please use an HTTP URL"
-    )
-  if not regex.match(s, httpPattern):
-    raise newException(ValueError, "Invalid HTTP RPC URL")
-  return EthRpcUrl(s)
+proc loadNetworkMonitor(): Result[NetworkMonitorConf, string] =
+  let loaded = ?loadCliSchema(
+    NetworkMonitorConf(),
+    "networkmonitor",
+    git_version,
+    ["networkmonitor"],
+    readEnv = true,
+  )
+  case loaded.kind
+  of CliLoadKind.ShowHelp, CliLoadKind.ShowVersion:
+    echo loaded.text
+    quit(QuitSuccess)
+  of CliLoadKind.Loaded:
+    return ok(loaded.conf)
 
 proc loadConfig*(T: type NetworkMonitorConf): Result[T, string] =
-  try:
-    let conf = NetworkMonitorConf.load(version = git_version)
-    ok(conf)
-  except CatchableError:
-    err(getCurrentExceptionMsg())
+  loadNetworkMonitor()
+
+{.pop.}

@@ -1,5 +1,5 @@
-import
-  results, std/[strutils, tables], confutils, chronos, chronicles/topics_registry, os
+import results, std/[net, strutils, tables], chronos, chronicles/topics_registry, os
+import logos_delivery/conf/[conf_ontology, value_parsers]
 import
   libp2p/protocols/ping,
   libp2p/protocols/protocol,
@@ -35,84 +35,51 @@ const ProtocolsTable = {
 const WebSocketPortOffset = 1000
 const CertsDirectory = "./certs"
 
+const git_version* {.strdefine.} = "n/a"
+
+func parseConfigScalar(
+    T: type chronos.Duration, s: ConfigScalar
+): Result[chronos.Duration, string] =
+  return ok(chronos.seconds(?parseDurationSeconds(s)))
+
 # cli flags
-type WakuCanaryConf* = object
-  address* {.
-    desc: "Multiaddress of the peer node to attempt to dial",
-    defaultValue: "",
-    name: "address",
-    abbr: "a"
-  .}: string
+configType WakuCanaryConf:
+  opt address, string, "Multiaddress of the peer node to dial.", abbr = "a"
+  opt timeout,
+    chronos.Duration,
+    "Connection timeout in seconds.",
+    abbr = "t",
+    default = chronos.seconds(20)
+  opt protocols,
+    seq[string],
+    "Required protocol (store, relay, lightpush, filter, ...).",
+    name = "protocol",
+    abbr = "p"
+  opt logLevel, LogLevel, "Sets the log level.", abbr = "l", default = LogLevel.INFO
+  opt nodePort,
+    uint16, "Listening port for waku node.", abbr = "np", default = 60000'u16
+  opt websocketSecureKeyPath, string, "Secure websocket TLS key path."
+  opt websocketSecureCertPath, string, "Secure websocket TLS cert path."
+  opt ping, bool, "Ping the peer node to measure latency.", default = true
+  opt shards, seq[uint16], "Shard indices to subscribe to.", name = "shard", abbr = "s"
+  opt clusterId,
+    uint16, "Cluster id that the node is running in.", abbr = "c", default = 1'u16
 
-  timeout* {.
-    desc: "Timeout to consider that the connection failed",
-    defaultValue: chronos.seconds(20),
-    name: "timeout",
-    abbr: "t"
-  .}: chronos.Duration
+static:
+  assertSchemaUnique(schemaMetas(WakuCanaryConf()))
 
-  protocols* {.
-    desc:
-      "Protocol required to be supported: store,relay,lightpush,filter,peer-exchange,store-sync,mix,... (can be used multiple times)",
-    name: "protocol",
-    abbr: "p"
-  .}: seq[string]
+proc loadWakuCanaryConf*(
+    args: openArray[string], readEnv = true
+): Result[CliLoadOutput[WakuCanaryConf], string] =
+  loadCliSchema(
+    WakuCanaryConf(), "wakucanary", git_version, ["wakucanary"], args, readEnv = readEnv
+  )
 
-  logLevel* {.
-    desc: "Sets the log level",
-    defaultValue: LogLevel.INFO,
-    name: "log-level",
-    abbr: "l"
-  .}: LogLevel
+proc loadWakuCanaryOrQuit(): WakuCanaryConf =
+  loadCliOrQuit(WakuCanaryConf(), "wakucanary", version = git_version)
 
-  nodePort* {.
-    desc: "Listening port for waku node",
-    defaultValue: 60000,
-    name: "node-port",
-    abbr: "np"
-  .}: uint16
-
-  ## websocket secure config
-  websocketSecureKeyPath* {.
-    desc: "Secure websocket key path:   '/path/to/key.txt' ",
-    defaultValue: "",
-    name: "websocket-secure-key-path"
-  .}: string
-
-  websocketSecureCertPath* {.
-    desc: "Secure websocket Certificate path:   '/path/to/cert.txt' ",
-    defaultValue: "",
-    name: "websocket-secure-cert-path"
-  .}: string
-
-  ping* {.
-    desc: "Ping the peer node to measure latency", defaultValue: true, name: "ping"
-  .}: bool
-
-  shards* {.
-    desc:
-      "Shards index to subscribe to [0..NUM_SHARDS_IN_NETWORK-1]. Argument may be repeated.",
-    defaultValue: @[],
-    name: "shard",
-    abbr: "s"
-  .}: seq[uint16]
-
-  clusterId* {.
-    desc:
-      "Cluster id that the node is running in. Node in a different cluster id is disconnected.",
-    defaultValue: 1,
-    name: "cluster-id",
-    abbr: "c"
-  .}: uint16
-
-proc parseCmdArg*(T: type chronos.Duration, p: string): T =
-  try:
-    result = chronos.seconds(parseInt(p))
-  except CatchableError:
-    raise newException(ValueError, "Invalid timeout value")
-
-proc completeCmdArg*(T: type chronos.Duration, val: string): seq[string] =
-  return @[]
+proc load(T: type WakuCanaryConf): T =
+  loadWakuCanaryOrQuit()
 
 proc areProtocolsSupported(
     toValidateProtocols: seq[string], nodeProtocols: seq[string]

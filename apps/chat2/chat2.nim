@@ -8,7 +8,6 @@ when not (compileOption("threads")):
 
 import std/[strformat, strutils, times, random, sequtils]
 import
-  confutils,
   chronicles,
   chronos,
   eth/common/keys,
@@ -305,7 +304,6 @@ proc readInput(wfd: AsyncFD) {.thread, raises: [Defect, CatchableError].} =
     discard waitFor transp.write(line & "\r\n")
 
 {.pop.}
-  # @TODO confutils.nim(775, 17) Error: can raise an unlisted exception: ref IOError
 proc processInput(rfd: AsyncFD, rng: crypto.Rng) {.async.} =
   let
     transp = fromPipe(rfd)
@@ -543,7 +541,7 @@ proc processInput(rfd: AsyncFD, rng: crypto.Rng) {.async.} =
         dynamic: conf.rlnRelayDynamic,
         credIndex: conf.rlnRelayCredIndex,
         chainId: UInt256.fromBytesBE(conf.rlnRelayChainId.toBytesBE()),
-        ethClientUrls: conf.ethClientUrls.mapIt(string(it)),
+        ethClientUrls: conf.ethClientUrls,
         creds: Opt.some(
           RlnCreds(path: conf.rlnRelayCredPath, password: conf.rlnRelayCredPassword)
         ),

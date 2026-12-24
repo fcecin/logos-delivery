@@ -11,8 +11,7 @@ import ../testlib/testasync
 import logos_delivery/messaging/delivery_service/recv_service/backfill
 import logos_delivery/messaging/delivery_service/recv_service/recv_service
 import logos_delivery/messaging/messaging_client_lifecycle
-import tools/confutils/node_app_conf
-import logos_delivery/api/conf/logos_delivery_conf_json
+import library/conf/json_conf
 import logos_delivery/waku/[waku_core, waku_store/common]
 import logos_delivery/waku/persistency/persistency
 from logos_delivery/waku/waku_archive/archive import MaxMessageTimestampVariance

@@ -1,10 +1,8 @@
-import chronos, results, confutils, confutils/defs
-import logos_delivery
+import chronos, results
+import logos_delivery, logos_delivery/conf/[conf_ontology, value_parsers]
 
-type CliArgs = object
-  ethRpcEndpoint* {.
-    defaultValue: "", desc: "ETH RPC Endpoint, if passed, RLN is enabled"
-  .}: string
+configType CliArgs:
+  opt ethRpcEndpoint, string, "ETH RPC Endpoint, if passed, RLN is enabled."
 
 proc periodicSender(logos: LogosDelivery): Future[void] {.async.} =
   let sentListener = MessageSentEvent.listen(
@@ -54,30 +52,47 @@ proc periodicSender(logos: LogosDelivery): Future[void] {.async.} =
     await sleepAsync(30.seconds)
 
 when isMainModule:
-  let args = CliArgs.load()
+  let args = loadCliOrQuit(CliArgs(), "api_example")
 
   echo "Starting Waku node..."
 
-  var conf = defaultApiNodeCliConf().valueOr:
-    echo "Failed to load the default configuration: ", error
+  let presetName =
+    if args.ethRpcEndpoint == "":
+      # Basic configuration without RLN.
+      "logos.dev"
+    else:
+      # Connect to TWN and use the provided ETH RPC endpoint for RLN.
+      "twn"
+
+  let network = NetworkConf.init(presetName).valueOr:
+    echo "Failed to load network preset: ", error
     quit(QuitFailure)
-  if args.ethRpcEndpoint == "":
-    # Create a basic configuration for the Waku node
-    # No RLN as we don't have an ETH RPC Endpoint
-    conf.preset = "logos.dev"
-  else:
-    # Connect to TWN, use ETH RPC Endpoint for RLN
-    conf.preset = "twn"
-    conf.ethClientUrls = @[EthRpcUrl(args.ethRpcEndpoint)]
+
+  var nodeConf = NodeConf()
+  nodeConf.transport.nat = NatStrategy(kind: NatAny)
+  nodeConf.transport.tcpPort = Port(0)
+  nodeConf.discovery.discv5UdpPort = Port(0)
+  if args.ethRpcEndpoint != "":
+    let rpcUrl = parseEthRpcUrl(args.ethRpcEndpoint).valueOr:
+      echo "Invalid ETH RPC endpoint: ", error
+      quit(QuitFailure)
+    nodeConf.rln.ethClientUrls = @[rpcUrl]
+
+  var protocols = ProtocolsConf.core()
+  protocols.mix.enabled = network.mix.enabled
 
   # Reliability makes the node confirm each send, so `MessageSentEvent` fires.
   var messaging = MessagingConf()
   messaging.reliability = true
 
+  let conf = LogosDeliveryConf(
+    kernelConf:
+      KernelConf(networkConf: network, protocolsConf: protocols, nodeConf: nodeConf),
+    messagingConf: Opt.some(messaging),
+  )
+
   # Create the Logos Messaging stack (Waku + messaging)
-  let node = (
-    waitFor LogosDelivery.new(conf, LogosDeliveryMode.Core, Opt.some(messaging))
-  ).valueOr:
+  let node = (waitFor LogosDelivery.new(conf)).valueOr:
     echo "Failed to create node: ", error
     quit(QuitFailure)
 

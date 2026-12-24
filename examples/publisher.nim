@@ -1,10 +1,9 @@
 import
   results,
-  std/[tables, times, sequtils],
+  std/[net, tables, times, sequtils],
   stew/byteutils,
   chronicles,
   chronos,
-  confutils,
   libp2p/crypto/crypto,
   eth/common/keys,
   eth/p2p/discoveryv5/enr

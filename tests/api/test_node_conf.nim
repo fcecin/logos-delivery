@@ -3,19 +3,17 @@
 import std/sequtils
 import chronos, results, testutils/unittests
 import
-  logos_delivery/api/conf/logos_delivery_conf_json,
+  library/conf/json_conf,
   logos_delivery/api/conf/logos_delivery_conf,
-  tools/confutils/node_app_conf,
   logos_delivery/waku/waku_enr/capabilities,
   logos_delivery/waku/factory/networks_config
-import logos_delivery/conf/conf
+import logos_delivery/conf/[conf, kernel_conf_resolve]
 import ../testlib/resolved_conf
 
-suite "NodeCliConf - preset integration":
+suite "KernelConfDraft preset integration":
   test "TWN preset applies TheWakuNetworkConf":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "twn"
 
     ## When
@@ -29,8 +27,7 @@ suite "NodeCliConf - preset integration":
 
   test "LogosDev preset applies LogosDevConf":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "logosdev"
 
     ## When
@@ -44,10 +41,8 @@ suite "NodeCliConf - preset integration":
 
   test "LogosDev preset keeps discv5 off under the default protocol flags":
     ## Given the order of the node CLI: flags, then the default protocol flags
-    var conf = defaultKernelConf(ModeProtocolFlags()).valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "logosdev"
-    applyModeFlags(conf, DefaultKernelModeFlags)
 
     ## When
     let wakuConf = conf.resolveAll().valueOr:
@@ -60,8 +55,7 @@ suite "NodeCliConf - preset integration":
 
   test "LogosDev preset routes multiaddr entry nodes into kad bootstrap":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "logosdev"
 
     ## When
@@ -77,8 +71,7 @@ suite "NodeCliConf - preset integration":
         preset.kadBootstrapNodes.len + preset.entryNodes.len
 
   test "LogosDev preset gives the kad discovery the node's cluster":
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "logosdev"
 
     var wakuConf = conf.resolveAll().valueOr:
@@ -92,8 +85,7 @@ suite "NodeCliConf - preset integration":
 
   test "LogosTest preset applies LogosTestConf":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "logostest"
 
     ## When
@@ -108,8 +100,7 @@ suite "NodeCliConf - preset integration":
 
   test "Cluster id 2 alone sets the cluster only, without a preset":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.clusterId = Opt.some(2'u16)
 
     ## When
@@ -123,8 +114,7 @@ suite "NodeCliConf - preset integration":
 
   test "Cluster id 2 with the logos.test preset applies LogosTestConf":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.clusterId = Opt.some(2'u16)
     conf.preset = "logos.test"
 
@@ -139,8 +129,7 @@ suite "NodeCliConf - preset integration":
 
   test "StatusProd preset applies StatusProdConf":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "status.prod"
 
     ## When
@@ -160,8 +149,7 @@ suite "NodeCliConf - preset integration":
 
   test "StatusStaging preset applies StatusStagingConf":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "status.staging"
 
     ## When
@@ -180,8 +168,7 @@ suite "NodeCliConf - preset integration":
 
   test "configured-store-nodes-only keeps the preset's store nodes":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "status.prod"
     conf.configuredStoreNodesOnly = true
 
@@ -197,8 +184,7 @@ suite "NodeCliConf - preset integration":
 
   test "num-shards-in-network replaces a preset's shards":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "status.prod"
     conf.numShardsInNetwork = 2
 
@@ -211,8 +197,7 @@ suite "NodeCliConf - preset integration":
 
   test "StatusProd preset with autosharding shards lands on those shards":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "status.prod"
     conf.autoshardingShards = @[32'u16]
 
@@ -228,8 +213,7 @@ suite "NodeCliConf - preset integration":
 
   test "Extra listen shards reach the node configuration":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "status.prod"
     conf.autoshardingShards = @[32'u16]
     conf.extraListenShards = @[64'u16]
@@ -246,8 +230,7 @@ suite "NodeCliConf - preset integration":
 
   test "Autosharding shards set the shard count over the preset's":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "status.prod"
     conf.autoshardingShards = @[32'u16, 64]
 
@@ -263,8 +246,7 @@ suite "NodeCliConf - preset integration":
 
   test "Autosharding shards must not repeat a shard":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "status.prod"
     conf.autoshardingShards = @[32'u16, 32]
 
@@ -276,8 +258,7 @@ suite "NodeCliConf - preset integration":
 
   test "Autosharding shards must match num-shards-in-network":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "status.prod"
     conf.numShardsInNetwork = 1
     conf.autoshardingShards = @[32'u16, 64]
@@ -290,8 +271,7 @@ suite "NodeCliConf - preset integration":
 
   test "Invalid preset returns error":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "nonexistent"
 
     ## When
@@ -300,11 +280,10 @@ suite "NodeCliConf - preset integration":
     ## Then
     check wakuConfRes.isErr()
 
-suite "NodeCliConf - external discovery":
+suite "KernelConfDraft external discovery":
   test "off by default":
     ## Given
-    let conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    let conf = KernelConfDraft.init()
 
     ## When
     let wakuConf = conf.resolveAll().valueOr:
@@ -315,12 +294,11 @@ suite "NodeCliConf - external discovery":
 
   test "enabling it builds the conf with the given intervals":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.enableKadDiscovery = Opt.some(true)
     conf.pluginKadDiscovery = Opt.some(true)
-    conf.kadServiceLookupIntervalSec = 15
-    conf.kadRandomLookupIntervalSec = 25
+    conf.kademliaServiceLookupIntervalSec = 15
+    conf.kademliaRandomLookupIntervalSec = 25
 
     ## When
     let wakuConf = conf.resolveAll().valueOr:
@@ -335,8 +313,7 @@ suite "NodeCliConf - external discovery":
 
   test "enabling it without intervals falls back to the defaults":
     ## Given
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.enableKadDiscovery = Opt.some(true)
     conf.pluginKadDiscovery = Opt.some(true)
 
@@ -353,10 +330,9 @@ suite "NodeCliConf - external discovery":
       ## "do not start the random lookup loop".
       extConf.randomLookupInterval == ZeroDuration
 
-suite "NodeCliConf - kademlia host":
+suite "KernelConfDraft kademlia host":
   test "kademlia on with the plugin flag runs on the plugin only":
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.enableKadDiscovery = Opt.some(true)
     conf.pluginKadDiscovery = Opt.some(true)
 
@@ -367,8 +343,7 @@ suite "NodeCliConf - kademlia host":
       wakuConf.externalDiscoveryConf().get().isSome()
 
   test "a preset enabling kademlia runs it on the plugin when asked":
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "logosdev"
     conf.pluginKadDiscovery = Opt.some(true)
 
@@ -384,10 +359,9 @@ suite "NodeCliConf - kademlia host":
         NetworkPresetConf.LogosDevConf().entryNodes
 
   test "--kad-bootstrap-node feeds the plugin instead of enabling in-process kademlia":
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.pluginKadDiscovery = Opt.some(true)
-    conf.kadBootstrapNodes = @[
+    conf.userKadBootstrapNodes = @[
       "/ip4/127.0.0.1/tcp/44001/p2p/16Uiu2HAmTUbnxLGT9JvV6mu9oPyDjqHK4Phs1VDJNUgESgNSkuby"
     ]
 
@@ -396,23 +370,21 @@ suite "NodeCliConf - kademlia host":
     check:
       wakuConf.kademliaConf().get().isNone()
       wakuConf.externalDiscoveryConf().get().get().bootstrapNodes ==
-        conf.kadBootstrapNodes
+        conf.userKadBootstrapNodes
 
   test "a malformed plugin bootstrap node is refused":
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.pluginKadDiscovery = Opt.some(true)
-    conf.kadBootstrapNodes = @["/ip4/127.0.0.1/tcp/44001"]
+    conf.userKadBootstrapNodes = @["/ip4/127.0.0.1/tcp/44001"]
     check conf.resolveAll().isErr()
 
   test "a malformed plugin bootstrap node does not sink the others":
     let good =
       "/ip4/127.0.0.1/tcp/44001/p2p/16Uiu2HAmTUbnxLGT9JvV6mu9oPyDjqHK4Phs1VDJNUgESgNSkuby"
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "logosdev"
     conf.pluginKadDiscovery = Opt.some(true)
-    conf.kadBootstrapNodes = @[good, "/ip4/127.0.0.1/tcp/44002"]
+    conf.userKadBootstrapNodes = @[good, "/ip4/127.0.0.1/tcp/44002"]
 
     let wakuConf = conf.resolveAll().valueOr:
       raiseAssert error
@@ -423,8 +395,7 @@ suite "NodeCliConf - kademlia host":
         wakuConf.externalDiscoveryConf().get().get().bootstrapNodes
 
   test "turning kademlia off turns the plugin off too":
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "logosdev"
     conf.pluginKadDiscovery = Opt.some(true)
     conf.enableKadDiscovery = Opt.some(false)
@@ -436,8 +407,7 @@ suite "NodeCliConf - kademlia host":
       wakuConf.externalDiscoveryConf().get().isNone()
 
   test "the plugin flag alone does not turn kademlia on":
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.pluginKadDiscovery = Opt.some(true)
 
     let wakuConf = conf.resolveAll().valueOr:
@@ -447,8 +417,7 @@ suite "NodeCliConf - kademlia host":
       wakuConf.externalDiscoveryConf().get().isNone()
 
   test "a preset without kademlia keeps the plugin off":
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "twn"
     conf.pluginKadDiscovery = Opt.some(true)
 
@@ -460,20 +429,18 @@ suite "NodeCliConf - kademlia host":
 
   test "either alone, and neither, are all fine":
     ## Both off is a valid node: discv5 or static peers may be doing the work.
-    var internalOnly = defaultKernelConf().valueOr:
-      raiseAssert error
+    var internalOnly = KernelConfDraft.init()
     internalOnly.enableKadDiscovery = Opt.some(true)
     let a = internalOnly.resolveAll().valueOr:
       raiseAssert error
 
-    var externalOnly = defaultKernelConf().valueOr:
-      raiseAssert error
+    var externalOnly = KernelConfDraft.init()
     externalOnly.enableKadDiscovery = Opt.some(true)
     externalOnly.pluginKadDiscovery = Opt.some(true)
     let b = externalOnly.resolveAll().valueOr:
       raiseAssert error
 
-    let c = defaultKernelConf().valueOr(raiseAssert "defaults").resolveAll().valueOr:
+    let c = KernelConfDraft.init().resolveAll().valueOr:
         raiseAssert error
 
     check:
@@ -484,8 +451,7 @@ suite "NodeCliConf - kademlia host":
   test "discv5 stays independent of both":
     ## Discv5 is a different protocol over a different peer set; choosing the
     ## kademlia host must not touch it.
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.discv5Discovery = Opt.some(true)
     conf.enableKadDiscovery = Opt.some(true)
     conf.pluginKadDiscovery = Opt.some(true)
@@ -601,12 +567,11 @@ suite "parseLogosDeliveryConf - discovery options":
     require c.kademliaConf().get().isSome()
     check c.kademliaConf().get().get().bootstrapNodes.len > 0
 
-suite "NodeCliConf - edge nodes and kademlia client mode":
+suite "KernelConfDraft edge nodes and kademlia client mode":
   test "a node that serves nothing runs kademlia in client mode":
     ## An edge node consumes discovery rather than providing it, so it should
     ## not hold routing state for others.
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.enableKadDiscovery = Opt.some(true)
     conf.relay = Opt.some(false)
     conf.filter = Opt.some(false)
@@ -621,8 +586,7 @@ suite "NodeCliConf - edge nodes and kademlia client mode":
       c.kademliaConf().get().get().clientMode
 
   test "a serving node stays a full kademlia participant":
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.enableKadDiscovery = Opt.some(true)
     conf.relay = Opt.some(true)
 
@@ -634,21 +598,19 @@ suite "NodeCliConf - edge nodes and kademlia client mode":
       not c.kademliaConf().get().get().clientMode
 
 suite "QUIC port defaults":
-  proc quicPortOf(conf: NodeCliConf | KernelConf): Port =
+  proc quicPortOf(conf: KernelConfDraft | KernelConf): Port =
     let wakuConf = conf.resolveAll().valueOr:
       raiseAssert error
     return wakuConf.nodeConf.transport.quicConf().get().port
 
   test "an unset quic port follows the tcp port":
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     check conf.quicPortOf() == conf.tcpPort
     conf.tcpPort = Port(30304)
     check conf.quicPortOf() == Port(30304)
 
   test "an explicit quic port wins over the tcp port":
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.tcpPort = Port(30304)
     conf.quicPort = Opt.some(Port(40404))
     check conf.quicPortOf() == Port(40404)

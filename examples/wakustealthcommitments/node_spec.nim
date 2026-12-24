@@ -1,7 +1,8 @@
 {.push raises: [].}
 
-import tools/confutils/node_app_conf
-import logos_delivery/waku/[common/logging, waku, factory/networks_config]
+import
+  apps/logos_delivery_node/conf/node_cli_conf,
+  logos_delivery/waku/[common/logging, waku, factory/networks_config]
 import
   results,
   std/[strutils, os, sequtils],
@@ -11,37 +12,32 @@ import
   libp2p/crypto/crypto
 
 export
-  networks_config, waku, logging, strutils, os, sequtils, stewNet, chronicles, chronos,
-  metrics, crypto
+  networks_config, waku, logging, strutils, os, sequtils, chronicles, chronos, metrics,
+  crypto
 
-proc setup*(): Waku =
+proc setup*(): Waku {.raises: [CatchableError].} =
   const versionString = "version / git commit hash: " & waku.git_version
-  let rng = crypto.newRng()
 
-  let conf = NodeCliConf.load(version = versionString).valueOr:
-    error "failure while loading the configuration", error = $error
+  let rawArgs = commandLineParams()
+  var loaded = loadNodeConf(
+    args = rawArgs, version = versionString, logWarnings = false
+  ).valueOr:
+    error "failure while loading the configuration", error = error
     quit(QuitFailure)
+  case loaded.kind
+  of CliLoadKind.ShowHelp, CliLoadKind.ShowVersion:
+    echo loaded.text
+    quit(QuitSuccess)
+  of CliLoadKind.Loaded:
+    discard
 
-  let twnNetworkConf = NetworkPresetConf.TheWakuNetworkConf()
-  if len(conf.shards) != 0:
-    conf.pubsubTopics = conf.shards.mapIt(twnNetworkConf.pubsubTopics[it.uint16])
+  if loaded.conf.kernelConf.networkConf.clusterId == 0'u16:
+    loaded = loadNodeConf(args = @["--preset=twn"] & rawArgs, version = versionString).valueOr:
+      error "failure initializing network config", error = error
+      quit(QuitFailure)
   else:
-    conf.pubsubTopics = twnNetworkConf.pubsubTopics
-
-  # Override configuration
-  conf.maxMessageSize = twnNetworkConf.maxMessageSize
-  conf.clusterId = Opt.some(twnNetworkConf.clusterId)
-  conf.rlnRelayEthContractAddress = twnNetworkConf.rlnRelayEthContractAddress
-  conf.rlnRelayDynamic = Opt.some(twnNetworkConf.rlnRelayDynamic)
-  conf.discv5Discovery = Opt.some(twnNetworkConf.discv5Discovery)
-  conf.discv5BootstrapNodes =
-    conf.discv5BootstrapNodes & twnNetworkConf.discv5BootstrapNodes
-  conf.rlnEpochSizeSec = Opt.some(twnNetworkConf.rlnEpochSizeSec)
-  conf.rlnRelayUserMessageLimit = Opt.some(twnNetworkConf.rlnRelayUserMessageLimit)
-
-  # Only set rlnRelay to true if relay is configured
-  if conf.relay:
-    conf.rlnRelay = Opt.some(twnNetworkConf.rlnRelay)
+    logConfEntries(loaded.logs)
+  let conf = loaded.conf.kernelConf
 
   info "Starting node"
   var waku = (waitFor Waku.new(conf)).valueOr:

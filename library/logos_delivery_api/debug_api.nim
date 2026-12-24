@@ -1,6 +1,5 @@
 import std/[json, strutils]
-import logos_delivery/waku/factory/waku_state_info
-import tools/confutils/[cli_args, config_option_meta]
+import logos_delivery/waku/factory/waku_state_info, library/conf/json_conf
 
 proc logosdelivery_get_available_node_info_ids(
     self: LogosDelivery
@@ -30,15 +29,14 @@ proc logosdelivery_get_node_info(
 proc logosdelivery_get_available_configs(
     self: LogosDelivery
 ): Future[Result[string, string]] {.ffi.} =
-  ## Returns information about the accepted config items.
-  let optionMetas: seq[ConfigOptionMeta] = extractConfigOptionMeta(NodeCliConf)
+  ## Returns information about the accepted `create_node` JSON config items.
   var configOptionDetails = newJArray()
 
-  for meta in optionMetas:
+  for opt in availableConfigOptions():
+    if opt.hidden:
+      continue
     configOptionDetails.add(
-      %*{
-        meta.fieldName: meta.typeName & "(" & meta.defaultValue & ")", "desc": meta.desc
-      }
+      %*{opt.name: opt.typeName & "(" & opt.defaultValue & ")", "desc": opt.desc}
     )
 
   var jsonNode = newJObject()

@@ -3,17 +3,24 @@
 {.push raises: [].}
 
 import std/[sequtils, strutils], results
+from logos_delivery/conf/conf_ontology import opt
 
 const
   DefaultStoreRetentionPolicy* = "time:172800" ## 2 days.
   ValidRetentionPolicyTypes = ["time", "size"]
 
 type ArchiveConf* = object
-  messageDbUrl*: string = "sqlite://store.sqlite3"
-  messageRetentionPolicy*: string = DefaultStoreRetentionPolicy
-  messageDbVacuum*: bool
+  messageDbUrl* {.opt("Database URL for the message store.").}: string =
+    "sqlite://store.sqlite3"
+  messageRetentionPolicy* {.
+    opt(
+      "Message store retention policy (time:<seconds> and/or size:<n>MB|GB, separated by ';')."
+    )
+  .}: string = DefaultStoreRetentionPolicy
+  messageDbVacuum* {.opt("Run SQLite vacuum on startup.").}: bool
   messageDbMigration*: bool = true
-  maxNumDbConnections*: int = 50
+  maxNumDbConnections* {.opt("Maximum number of database connections for store.").}: int =
+    50
 
 proc retentionPolicies*(self: ArchiveConf): Result[seq[string], string] =
   ## `messageRetentionPolicy` holds `;`-separated `<type>:<value>` entries. Empty: the default.

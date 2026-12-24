@@ -2,7 +2,7 @@
 
 import std/[sequtils, strutils, typedthreads]
 import results, stint, testutils/unittests
-import logos_delivery/waku/factory/preset_registry, tools/confutils/node_app_conf
+import logos_delivery/waku/factory/preset_registry
 import ../testlib/resolved_conf
 
 const
@@ -59,8 +59,7 @@ suite "Preset registry - registered presets":
   test "the node conf of a registered preset reaches only its own nodes":
     ## Given
     require registerPreset("test.local-conf", LocalPreset).isOk()
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
+    var conf = KernelConfDraft.init()
     conf.preset = "test.local-conf"
 
     ## When

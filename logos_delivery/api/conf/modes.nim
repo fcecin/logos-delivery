@@ -1,11 +1,8 @@
-## Leaf module for the mode enum, the protocol flags a mode implies and the
-## anonymity level.
-##
-## `tools/confutils/cli_args` uses the protocol flags and the anonymity level,
-## so this module imports nothing from the config/api layers, to avoid a cycle.
-## `logos_delivery_conf` re-exports it.
+## Leaf module for the mode enum, default protocol flags, and anonymity level.
+## Imports nothing from the upper config/api layers to avoid cycles.
 
-import std/strutils
+{.push raises: [].}
+
 import results
 
 type LogosDeliveryMode* {.pure.} = enum
@@ -24,11 +21,21 @@ type ModeProtocolFlags* = object
   discv5Discovery*: Opt[bool]
   peerExchange*: Opt[bool]
 
-proc protocolFlags*(mode: LogosDeliveryMode): ModeProtocolFlags =
+const DefaultKernelModeFlags* = ModeProtocolFlags(
+  ## Fallback protocol flags applied after any explicit override and mode.
+  relay: Opt.some(true),
+  filter: Opt.some(true),
+  lightpush: Opt.some(true),
+  store: Opt.some(false),
+  discv5Discovery: Opt.some(true),
+  peerExchange: Opt.some(true),
+)
+
+func protocolFlags*(mode: LogosDeliveryMode): ModeProtocolFlags =
   ## The single source of what each mode means.
   case mode
   of LogosDeliveryMode.Core:
-    ModeProtocolFlags(
+    return ModeProtocolFlags(
       relay: Opt.some(true),
       filter: Opt.some(true),
       lightpush: Opt.some(true),
@@ -36,39 +43,13 @@ proc protocolFlags*(mode: LogosDeliveryMode): ModeProtocolFlags =
       peerExchange: Opt.some(true),
     )
   of LogosDeliveryMode.Edge:
-    ModeProtocolFlags(
+    return ModeProtocolFlags(
       peerExchange: Opt.some(true),
       relay: Opt.some(false),
       filter: Opt.some(false),
       lightpush: Opt.some(false),
       store: Opt.some(false),
     )
-
-proc applyModeFlags*[T](conf: var T, flags: ModeProtocolFlags) =
-  ## Applies `flags` to any config that has those fields. A tri-state (`Opt`)
-  ## field can hold an explicit user value, so it is set only when it is unset;
-  ## a plain field holds only defaults, so it is set whenever `flags` has a value.
-  template apply(field, value: untyped) =
-    when field is Opt[bool]:
-      if field.isNone():
-        field = value
-    else:
-      if value.isSome():
-        field = value.get()
-
-  apply(conf.relay, flags.relay)
-  apply(conf.filter, flags.filter)
-  apply(conf.lightpush, flags.lightpush)
-  apply(conf.store, flags.store)
-  # A network preset decides discv5 for a config that does not set it.
-  if conf.preset.strip().len == 0:
-    apply(conf.discv5Discovery, flags.discv5Discovery)
-  apply(conf.peerExchange, flags.peerExchange)
-
-proc applyMode*[T](conf: var T, mode: LogosDeliveryMode) =
-  ## Applies the mode's protocol flags (`protocolFlags`) to any config that
-  ## has those fields.
-  applyModeFlags(conf, protocolFlags(mode))
 
 type AnonymityLevel* {.pure.} = enum
   None ## Never use Mix. Send over the plain path, relay then lightpush.
@@ -89,3 +70,5 @@ const DefaultReliability* = false
 const DefaultAnonymityLevel* = AnonymityLevel.None
   ## The level of a node with the Messaging API that sets none, on any preset
   ## and in both modes. A level above `None` needs a node that mounts Mix.
+
+{.pop.}

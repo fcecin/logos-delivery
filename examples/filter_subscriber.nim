@@ -1,8 +1,8 @@
 import
   stew/byteutils,
+  std/net,
   chronicles,
   chronos,
-  confutils,
   libp2p/crypto/crypto,
   eth/common/keys,
   eth/p2p/discoveryv5/enr
