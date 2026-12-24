@@ -29,7 +29,8 @@ import
   ./peer_manager/peer_store/utils
 
 const DEFAULT_PROTOCOLS: seq[ProtoCodec] = [
-  "/ipfs/id/1.0.0", "/libp2p/autonat/1.0.0", "/libp2p/circuit/relay/0.2.0/hop"
+  "/ipfs/id/1.0.0", "/libp2p/autonat/2/dial-request", "/libp2p/autonat/1.0.0",
+  "/libp2p/circuit/relay/0.2.0/hop",
 ].mapIt(ProtoCodec(it))
 
 let
