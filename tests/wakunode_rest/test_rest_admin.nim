@@ -116,18 +116,18 @@ suite "Waku v2 Rest API - Admin":
       getRes.data.len() == 2
       # Check peer 2
       getRes.data.anyIt(
-        it.protocols.find(WakuRelayCodec) >= 0 and
+        it.protocols.find($WakuRelayCodec) >= 0 and
           it.multiaddr == constructMultiaddrStr(peerInfo2)
       )
       # Check peer 3
       getRes.data.anyIt(
-        it.protocols.find(WakuRelayCodec) >= 0 and
+        it.protocols.find($WakuRelayCodec) >= 0 and
           it.multiaddr == constructMultiaddrStr(peerInfo3)
       )
 
       # Check peer 3
       getRes.data.anyIt(
-        it.protocols.find(WakuPeerExchangeCodec) >= 0 and
+        it.protocols.find($WakuPeerExchangeCodec) >= 0 and
           it.multiaddr == constructMultiaddrStr(peerInfo3)
       )
 
@@ -303,7 +303,7 @@ suite "Waku v2 Rest API - Admin":
     check:
       getRes.status == 200
       $getRes.contentType == $MIMETYPE_JSON
-      getRes.data.protocols.find(WakuRelayCodec) >= 0
+      getRes.data.protocols.find($WakuRelayCodec) >= 0
       getRes.data.multiaddr == constructMultiaddrStr(peerInfo2)
 
     let getRes2 =
@@ -474,7 +474,7 @@ suite "Waku v2 Rest API - Admin":
       peerStats.getOrDefault("By Connectedness").getOrDefault($Connected) == 2
       peerStats.getOrDefault("Relay peers") ==
         {"5": 2, "Total relay peers": 2}.toOrderedTable()
-      peerStats.getOrDefault("By Protocols").getOrDefault(WakuRelayCodec) == 2
+      peerStats.getOrDefault("By Protocols").getOrDefault($WakuRelayCodec) == 2
 
   asyncTest "get service peers":
     check node3.mountArchive(QueueDriver.new()).isOk()
@@ -495,11 +495,11 @@ suite "Waku v2 Rest API - Admin":
       $servicePeersResponse.contentType == $MIMETYPE_JSON
       servicePeersResponse.data.len() == 2
       servicePeersResponse.data.anyIt(
-        it.protocols.find(WakuRelayCodec) >= 0 and
+        it.protocols.find($WakuRelayCodec) >= 0 and
           it.multiaddr == constructMultiaddrStr(peerInfo2)
       )
       servicePeersResponse.data.anyIt(
-        it.protocols.find(WakuStoreCodec) >= 0 and
+        it.protocols.find($WakuStoreCodec) >= 0 and
           it.multiaddr == constructMultiaddrStr(peerInfo3)
       )
 

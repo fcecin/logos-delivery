@@ -29,21 +29,21 @@ proc newServiceDiscoverySwitch(): Switch =
   )
   switch
 
-proc stubProtocol(codec: string): LPProtocol =
+proc stubProtocol(codec: ProtoCodec): LPProtocol =
   let proto = LPProtocol(codecs: @[codec])
   proto.handler = proc(
-      stream: Stream, proto: string
+      stream: Stream, proto: ProtoCodec
   ) {.async: (raises: [CancelledError]).} =
     await stream.close()
   proto
 
 proc newMixSwitch(): Switch =
   let switch = newTestSwitch()
-  switch.mount(stubProtocol(MixProtocolID))
+  switch.mount(stubProtocol(ProtoCodec(MixProtocolID)))
   switch
 
 proc newMetadataNode(
-    clusterId = ClusterId, mountMeta = true, runs: seq[string] = @[]
+    clusterId = ClusterId, mountMeta = true, runs: seq[ProtoCodec] = @[]
 ): Future[WakuNode] {.async.} =
   ## `runs`: extra protocols this node mounts, as the peers under test expect.
   let node = newTestWakuNode(generateSecp256k1Key(), clusterId = clusterId)
@@ -66,7 +66,7 @@ proc staysConnected(node: WakuNode, peer: Switch): Future[bool] {.async.} =
   ## Connects `peer` to `node` and reports whether both sides still hold the
   ## connection, with no disconnect seen, once the soak is over.
   let disconnects = node.countDisconnects()
-  await peer.connect(node.switch.peerInfo.peerId, node.switch.peerInfo.listenAddrs)
+  await peer.connect(node.switch.peerInfo.peerId, node.switch.addressManager.boundAddrs)
   await sleepAsync(Soak)
   return
     disconnects[] == 0 and node.switch.isConnected(peer.peerInfo.peerId) and
@@ -85,7 +85,7 @@ suite "Peer manager - peers without waku metadata":
       WakuMetadataCodec notin node.switch.peerStore[ProtoBook][peer.peerInfo.peerId]
 
   asyncTest "a mix-only peer stays connected":
-    let node = await newMetadataNode(runs = @[MixProtocolID])
+    let node = await newMetadataNode(runs = @[ProtoCodec(MixProtocolID)])
     let peer = newMixSwitch()
     await peer.start()
     defer:
@@ -101,7 +101,9 @@ suite "Peer manager - peers without waku metadata":
       await allFutures(node.stop(), peer.stop())
 
     try:
-      await peer.connect(node.switch.peerInfo.peerId, node.switch.peerInfo.listenAddrs)
+      await peer.connect(
+        node.switch.peerInfo.peerId, node.switch.addressManager.boundAddrs
+      )
     except DialFailedError:
       discard # cut off while its own upgrade was still running
     checkUntilTimeout:
@@ -115,7 +117,7 @@ suite "Peer manager - peers without waku metadata":
       await allFutures(node.stop(), peer.stop())
 
     let disconnects = node.countDisconnects()
-    await node.switch.connect(peer.peerInfo.peerId, peer.peerInfo.listenAddrs)
+    await node.switch.connect(peer.peerInfo.peerId, peer.addressManager.boundAddrs)
     await sleepAsync(Soak)
     check:
       disconnects[] == 0
@@ -147,7 +149,7 @@ suite "Peer manager - peers with waku metadata":
 
     try:
       await peer.switch.connect(
-        node.switch.peerInfo.peerId, node.switch.peerInfo.listenAddrs
+        node.switch.peerInfo.peerId, node.switch.addressManager.boundAddrs
       )
     except DialFailedError:
       discard # cut off while its own upgrade was still running

@@ -92,7 +92,7 @@ proc remotePeerInfoFrom*(
   let (codecs, shards) = advertisedServing(record.discoveredServices(), ownClusterId).valueOr:
     debug "Discarding discovered peer", peerId = $record.peerId, error = error
     return Opt.none(RemotePeerInfo)
-  let protocols = deduplicate(record.services.mapIt(it.id) & codecs)
+  let protocols = deduplicate(record.services.mapIt(ProtoCodec(it.id)) & codecs)
 
   return Opt.some(
     RemotePeerInfo.init(
@@ -111,7 +111,7 @@ proc processRecords*(
   ## revoke an older key even when `remotePeerInfoFrom` returns `None`.
   var discovered: seq[RemotePeerInfo]
   for record in records:
-    if record.peerId == self.peerManager.switch.peerInfo.peerId:
+    if record.peerId == self.peerManager.switch.peerId:
       continue
     let
       info = remotePeerInfoFrom(record, self.ownClusterId)

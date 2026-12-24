@@ -422,7 +422,7 @@ suite "Waku Kademlia service discovery":
       discard wk.processRecords(@[record], "test")
       peerStore.addPeer(
         RemotePeerInfo.init(
-          pid, @[testAddr(61600)], protocols = @[LogosDeliveryServiceId]
+          pid, @[testAddr(61600)], protocols = @[ProtoCodec(LogosDeliveryServiceId)]
         ),
         origin = PeerOrigin.Discv5,
       )
@@ -503,7 +503,7 @@ suite "Waku Kademlia advertises records this node signs":
         ServiceInfo(id: LogosDeliveryServiceId, data: Opt.some(payload)),
         signedServiceRecord(
           infoA,
-          infoA.privateKey,
+          switchA.localPeerInfo.privateKey,
           LogosDeliveryServiceId,
           payload,
           @[DiscoveredService(id: MixProtocolID, data: mixKey)],
@@ -522,7 +522,8 @@ suite "Waku Kademlia advertises records this node signs":
     require delivery.len == 1
     check:
       delivery[0].peerId == infoA.peerId
-      delivery[0].protocols == @[LogosDeliveryServiceId, MixProtocolID, WakuRelayCodec]
+      delivery[0].protocols ==
+        @[ProtoCodec(LogosDeliveryServiceId), ProtoCodec(MixProtocolID), WakuRelayCodec]
       delivery[0].mixPubKey == Opt.some(intoCurve25519Key(mixKey))
 
     ## Mix is not a service of its own: nothing is filed under it.
@@ -588,7 +589,8 @@ suite "Waku Kademlia advertises records this node signs":
         .addServiceToAdvertise(
           ServiceInfo(id: LogosDeliveryServiceId, data: Opt.some(payload)),
           signedServiceRecord(
-            infoA, infoA.privateKey, LogosDeliveryServiceId, payload, extraServices
+            infoA, switchA.localPeerInfo.privateKey, LogosDeliveryServiceId, payload,
+            extraServices,
           )
             .expect("signs"),
         )

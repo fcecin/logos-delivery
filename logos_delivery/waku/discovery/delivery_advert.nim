@@ -8,6 +8,7 @@
 
 import std/base64
 import results, chronicles, stew/[bitops2, endians2]
+import libp2p/protocodec
 import libp2p/crypto/curve25519
 import libp2p_mix/mix_protocol
 import
@@ -120,7 +121,7 @@ func advertisedShards*(data: openArray[byte]): Result[(uint16, seq[uint16]), str
 
 proc advertisedServing*(
     services: openArray[DiscoveredService], ownClusterId: uint16
-): Result[(seq[string], seq[uint16]), string] =
+): Result[(seq[ProtoCodec], seq[uint16]), string] =
   ## The protocol codecs and the shards the delivery payload of a record with
   ## these services claims, so that a peer known only from its record can be
   ## selected for a protocol and a shard without being connected first.
@@ -140,7 +141,7 @@ proc advertisedServing*(
     if cluster != ownClusterId:
       return err("delivery advert of another cluster: " & $cluster)
     return ok((caps.toCodecs(), shards))
-  return ok((newSeq[string](), newSeq[uint16]()))
+  return ok((newSeq[ProtoCodec](), newSeq[uint16]()))
 
 func withoutMixClaim*(data: seq[byte]): seq[byte] =
   ## The `/logos/delivery` payload `data` with the Mix capability cleared.

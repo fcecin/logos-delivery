@@ -101,8 +101,8 @@ type PeerManager* = ref object
   backoffFactor*: int
   maxFailedAttempts*: int
   storage*: PeerStorage
-  serviceSlots*: Table[string, RemotePeerInfo]
-  exclusivePeers*: Table[string, seq[RemotePeerInfo]]
+  serviceSlots*: Table[ProtoCodec, RemotePeerInfo]
+  exclusivePeers*: Table[ProtoCodec, seq[RemotePeerInfo]]
     ## Per protocol, the only peers selected for it besides its service slot.
   relayServiceRatio*: string
   maxRelayPeers*: int
@@ -156,7 +156,7 @@ proc addPeer*(
   ## Adds a peer to the peer store and ignores `remotePeerInfo.mixPubKey`.
   ## Mix keys enter only through `observeMixRecord` or `nodePool.add`.
 
-  if remotePeerInfo.peerId == pm.switch.peerInfo.peerId:
+  if remotePeerInfo.peerId == pm.switch.peerId:
     trace "skipping to manage our unmanageable self"
     return
 
@@ -233,7 +233,7 @@ proc loadFromStorage(pm: PeerManager) {.gcsafe.} =
   proc onData(remotePeerInfo: RemotePeerInfo) =
     let peerId = remotePeerInfo.peerId
 
-    if pm.switch.peerInfo.peerId == peerId:
+    if pm.switch.peerId == peerId:
       # Do not manage self
       return
 
@@ -272,7 +272,7 @@ proc loadFromStorage(pm: PeerManager) {.gcsafe.} =
 
   trace "recovered peers from storage", amount = amount
 
-proc candidatePeers*(pm: PeerManager, proto: string): seq[RemotePeerInfo] =
+proc candidatePeers*(pm: PeerManager, proto: ProtoCodec): seq[RemotePeerInfo] =
   ## Copies of the exclusive peers of `proto` when set, otherwise the peer
   ## store's peers that support it. Unordered and not filtered by shard.
   pm.exclusivePeers.withValue(proto, exclusive):
@@ -281,7 +281,7 @@ proc candidatePeers*(pm: PeerManager, proto: string): seq[RemotePeerInfo] =
 
 proc selectPeers*(
     pm: PeerManager,
-    proto: string,
+    proto: ProtoCodec,
     shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
     exclude: HashSet[PeerId] = default(HashSet[PeerId]),
     deprioritize: HashSet[PeerId] = default(HashSet[PeerId]),
@@ -322,14 +322,14 @@ proc selectPeers*(
       unconnected.add(peer)
   return connected & unconnected & deprioritizedConnected & deprioritizedUnconnected
 
-proc slotPeer*(pm: PeerManager, proto: string): Opt[RemotePeerInfo] =
+proc slotPeer*(pm: PeerManager, proto: ProtoCodec): Opt[RemotePeerInfo] =
   ## The peer in the service slot of `proto`, if any. Relay has no service slot.
   if proto != WakuRelayCodec:
     pm.serviceSlots.withValue(proto, serviceSlot):
       return Opt.some(serviceSlot[])
   return Opt.none(RemotePeerInfo)
 
-proc hasPeers*(pm: PeerManager, proto: string): bool =
+proc hasPeers*(pm: PeerManager, proto: ProtoCodec): bool =
   ## True when `selectPeer(proto)` finds a peer.
   if pm.slotPeer(proto).isSome():
     return true
@@ -339,7 +339,7 @@ proc hasPeers*(pm: PeerManager, proto: string): bool =
 
 proc selectPeer*(
     pm: PeerManager,
-    proto: string,
+    proto: ProtoCodec,
     shard: Opt[PubsubTopic] = Opt.none(PubsubTopic),
     exclude: HashSet[PeerId] = default(HashSet[PeerId]),
     deprioritize: HashSet[PeerId] = default(HashSet[PeerId]),
@@ -370,13 +370,15 @@ proc selectPeer*(
   trace "No peer found for protocol", protocol = proto
   return Opt.none(RemotePeerInfo)
 
-proc setExclusivePeers*(pm: PeerManager, proto: string, peers: seq[RemotePeerInfo]) =
+proc setExclusivePeers*(
+    pm: PeerManager, proto: ProtoCodec, peers: seq[RemotePeerInfo]
+) =
   ## Restricts peer selection for `proto` to `peers` and its service slot.
   ## Discovered peers are no longer selected for it, and the exclusive peers
   ## are selected regardless of the requested shard.
   pm.exclusivePeers[proto] = peers
 
-func isSelectable*(pm: PeerManager, peerId: PeerId, proto: string): bool =
+func isSelectable*(pm: PeerManager, peerId: PeerId, proto: ProtoCodec): bool =
   ## False for a peer outside the exclusive peers and service slot of `proto`.
   pm.exclusivePeers.withValue(proto, exclusive):
     pm.serviceSlots.withValue(proto, slot):
@@ -386,7 +388,9 @@ func isSelectable*(pm: PeerManager, peerId: PeerId, proto: string): bool =
   return true
 
 # Adds a peer to the service slots, which is a list of peers that are slotted for a given protocol
-proc addServicePeer*(pm: PeerManager, remotePeerInfo: RemotePeerInfo, proto: string) =
+proc addServicePeer*(
+    pm: PeerManager, remotePeerInfo: RemotePeerInfo, proto: ProtoCodec
+) =
   # Do not add relay peers
   if proto == WakuRelayCodec:
     debug "Can't add relay peer to service peers slots"
@@ -428,7 +432,7 @@ proc connectPeer*(
   var peerStore = pm.switch.peerStore
 
   # Do not attempt to dial self
-  if peerId == pm.switch.peerInfo.peerId:
+  if peerId == pm.switch.peerId:
     return false
 
   if not peerStore.peerExists(peerId):
@@ -544,11 +548,11 @@ proc dialPeer(
     pm: PeerManager,
     peerId: PeerID,
     addrs: seq[MultiAddress],
-    proto: string,
+    proto: ProtoCodec,
     dialTimeout = DefaultDialTimeout,
     source = "api",
 ): Future[Opt[Connection]] {.async.} =
-  if peerId == pm.switch.peerInfo.peerId:
+  if peerId == pm.switch.peerId:
     error "could not dial self"
     return Opt.none(Connection)
 
@@ -579,7 +583,7 @@ proc dialPeer(
 proc dialPeer*(
     pm: PeerManager,
     remotePeerInfo: RemotePeerInfo,
-    proto: string,
+    proto: ProtoCodec,
     dialTimeout = DefaultDialTimeout,
     source = "api",
 ): Future[Opt[Connection]] {.async.} =
@@ -600,7 +604,7 @@ proc dialPeer*(
 proc dialPeer*(
     pm: PeerManager,
     peerId: PeerID,
-    proto: string,
+    proto: ProtoCodec,
     dialTimeout = DefaultDialTimeout,
     source = "api",
 ): Future[Opt[Connection]] {.async.} =
@@ -635,7 +639,7 @@ proc canBeConnected*(pm: PeerManager, peerId: PeerId): bool =
   return now >= (lastFailed + backoff)
 
 proc connectedPeers*(
-    pm: PeerManager, protocol: string = ""
+    pm: PeerManager, protocol: ProtoCodec = UnsetProtoCodec
 ): (seq[PeerId], seq[PeerId]) =
   ## Returns the PeerIds of peers with an active socket connection.
   ## If a protocol is specified, it returns peers that currently have one
@@ -647,7 +651,7 @@ proc connectedPeers*(
   for peerId, muxers in pm.switch.connManager.getConnections():
     for peerConn in muxers:
       let streams = peerConn.getStreams()
-      if protocol.len == 0 or streams.anyIt(it.protocol == protocol):
+      if not protocol.isSet() or streams.anyIt(it.protocol == protocol):
         if peerConn.connection.transportDir == Direction.In:
           inPeers.add(peerId)
         elif peerConn.connection.transportDir == Direction.Out:
@@ -669,7 +673,7 @@ proc evictPeer*(pm: PeerManager, peerId: PeerId) {.async.} =
     return
   await pm.switch.disconnect(peerId)
 
-proc capablePeers*(pm: PeerManager, protocol: string): (seq[PeerId], seq[PeerId]) =
+proc capablePeers*(pm: PeerManager, protocol: ProtoCodec): (seq[PeerId], seq[PeerId]) =
   ## Returns the PeerIds of peers with an active socket connection.
   ## If a protocol is specified, it returns peers that have identified
   ## themselves as supporting the protocol.
@@ -692,7 +696,7 @@ func uniquePeersCount(inOut: (seq[PeerId], seq[PeerId])): int =
   let (inPeers, outPeers) = inOut
   return (inPeers & outPeers).toHashSet().len
 
-proc getSelectablePeersCount*(pm: PeerManager, protocol: string): int =
+proc getSelectablePeersCount*(pm: PeerManager, protocol: ProtoCodec): int =
   ## Like `getCapablePeersCount`, counting only the peers `selectPeer` may pick.
   let (inPeers, outPeers) = pm.capablePeers(protocol)
   return (
@@ -700,17 +704,19 @@ proc getSelectablePeersCount*(pm: PeerManager, protocol: string): int =
     outPeers.filterIt(pm.isSelectable(it, protocol)),
   ).uniquePeersCount()
 
-proc getConnectedPeersCount*(pm: PeerManager, protocol: string): int =
+proc getConnectedPeersCount*(pm: PeerManager, protocol: ProtoCodec): int =
   ## Returns the total number of unique connected peers (inbound + outbound)
   ## with active streams for a specific protocol.
   return pm.connectedPeers(protocol).uniquePeersCount()
 
-proc getCapablePeersCount*(pm: PeerManager, protocol: string): int =
+proc getCapablePeersCount*(pm: PeerManager, protocol: ProtoCodec): int =
   ## Returns the total number of unique connected peers (inbound + outbound)
   ## who have identified themselves as supporting the given protocol.
   return pm.capablePeers(protocol).uniquePeersCount()
 
-proc getPeersForShard*(pm: PeerManager, protocolId: string, shard: PubsubTopic): int =
+proc getPeersForShard*(
+    pm: PeerManager, protocolId: ProtoCodec, shard: PubsubTopic
+): int =
   let (inPeers, outPeers) = pm.connectedPeers(protocolId)
   let connectedProtocolPeers = inPeers & outPeers
   if connectedProtocolPeers.len == 0:
@@ -742,7 +748,7 @@ proc isGoWaku*(pm: PeerManager, peerId: PeerId): bool =
   return pm.switch.peerStore[AgentBook][peerId].toLowerAscii().contains("go-waku")
 
 proc getStreamByPeerIdAndProtocol*(
-    pm: PeerManager, peerId: PeerId, protocol: string
+    pm: PeerManager, peerId: PeerId, protocol: ProtoCodec
 ): Future[Result[Connection, string]] {.async.} =
   ## Establishes a new stream to the given peer and protocol or returns the existing stream, if any.
   ## Notice that the "Connection" type represents a stream within a transport connection
@@ -816,7 +822,9 @@ proc connectToRelayPeers*(pm: PeerManager) {.async.} =
     numPendingConnReqs -= numPeersToConnect
 
 proc reconnectPeers*(
-    pm: PeerManager, proto: string, backoffTime: chronos.Duration = chronos.seconds(0)
+    pm: PeerManager,
+    proto: ProtoCodec,
+    backoffTime: chronos.Duration = chronos.seconds(0),
 ) {.async.} =
   ## Reconnect to peers registered for this protocol. This will update connectedness.
   ## Especially useful to resume connections from persistent storage after a restart.
@@ -846,7 +854,7 @@ proc reconnectPeers*(
   # the rest.
   await allFutures(peersToReconnect.mapIt(pm.connectToNodes(@[it])))
 
-proc getNumStreams*(pm: PeerManager, protocol: string): (int, int) =
+proc getNumStreams*(pm: PeerManager, protocol: ProtoCodec): (int, int) =
   var
     numStreamsIn = 0
     numStreamsOut = 0
@@ -1185,7 +1193,7 @@ proc addCandidate(plan: var OutboundRelayPlan, peerId: PeerId, shardIndices: seq
 proc isDialable(pm: PeerManager, peerId: PeerId): bool =
   ## Whether the peer is another node, not connected, out of backoff and with an address.
   return
-    peerId != pm.switch.peerInfo.peerId and not pm.switch.isConnected(peerId) and
+    peerId != pm.switch.peerId and not pm.switch.isConnected(peerId) and
     pm.canBeConnected(peerId) and pm.switch.peerStore.hasDialableAddress(peerId)
 
 proc collectOutboundCandidates(
@@ -1501,17 +1509,17 @@ proc prunePeerStoreLoop(pm: PeerManager) {.async.} =
       debug "pruned stale ENRs", count = prunedEnrs
     await sleepAsync(PrunePeerStoreInterval)
 
-proc hasStreamOtherThan*(pm: PeerManager, peerId: PeerId, protocol: string): bool =
+proc hasStreamOtherThan*(pm: PeerManager, peerId: PeerId, protocol: ProtoCodec): bool =
   ## Returns whether the peer holds an open stream of a protocol other than
   ## `protocol` and libp2p's base protocols.
   for muxer in pm.switch.connManager.getConnections().getOrDefault(peerId):
     for stream in muxer.getStreams():
-      if stream.protocol.len > 0 and stream.protocol != protocol and
+      if stream.protocol.isSet() and stream.protocol != protocol and
           stream.protocol notin BaseLibp2pProtocols and not stream.isClosed:
         return true
   return false
 
-proc isEvictable(pm: PeerManager, peerId: PeerId, protocol: string): bool =
+proc isEvictable(pm: PeerManager, peerId: PeerId, protocol: ProtoCodec): bool =
   ## Returns whether pruning the peers of `protocol` may evict the peer: it joined
   ## more than `evictionGrace` ago and holds no stream of another protocol.
   let joined = pm.connectedSince(peerId).valueOr:
@@ -1521,10 +1529,10 @@ proc isEvictable(pm: PeerManager, peerId: PeerId, protocol: string): bool =
     Moment.now() - joined >= pm.evictionGrace and
     not pm.hasStreamOtherThan(peerId, protocol)
 
-proc mounts(pm: PeerManager, protocol: string): bool =
+proc mounts(pm: PeerManager, protocol: ProtoCodec): bool =
   pm.switch.ms.handlers.anyIt(protocol in it.protos)
 
-proc pruneIdleConns*(pm: PeerManager, protocol: string) {.async.} =
+proc pruneIdleConns*(pm: PeerManager, protocol: ProtoCodec) {.async.} =
   ## Closes the connection to each peer that supports `protocol`, joined more than
   ## `idleConnTimeout` ago and holds no stream, neither of `protocol` nor of another
   ## protocol.
@@ -1638,7 +1646,7 @@ proc startStaticPeersRedial*(pm: PeerManager, peers: seq[string]) =
   for peer in peers:
     let info = parsePeerInfo(peer).valueOr:
       continue
-    if info.peerId == pm.switch.peerInfo.peerId:
+    if info.peerId == pm.switch.peerId:
       continue
     parsed.add(info)
     pm.protect(info.peerId, StaticProtectionTag)
@@ -1749,7 +1757,7 @@ proc new*(
   # called every time the peerstore is updated
   peerStore[AddressBook].addHandler(peerStoreChanged)
 
-  pm.serviceSlots = initTable[string, RemotePeerInfo]()
+  pm.serviceSlots = initTable[ProtoCodec, RemotePeerInfo]()
   pm.ipTable = initTable[string, seq[PeerId]]()
   pm.activeStoreRequests = initTable[PeerId, int]()
   pm.joinedAt = initTable[PeerId, Moment]()

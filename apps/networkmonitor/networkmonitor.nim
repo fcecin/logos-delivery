@@ -226,7 +226,7 @@ proc setConnectedPeersMetrics(
     # after connection, get supported protocols
     let lp2pPeerStore = node.switch.peerStore
     let nodeProtocols = lp2pPeerStore[ProtoBook][peerId]
-    customPeerInfo.supportedProtocols = nodeProtocols
+    customPeerInfo.supportedProtocols = nodeProtocols.mapIt($it)
     customPeerInfo.lastTimeConnected = currentTime
 
     # after connection, get user-agent
@@ -247,7 +247,7 @@ proc updateMetrics(allPeersRef: CustomPeersTableRef) {.gcsafe.} =
   for peerInfo in allPeersRef.values:
     if peerInfo.connError == "":
       for protocol in peerInfo.supportedProtocols:
-        let label = codecLabel(protocol)
+        let label = codecLabel(ProtoCodec(protocol))
         allProtocols[label] = allProtocols.mgetOrPut(label, 0) + 1
 
       # store available user-agents in the network
@@ -271,7 +271,7 @@ proc updateMetrics(allPeersRef: CustomPeersTableRef) {.gcsafe.} =
   for protocol in allProtocols.keys():
     let countOfProtocols = allProtocols.mgetOrPut(protocol, 0)
     logos_delivery_networkmonitor_peer_type_as_per_protocol.set(
-      int64(countOfProtocols), labelValues = [codecLabel(protocol)]
+      int64(countOfProtocols), labelValues = [codecLabel(ProtoCodec(protocol))]
     )
     info "supported protocols in the network",
       protocol = protocol, count = countOfProtocols

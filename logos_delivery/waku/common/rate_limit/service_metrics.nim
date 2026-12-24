@@ -1,6 +1,6 @@
 {.push raises: [].}
 
-import results, metrics, setting
+import results, metrics, libp2p/protocodec, setting
 import ../../waku_core/metric_labels
 
 export metrics
@@ -14,7 +14,7 @@ declarePublicCounter logos_delivery_service_requests,
 declarePublicCounter logos_delivery_service_network_bytes,
   "total incoming traffic of specific waku services", labels = ["service", "direction"]
 
-proc setServiceLimitMetric*(service: string, limit: Opt[RateLimitSetting]) =
+proc setServiceLimitMetric*(service: ProtoCodec, limit: Opt[RateLimitSetting]) =
   if limit.isSome() and not limit.get().isUnlimited():
     logos_delivery_service_requests_limit.set(
       limit.get().calculateLimitPerSecond(), labelValues = [codecLabel(service)]

@@ -5,6 +5,7 @@ import
 import mix_rln_spam_protection/module_api
 import brokers/broker_context
 import libp2p_mix/[curve25519, mix_metrics, pool], libp2p/[peerid, multiaddress]
+from libp2p_mix/mix_protocol import nodePool
 
 import
   logos_delivery/waku/[

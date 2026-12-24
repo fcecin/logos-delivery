@@ -45,7 +45,8 @@ proc dialPeer*(
   try:
     let remotePeerInfo = parsePeerAddrList(peerAddr).valueOr:
       return err($error)
-    let conn = await self.node.peerManager.dialPeer(remotePeerInfo, protocol)
+    let conn =
+      await self.node.peerManager.dialPeer(remotePeerInfo, ProtoCodec(protocol))
     if conn.isNone():
       return err("failed dialing peer")
     return ok(true)
@@ -58,7 +59,7 @@ proc dialPeerById*(
   try:
     let pId = PeerId.init(peerId).valueOr:
       return err($error)
-    let conn = await self.node.peerManager.dialPeer(pId, protocol)
+    let conn = await self.node.peerManager.dialPeer(pId, ProtoCodec(protocol))
     if conn.isNone():
       return err("failed dialing peer")
     return ok(true)
@@ -82,7 +83,7 @@ proc connectedPeersInfo*(
         infos.add(
           PeerConnInfo(
             peerId: $peer.peerId,
-            protocols: peer.protocols,
+            protocols: peer.protocols.mapIt($it),
             addresses: peer.addrs.mapIt($it),
           )
         )
@@ -108,7 +109,7 @@ proc peerIdsByProtocol*(
   try:
     return ok(
       self.node.peerManager.switch.peerStore
-        .getPeersByProtocol(protocol)
+        .getPeersByProtocol(ProtoCodec(protocol))
         .filterIt(it.connectedness == Connected)
         .mapIt($it.peerId)
     )

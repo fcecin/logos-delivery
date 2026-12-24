@@ -30,9 +30,9 @@ RequestBroker(sync):
   proc GetNodePeerManager(): Result[PeerManager, string]
 
 RequestBroker(sync):
-  # The switch's own PeerInfo: peer id, announced addresses, private key.
+  # The switch's own LocalPeerInfo: peer id, announced addresses, private key.
   # (The external discovery backend signs this node's records with it.)
-  proc GetNodePeerInfo(): Result[PeerInfo, string]
+  proc GetNodePeerInfo(): Result[LocalPeerInfo, string]
 
 RequestBroker(sync):
   # The node's current ENR (final after setupNode; refreshed on updateEnr).

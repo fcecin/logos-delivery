@@ -233,7 +233,7 @@ suite "Waku Filter - End to End":
   xasyncTest "Filter Client Node can receive messages after subscribing and restarting, via Filter":
     ## connect both switches
     await client.switch.connect(
-      server.switch.peerInfo.peerId, server.switch.peerInfo.listenAddrs
+      server.switch.peerInfo.peerId, server.switch.addressManager.boundAddrs
     )
 
     # Given a valid filter subscription
@@ -258,7 +258,7 @@ suite "Waku Filter - End to End":
 
     ## connect both switches
     await client.switch.connect(
-      server.switch.peerInfo.peerId, server.switch.peerInfo.listenAddrs
+      server.switch.peerInfo.peerId, server.switch.addressManager.boundAddrs
     )
 
     # Given a valid filter subscription
@@ -334,7 +334,7 @@ suite "Waku Filter - End to End":
       )
 
     ## connect both switches
-    await client.switch.connect(serverPeerId, server.switch.peerInfo.listenAddrs)
+    await client.switch.connect(serverPeerId, server.switch.addressManager.boundAddrs)
 
     # When
     let response1 = await wakuFilter.handleSubscribeRequest(clientPeerId, pingRequest)
@@ -378,7 +378,7 @@ suite "Waku Filter - End to End":
       )
 
     ## connect both switches
-    await client.switch.connect(serverPeerId, server.switch.peerInfo.listenAddrs)
+    await client.switch.connect(serverPeerId, server.switch.addressManager.boundAddrs)
 
     # When
     let response =
@@ -420,7 +420,7 @@ suite "Waku Filter - End to End":
         createRequest(filterSubscribeType = FilterSubscribeType.UNSUBSCRIBE_ALL)
 
     ## connect both switches
-    await client.switch.connect(serverPeerId, server.switch.peerInfo.listenAddrs)
+    await client.switch.connect(serverPeerId, server.switch.addressManager.boundAddrs)
 
     # When
     let response =
@@ -479,7 +479,7 @@ suite "Waku Filter - End to End":
       )
 
     ## connect both switches
-    await client.switch.connect(serverPeerId, server.switch.peerInfo.listenAddrs)
+    await client.switch.connect(serverPeerId, server.switch.addressManager.boundAddrs)
 
     # When
     let response1 =
@@ -552,7 +552,7 @@ suite "Waku Filter - End to End":
       peerManager = server.peerManager
 
     ## connect both switches
-    await client.switch.connect(serverPeerId, server.switch.peerInfo.listenAddrs)
+    await client.switch.connect(serverPeerId, server.switch.addressManager.boundAddrs)
 
     ## Incomplete filter criteria
 
@@ -653,7 +653,8 @@ suite "Waku Filter - End to End":
       info "establish connection", peerId = peers[index].peerInfo.peerId
 
       await server.switch.connect(
-        peers[index].switch.peerInfo.peerId, peers[index].switch.peerInfo.listenAddrs
+        peers[index].switch.peerInfo.peerId,
+        peers[index].switch.addressManager.boundAddrs,
       )
 
       info "adding subscription"
@@ -696,7 +697,7 @@ suite "Waku Filter - End to End":
       serverPeerId = server.switch.peerInfo.peerId
 
     ## connect both switches
-    await client.switch.connect(serverPeerId, server.switch.peerInfo.listenAddrs)
+    await client.switch.connect(serverPeerId, server.switch.addressManager.boundAddrs)
 
     ## Incomplete filter criteria
 
@@ -804,9 +805,15 @@ suite "Waku Filter - End to End":
         )
 
       ## connect both switches
-      await client1.switch.connect(serverPeerId, server.switch.peerInfo.listenAddrs)
-      await client2.switch.connect(serverPeerId, server.switch.peerInfo.listenAddrs)
-      await client3.switch.connect(serverPeerId, server.switch.peerInfo.listenAddrs)
+      await client1.switch.connect(
+        serverPeerId, server.switch.addressManager.boundAddrs
+      )
+      await client2.switch.connect(
+        serverPeerId, server.switch.addressManager.boundAddrs
+      )
+      await client3.switch.connect(
+        serverPeerId, server.switch.addressManager.boundAddrs
+      )
 
       await client1.start()
       await client2.start()

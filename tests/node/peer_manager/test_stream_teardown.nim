@@ -12,7 +12,7 @@ import
   logos_delivery/waku/node/peer_manager,
   ../../testlib/[common, futures, quic_streams, testasync]
 
-const TestCodec = "/test/stream-teardown/1.0.0"
+const TestCodec = ProtoCodec("/test/stream-teardown/1.0.0")
 
 type
   Muxing {.pure.} = enum
@@ -66,7 +66,7 @@ proc startExchange(
     muxing: Muxing, afterReply: LPProtoHandler
 ): Future[Exchange] {.async.} =
   ## Sends one byte to a server that echoes it and then calls `afterReply`.
-  proc serve(stream: Stream, proto: string) {.async: (raises: [CancelledError]).} =
+  proc serve(stream: Stream, proto: ProtoCodec) {.async: (raises: [CancelledError]).} =
     var buf: array[1, byte]
     try:
       await stream.readExactly(addr buf[0], buf.len)
@@ -100,7 +100,7 @@ proc startExchange(
 
 proc doLate(act: LateAct, release: AsyncEvent): LPProtoHandler =
   ## Only `EndAfterEof` and `SendMore` act before `release` fires.
-  proc handle(stream: Stream, proto: string) {.async: (raises: [CancelledError]).} =
+  proc handle(stream: Stream, proto: ProtoCodec) {.async: (raises: [CancelledError]).} =
     var buf: array[1, byte]
     try:
       if act == LateAct.EndAfterEof:
@@ -168,7 +168,9 @@ procSuite "Stream teardown":
     let
       release = newAsyncEvent()
       received = newFuture[seq[byte]]("received")
-    proc readLate(stream: Stream, proto: string) {.async: (raises: [CancelledError]).} =
+    proc readLate(
+        stream: Stream, proto: ProtoCodec
+    ) {.async: (raises: [CancelledError]).} =
       await release.wait()
       try:
         discard await stream.readLp(1)

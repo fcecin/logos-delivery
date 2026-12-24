@@ -22,8 +22,8 @@ suite "Waku Core - Metric labels":
     check:
       agentLabel("nwaku/v0.36.0-abc") == "nwaku"
       agentLabel("my-own-client/1.0") == OtherLabel
-      codecLabel(WakuStoreCodec) == WakuStoreCodec
-      codecLabel("/vac/waku/made-up/1.0.0") == OtherLabel
+      codecLabel(WakuStoreCodec) == $WakuStoreCodec
+      codecLabel(ProtoCodec("/vac/waku/made-up/1.0.0")) == OtherLabel
 
   test "enums, dial sources and clusters map to a known set":
     type Color = enum
