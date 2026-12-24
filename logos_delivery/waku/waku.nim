@@ -10,7 +10,6 @@ import
   libp2p/protocols/pubsub/gossipsub,
   libp2p/protocols/ping,
   libp2p/services/autorelayservice,
-  libp2p/services/hpservice,
   libp2p/[peerid, switch, wire],
   eth/p2p/discoveryv5/enr,
   eth/p2p/discoveryv5/node as discv5_node,
@@ -34,6 +33,7 @@ import
     node/peer_manager,
     node/circuit_relay_client,
     node/circuit_relay_hop,
+    node/reachability_service,
     node/health_monitor,
     node/enr_addresses,
     net/net_config,
@@ -101,6 +101,7 @@ type Waku* = ref object ## Implements `KernelApi` (ops in `waku/api/*`).
 
   node*: WakuNode
   circuitRelayHop: CircuitRelayHopService
+  reachabilityService: ReachabilityService
   authorizedStopPeers: HashSet[PeerId]
     ## The relays that can open a STOP stream to this node.
 
@@ -129,11 +130,12 @@ proc setupSwitchServices(waku: Waku, relayClient: CircuitRelayClient) =
     info "circuit relay reservation change", addrs = $addresses
     waku.authorizedStopPeers = node.switch.connectedHopRelays(addresses).toHashSet()
 
+  let hasExternalAddress =
+    transport.forceReachability != Opt.some(ForceReachability.Private) and
+    transport.hasConfiguredExternalAddress()
   let hopService =
     if waku.conf.circuitRelayHopEnabled():
-      CircuitRelayHopService.new(
-        transport.circuitRelayHop, transport.hasConfiguredExternalAddress()
-      )
+      CircuitRelayHopService.new(transport.circuitRelayHop, hasExternalAddress)
     else:
       nil
   waku.circuitRelayHop = hopService
@@ -148,32 +150,33 @@ proc setupSwitchServices(waku: Waku, relayClient: CircuitRelayClient) =
     node.setNodeReachability(reachability)
     if not hopService.isNil():
       hopService.onReachabilityChanged(reachability)
-    if reachability == NetworkReachability.Reachable:
-      # AutoRelay stops now, and its stop does not call `onReservation`.
-      waku.authorizedStopPeers.clear()
 
-  let dualAutonat = DualAutonatService.new(rng)
-  discard dualAutonat.reachabilityObservers.add(
-    proc(
-        reachability: NetworkReachability,
-        confidence: Opt[float],
-        dialBackAddr: Opt[MultiAddress],
-    ) {.async: (raises: [CancelledError]).} =
-      onReachability(reachability)
-  )
-  let newService =
+  let autoRelayService =
     if transport.circuitRelayClient:
       ## The node assumes it is behind NAT.
       ## It requests circuit-relay reservations to stay reachable.
-      let autoRelayService =
-        AutoRelayService.new(MaxNumRelayServers, relayClient, onReservation, rng)
-      Service(HPService.new(dualAutonat.autonatService, autoRelayService))
+      AutoRelayService.new(MaxNumRelayServers, relayClient, onReservation, rng)
     else:
-      Service(dualAutonat)
+      nil
+  let onAutoRelayStopped =
+    if not autoRelayService.isNil():
+      proc() {.gcsafe, raises: [].} =
+        # The stop of AutoRelay does not call `onReservation`.
+        waku.authorizedStopPeers.clear()
+    else:
+      nil
+  waku.reachabilityService = ReachabilityService.new(
+    DualAutonatService.new(rng),
+    autoRelayService,
+    hasExternalAddress = hasExternalAddress,
+    forceReachability = transport.forceReachability,
+    onReachability = onReachability,
+    onAutoRelayStopped = onAutoRelayStopped,
+  )
 
   # Switch.start configures and starts every service that is in this list, so
   # the services must be added before the node starts.
-  node.switch.services.add(newService)
+  node.switch.services.add(Service(waku.reachabilityService))
   if not hopService.isNil():
     node.switch.services.add(Service(hopService))
 
