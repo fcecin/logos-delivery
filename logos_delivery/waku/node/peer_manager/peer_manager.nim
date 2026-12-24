@@ -13,6 +13,7 @@ from libp2p/protocols/connectivity/autonat/types import AutonatCodec
 from libp2p/protocols/connectivity/autonatv2/types import
   AutonatV2DialRequestCodec, AutonatV2DialBackCodec
 from libp2p/protocols/connectivity/dcutr/core import DcutrCodec
+from libp2p/protocols/connectivity/relay/relay import isRelayed
 from libp2p/protocols/connectivity/relay/utils import
   RelayV1Codec, RelayV2HopCodec, RelayV2StopCodec
 
@@ -924,6 +925,11 @@ proc probeConn(
     await stream.close()
   discard await pm.switch.peerStore.identify.identify(stream, stream.peerId)
 
+proc carriesStoreRequest(pm: PeerManager, peerId: PeerId, muxer: Muxer): bool =
+  ## A Store answer can fill a circuit for longer than `connProbeTimeout`.
+  ## The Identify answer waits behind it, so a probe cannot show a dead connection.
+  return muxer.connection.isRelayed() and pm.hasActiveStoreRequest(peerId)
+
 proc closeDeadConns(
     pm: PeerManager, peerId: PeerId
 ) {.async: (raises: [CancelledError]).} =
@@ -933,11 +939,15 @@ proc closeDeadConns(
   let conns = pm.connsNewestFirst(peerId)
   for i in 1 ..< conns.len:
     let muxer = conns[i]
+    if pm.carriesStoreRequest(peerId, muxer):
+      continue
     let probe = pm.probeConn(muxer)
     if await probe.join().withTimeout(pm.connProbeTimeout):
       continue
     # The newer connection can be gone, because an AutoNAT dial-back is short.
-    if pm.connsNewestFirst(peerId).find(muxer) > 0:
+    # A Store request can start during the probe.
+    if pm.connsNewestFirst(peerId).find(muxer) > 0 and
+        not pm.carriesStoreRequest(peerId, muxer):
       debug "Closing an older connection that does not answer",
         peerId = shortLog(peerId)
       # A full socket buffer also delays the end of the probe, so the close is first.

@@ -1,6 +1,6 @@
 {.push raises: [].}
 
-## Applies the AutoNAT result to a node: its roles and AutoRelay.
+## Applies the AutoNAT result to a node: its roles, its transports and AutoRelay.
 
 import
   chronos,
@@ -23,6 +23,7 @@ type
     autonatService: DualAutonatService
     autoRelayService: AutoRelayService
     hasExternalAddress: bool
+    dcutrEnabled: bool
     forceReachability: Opt[ForceReachability]
     onReachability: OnReachabilityCallback
     onAutoRelayStopped: OnAutoRelayStoppedCallback
@@ -38,6 +39,7 @@ proc new*(
     autonatService: DualAutonatService,
     autoRelayService: AutoRelayService = nil,
     hasExternalAddress = false,
+    dcutrEnabled = false,
     forceReachability = Opt.none(ForceReachability),
     onReachability: OnReachabilityCallback = nil,
     onAutoRelayStopped: OnAutoRelayStoppedCallback = nil,
@@ -46,6 +48,7 @@ proc new*(
     autonatService: autonatService,
     autoRelayService: autoRelayService,
     hasExternalAddress: hasExternalAddress,
+    dcutrEnabled: dcutrEnabled,
     forceReachability: forceReachability,
     onReachability: onReachability,
     onAutoRelayStopped: onAutoRelayStopped,
@@ -54,6 +57,16 @@ proc new*(
 proc notifyReachability(self: ReachabilityService, reachability: NetworkReachability) =
   if not self.onReachability.isNil():
     self.onReachability(reachability)
+
+proc setTransportReachability(
+    self: ReachabilityService, switch: Switch, reachability: NetworkReachability
+) =
+  ## A `NotReachable` TCP transport dials from its listen port, as a hole punch needs.
+  ## Without DCUtR, the transports keep `Unknown` and dial from a free port.
+  if not self.dcutrEnabled:
+    return
+  for transport in switch.transports:
+    transport.networkReachability = reachability
 
 proc startAutoRelay(
     self: ReachabilityService, switch: Switch
@@ -86,9 +99,12 @@ proc syncReachability(
     if isPublic or self.hasExternalAddress:
       # AutoRelay stops first, so that the callback sees no relay address.
       await self.stopAutoRelay(switch)
+      if isPublic:
+        self.setTransportReachability(switch, target)
       self.notifyReachability(target)
     else:
       # The callback runs first, so that it sees the change before a reservation.
+      self.setTransportReachability(switch, target)
       self.notifyReachability(target)
       await self.startAutoRelay(switch)
 
@@ -168,3 +184,4 @@ method stop*(
   self.externalUnreachableReported = false
 
   await noCancel self.stopAutoRelay(switch)
+  self.setTransportReachability(switch, NetworkReachability.Unknown)
