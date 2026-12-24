@@ -24,7 +24,7 @@ import
   logos_delivery/waku/[
     common/databases/db_sqlite,
     net/net_config,
-    node/delivery_dialer,
+    node/delivery_dialer {.all.},
     node/peer_manager/peer_manager,
     node/peer_manager/peer_store/waku_peer_storage,
     waku_node,
@@ -236,6 +236,48 @@ procSuite "Peer Manager":
       "/quic-v1" notin $obsAddr.get()
 
     await allFutures(dialer.stop(), server.stop())
+
+  test "a name that starts with quic-v1 is no quic address":
+    let
+      named = MultiAddress.init("/dns4/quic-v1.example.com/tcp/4001").tryGet()
+      tcp = MultiAddress.init("/ip4/1.2.3.4/tcp/4001").tryGet()
+      quic = MultiAddress.init("/ip4/1.2.3.4/udp/4001/quic-v1").tryGet()
+    # Only one quic address stays, so the name must not take its place.
+    check sortQuicFirst(@[named, tcp, quic]) == @[quic, named, tcp]
+
+  test "a dial keeps one quic address of the peer and one quic route over each relay":
+    proc multiaddr(text: string): MultiAddress =
+      return MultiAddress.init(text).tryGet()
+
+    proc quicRoute(relay: PeerId, port: int): MultiAddress =
+      return multiaddr(
+        "/ip4/5.6.7.8/udp/" & $port & "/quic-v1/p2p/" & $relay & "/p2p-circuit"
+      )
+
+    let
+      quic = multiaddr("/ip4/1.2.3.4/udp/4001/quic-v1")
+      secondQuic = multiaddr("/ip4/1.2.3.4/udp/4002/quic-v1")
+      tcp = multiaddr("/ip4/1.2.3.4/tcp/4001")
+      (relay, otherRelay) =
+        (PeerId.random(rng()).tryGet(), PeerId.random(rng()).tryGet())
+      (route, secondRoute) = (relay.quicRoute(4001), relay.quicRoute(4002))
+      otherRoute = otherRelay.quicRoute(4001)
+      destination = "/p2p/" & $PeerId.random(rng()).tryGet()
+
+    proc toDestination(addrs: seq[MultiAddress]): seq[MultiAddress] =
+      return addrs.mapIt(multiaddr($it & destination))
+
+    # The route can be the only address that works, so it must stay.
+    check sortQuicFirst(@[quic, tcp, route]) == @[quic, tcp, route]
+
+    let known = @[tcp, quic, route, secondQuic, secondRoute, otherRoute]
+    let sorted = @[quic, tcp, route, otherRoute]
+    check:
+      sortQuicFirst(known) == sorted
+      sortQuicFirst(known.toDestination()) == sorted.toDestination()
+      # Without an address to fall back to, each quic address stays.
+      sortQuicFirst(@[quic, secondQuic, route]) == @[quic, secondQuic, route]
+      sortQuicFirst(@[tcp]) == @[tcp]
 
   asyncTest "quic dialer connects to a tcp-only peer":
     let dialer = newTestWakuNode(generateSecp256k1Key())
@@ -3215,7 +3257,8 @@ suite "Peer Manager - relay limit":
     await node.peerManager.manageRelayPeers()
     checkUntilTimeout:
       node.peerManager.connectedPeers(WakuRelayCodec)[1].len == 1
-    check @[noAddrCand, healthyCand].countIt(
+    # `initialOut` also left, so each of these three peers can take the free slot.
+    check @[noAddrCand, healthyCand, initialOut].countIt(
       node.switch.isConnected(it.peerInfo.peerId)
     ) == 1
 

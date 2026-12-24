@@ -2,13 +2,14 @@
 {.push raises: [].}
 
 import
-  std/net,
+  std/[net, sequtils],
   results,
   chronos,
   chronos/transports/osnet,
   chronicles,
   eth/common/keys,
   libp2p/crypto/crypto,
+  libp2p/protocols/identify,
   libp2p/protocols/pubsub/gossipsub,
   libp2p/protocols/rendezvous,
   libp2p/protocols/connectivity/relay/relay,
@@ -18,8 +19,8 @@ import
   libp2p/transports/[transport, tcptransport, wstransport]
 import ./delivery_dialer
 
-# override nim-libp2p default value (which is also 1)
-const MaxConnectionsPerPeer* = 1
+# Match nim-libp2p DefaultMaxConnectionsPerPeer for direct upgrades and dial-backs.
+const MaxConnectionsPerPeer* = 2
 
 const MaxConnections* = 50
 
@@ -136,6 +137,7 @@ proc newWakuSwitch*(
     .withCircuitRelay(circuitRelay)
     .withAutonat()
     .withAutonatV2Server()
+    .withIdentifyPusher()
     .withWildcardResolver(false)
 
   # UPnP and NAT-PMP port mapping via libp2p's NATService.
