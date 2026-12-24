@@ -33,6 +33,7 @@ import
     common/callbacks,
     common/utils/parse_size_units,
     node/delivery_dialer,
+    net/net_config,
     node/health_monitor/online_monitor,
     node/waku_switch,
   ],
@@ -196,6 +197,15 @@ proc addPeer*(
     remotePeerInfo.connectedness = NotConnected
 
     pm.storage.insertOrReplace(remotePeerInfo)
+
+const CircuitRelayProtectionTag* = "circuit-relay"
+  ## The tag of a relay that this node has a reservation on.
+  ## A prune closes the connection of such a relay only for the IP colocation limit.
+
+proc isCircuitRelayProtected(pm: PeerManager, peerId: PeerId): bool {.gcsafe.} =
+  pm.protectedPeers.withValue(peerId, tags):
+    return CircuitRelayProtectionTag in tags[]
+  return false
 
 proc protect*(pm: PeerManager, peerId: PeerId, tag: string) {.gcsafe.} =
   ## Keeps `peerId` through the disconnected passes of `prunePeerStore` under `tag`.
@@ -801,6 +811,14 @@ proc getStreamByPeerIdAndProtocol*(
 
   return ok(streamRes.get())
 
+proc connectDirectly(pm: PeerManager, peers: seq[RemotePeerInfo]) {.async.} =
+  ## Dials only the direct addresses of `peers`.
+  ## GossipSub quickly uses all the data of a circuit, so it would dial again and again.
+  for peer in peers:
+    # A peer behind NAT can also have a private address, which Identify gives.
+    peer.addrs.keepItIf(it.isDirectAddress())
+  await pm.connectToNodes(peers)
+
 proc connectToRelayPeers*(pm: PeerManager) {.async.} =
   # only attempt if current node is online
   if not pm.online:
@@ -813,7 +831,9 @@ proc connectToRelayPeers*(pm: PeerManager) {.async.} =
   # Read before pruning, so that the list holds no peer that this call evicts
   let notConnectedPeers = pm.switch.peerStore.getDisconnectedPeers()
 
-  var outsideBackoffPeers = notConnectedPeers.filterIt(pm.canBeConnected(it.peerId))
+  var outsideBackoffPeers = notConnectedPeers.filterIt(
+    pm.canBeConnected(it.peerId) and pm.switch.peerStore.hasDirectAddress(it.peerId)
+  )
 
   let evicted = await pm.pruneInRelayConns(inRelayPeers.len - pm.inRelayPeersTarget)
 
@@ -832,7 +852,7 @@ proc connectToRelayPeers*(pm: PeerManager) {.async.} =
 
   while numPendingConnReqs > 0 and outRelayPeers.len < pm.outRelayPeersTarget:
     let numPeersToConnect = min(numPendingConnReqs, MaxParallelDials)
-    await pm.connectToNodes(outsideBackoffPeers[index ..< (index + numPeersToConnect)])
+    await pm.connectDirectly(outsideBackoffPeers[index ..< (index + numPeersToConnect)])
 
     (inRelayPeers, outRelayPeers) = pm.connectedPeers(WakuRelayCodec)
 
@@ -846,6 +866,7 @@ proc reconnectPeers*(
 ) {.async.} =
   ## Reconnect to peers registered for this protocol. This will update connectedness.
   ## Especially useful to resume connections from persistent storage after a restart.
+  ## A relay peer gets no dial over a relay route, as in `connectToRelayPeers`.
 
   debug "Reconnecting peers", proto = proto
 
@@ -853,9 +874,11 @@ proc reconnectPeers*(
   # discovered peers must not be delayed by the reconnect backoff: they are
   # connected right away by the relay connectivity loop. Rediscovered peers get
   # their origin overridden by addPeer, so they naturally drop out of this set.
-  let peersToReconnect = pm.switch.peerStore.getPeersByProtocol(proto).filterIt(
+  var peersToReconnect = pm.switch.peerStore.getPeersByProtocol(proto).filterIt(
       it.origin == Cache and it.connectedness != CannotConnect
     )
+  if proto == WakuRelayCodec:
+    peersToReconnect.keepItIf(pm.switch.peerStore.hasDirectAddress(it.peerId))
 
   if peersToReconnect.len == 0:
     return
@@ -870,7 +893,10 @@ proc reconnectPeers*(
 
   # Dial all reconnectable peers in parallel; a single slow dial must not delay
   # the rest.
-  await allFutures(peersToReconnect.mapIt(pm.connectToNodes(@[it])))
+  if proto == WakuRelayCodec:
+    await allFutures(peersToReconnect.mapIt(pm.connectDirectly(@[it])))
+  else:
+    await allFutures(peersToReconnect.mapIt(pm.connectToNodes(@[it])))
 
 proc getNumStreams*(pm: PeerManager, protocol: ProtoCodec): (int, int) =
   var
@@ -1102,7 +1128,11 @@ proc recordPeerIp(pm: PeerManager, peerId: PeerId) =
   # Otherwise one IP address could hold all the reservations.
   # pm.colocationLimit == 0 disables the ip colocation limit
   if pm.colocationLimit != 0 and peersBehindIp.len > pm.colocationLimit:
-    let prunedPeers = peersBehindIp[0 ..< (peersBehindIp.len - pm.colocationLimit)]
+    # A reservation ends with its connection, so the relays go last.
+    let candidates =
+      peersBehindIp.filterIt(not pm.isCircuitRelayProtected(it)) &
+      peersBehindIp.filterIt(pm.isCircuitRelayProtected(it))
+    let prunedPeers = candidates[0 ..< (candidates.len - pm.colocationLimit)]
     for prunedPeerId in prunedPeers:
       debug "Pruning connection due to ip colocation",
         peerId = shortLog(prunedPeerId), ip = ip
@@ -1318,10 +1348,11 @@ proc addCandidate(plan: var OutboundRelayPlan, peerId: PeerId, shardIndices: seq
     plan.shardCandidates[idx].add(candIdx)
 
 proc isDialable(pm: PeerManager, peerId: PeerId): bool =
-  ## Whether the peer is another node, not connected, out of backoff and with an address.
+  ## Whether the peer is another node, not connected and out of backoff.
+  ## It must also have a direct address, as `connectDirectly` needs.
   return
     peerId != pm.switch.peerId and not pm.switch.isConnected(peerId) and
-    pm.canBeConnected(peerId) and pm.switch.peerStore.hasDialableAddress(peerId)
+    pm.canBeConnected(peerId) and pm.switch.peerStore.hasDirectAddress(peerId)
 
 proc collectOutboundCandidates(
     pm: PeerManager, local: RelayShards, outRelayPeers: openArray[PeerId]
@@ -1474,7 +1505,7 @@ proc dialOutboundBatches(pm: PeerManager, peersToConnect: seq[PeerId]) {.async.}
     while idx < peersToConnect.len and batch.len < batchLimit:
       let peerId = peersToConnect[idx]
       idx.inc()
-      if not pm.switch.isConnected(peerId) and peerStore.hasDialableAddress(peerId) and
+      if not pm.switch.isConnected(peerId) and peerStore.hasDirectAddress(peerId) and
           pm.canBeConnected(peerId):
         batch.add(peerStore.getPeer(peerId))
 
@@ -1482,7 +1513,7 @@ proc dialOutboundBatches(pm: PeerManager, peersToConnect: seq[PeerId]) {.async.}
     if batch.len == 0:
       break
     trace "Connecting to Peers", peerIds = $batch
-    await pm.connectToNodes(batch)
+    await pm.connectDirectly(batch)
 
 proc manageRelayPeers*(pm: PeerManager) {.async.} =
   if not pm.online:
@@ -1647,6 +1678,9 @@ proc hasStreamOtherThan*(pm: PeerManager, peerId: PeerId, protocol: ProtoCodec):
   return false
 
 proc holdsCircuitRelayReservation(pm: PeerManager, peerId: PeerId): bool =
+  ## Whether the peer has a reservation on this node, or this node has one on the peer.
+  if pm.isCircuitRelayProtected(peerId):
+    return true
   return
     not pm.isCircuitRelayReservationHolder.isNil() and
     pm.isCircuitRelayReservationHolder(peerId)

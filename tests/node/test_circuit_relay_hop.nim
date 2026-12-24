@@ -666,7 +666,7 @@ procSuite "Circuit Relay v2 Hop Server":
       openStops() == 31
 
     # The client closes a stream that it refuses, and the relay keeps its end open.
-    client.authorizedStopPeers.clear()
+    client.findRelayClient().allowInboundStop = nil
     let accepted = await openStop()
     let answer = await streams[^1].refusal()
     check:
@@ -824,7 +824,7 @@ suite "Circuit Relay v2 Client":
 
     # A reachable node drops its reservations, so no relay can open a STOP stream.
     await natWaku.notifyReachability(NetworkReachability.Reachable)
-    check natWaku.authorizedStopPeers.len == 0
+    check not natWaku.findRelayClient().allowInboundStop(relayWaku.peerId())
 
   asyncTest "a STOP stream from a relay without a reservation is refused":
     let victimWaku = await newLoopbackWaku(hop = false, client = true)

@@ -607,6 +607,39 @@ procSuite "ExternalServiceDiscovery":
 
     check (await iface.stopDiscovery()).isOk()
 
+  asyncTest "an old record does not replace the addresses of a newer one":
+    const Route = "/ip4/1.2.3.4/tcp/60001/p2p/" & FakePeerId & "/p2p-circuit"
+    let caps = CapabilitiesBitfield.init(relay = true)
+    let payload = base64.encode(@[AdvertFormatVersion, 0'u8, 0'u8, byte(caps)])
+    proc recordOf(seqNo: int, address: string): JsonNode =
+      return %*{
+        "peerId": FakePeerId,
+        "seqNo": seqNo,
+        "addrs": [address],
+        "services": [{"id": LogosDeliveryServiceId, "data": base64.encode(payload)}],
+      }
+
+    setPeersJson($(%*[recordOf(8, Route), recordOf(7, "/ip4/1.2.3.4/tcp/60000")]))
+
+    let backend = ExternalServiceDiscovery.create(0)
+    let ctx = globalBrokerContext()
+    let installed = await SetServiceDiscoveryPlugin.request(ctx, fakePlugin())
+    let peerManager = PeerManager.new(switch = newTestSwitch(), storage = nil)
+    discard GetNodePeerManager.reprovideIt(ctx):
+      ok(peerManager)
+    let iface: IPeerDiscovery = backend
+    let started = await iface.startDiscovery()
+    let found = await iface.lookupServicePeers("service:/logos/delivery", 2)
+    let stopped = await iface.stopDiscovery()
+
+    let pid = PeerId.init(FakePeerId).get()
+    check:
+      installed.isOk()
+      started.isOk()
+      found.isOk() and found.get().len == 2
+      stopped.isOk()
+      peerManager.switch.peerStore[AddressBook][pid].mapIt($it) == @[Route]
+
   asyncTest "a delivery record of another cluster is refused":
     ## Service data travels as base64, and the delivery payload is base64 text.
     setPeersJson(
@@ -918,6 +951,52 @@ procSuite "ExternalServiceDiscovery":
       advertised.isOk()
       taken
       pending == 0
+      stopped.isOk()
+
+  asyncTest "only a change of the published addresses signs an advert again":
+    let backend = ExternalServiceDiscovery.create(0)
+    let ctx = globalBrokerContext()
+    let installed = await SetServiceDiscoveryPlugin.request(ctx, fakePlugin())
+    require installed.isOk()
+    let peerInfo = provideNodeIdentity(ctx)
+    let relayRoute = MultiAddress
+      .init("/ip4/203.0.113.7/tcp/1/p2p/" & FakePeerId & "/p2p-circuit")
+      .get()
+    var published = peerInfo.peerAddrs
+    let provided = GetNodeDiscoveryAddresses.reprovideIt(ctx):
+      if peerId == peerInfo.peerId:
+        ok(published)
+      else:
+        err("another node")
+    require provided.isOk()
+    defer:
+      GetNodeDiscoveryAddresses.clearProvider(ctx)
+
+    let iface: IPeerDiscovery = backend
+    let started = await iface.startDiscovery()
+    require started.isOk()
+    let first = await iface.startAdvertising("service:x", @[1'u8, 2], @[])
+    let firstTaken = eventually(backend.pendingAnnouncements() == 0)
+
+    # The switch has a new address that the node does not publish.
+    peerInfo.publishAddrs(peerInfo.peerAddrs & relayRoute)
+    let pending = backend.pendingAnnouncements()
+
+    # No observer sees a reachability change, but the node advertises again.
+    published = @[relayRoute]
+    let second = await iface.startAdvertising("service:x", @[1'u8, 2], @[])
+    let secondTaken = eventually(fake.advertTaken.load() == 2)
+    let bytes = @(fake.lastRecord)[0 ..< fake.lastRecordLen.load()]
+    let record = SignedExtendedPeerRecord.decode(bytes)
+
+    let stopped = await iface.stopDiscovery()
+    check:
+      first.isOk()
+      firstTaken
+      pending == 0
+      second.isOk()
+      secondTaken
+      record.expect("decodes").data.addresses.mapIt(it.address) == @[relayRoute]
       stopped.isOk()
 
   asyncTest "a key removed while a pass is out is not sent":
