@@ -3,7 +3,7 @@
 import std/json
 import chronos, results, stew/byteutils, testutils/unittests
 import libp2p/[crypto/crypto, crypto/secp, multiaddress, peerid, peerstore]
-import libp2p_mix/[curve25519, pool], brokers/broker_context
+import libp2p_mix/[curve25519, mix_protocol, pool], brokers/broker_context
 import
   logos_delivery,
   logos_delivery/waku/[node/peer_manager, node/waku_node, waku_core],
@@ -175,7 +175,7 @@ suite "waku_mix_add_peer":
     let node = delivery.waku.node
 
     let refused = await delivery.waku_mix_add_peer(
-      mixRecord(node.switch.peerInfo.privateKey, newMixKey(), PublicAddr)
+      mixRecord(node.switch.localPeerInfo.privateKey, newMixKey(), PublicAddr)
     )
 
     check:

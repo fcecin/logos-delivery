@@ -29,7 +29,7 @@ const capabilityToCodec = {
   Capabilities.Filter: WakuFilterSubscribeCodec,
   Capabilities.Lightpush: WakuLightPushCodec,
   Capabilities.Sync: WakuReconciliationCodec,
-  Capabilities.Mix: MixProtocolID,
+  Capabilities.Mix: ProtoCodec(MixProtocolID),
 }.toTable
 
 func init*(
@@ -75,7 +75,7 @@ func toCapabilities*(bitfield: CapabilitiesBitfield): seq[Capabilities] =
     supportsCapability(bitfield, it)
   )
 
-func toCodecs*(bitfield: CapabilitiesBitfield): seq[string] =
+func toCodecs*(bitfield: CapabilitiesBitfield): seq[ProtoCodec] =
   ## Protocol ids for the capabilities the bitfield carries. Same mapping the
   ## ENR accessors use, reachable without a Record in hand.
   ## `getOrDefault` keeps this non-raising; the table covers every enum value.
@@ -126,7 +126,7 @@ proc getCapabilities*(r: Record): seq[Capabilities] =
   let bitfield = bitfieldOpt.get()
   bitfield.toCapabilities()
 
-proc getCapabilitiesCodecs*(r: Record): seq[string] {.raises: [ValueError].} =
+proc getCapabilitiesCodecs*(r: Record): seq[ProtoCodec] {.raises: [ValueError].} =
   let capabilities = r.getCapabilities()
   return capabilities.mapIt(capabilityToCodec[it])
 

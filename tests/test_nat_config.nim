@@ -163,7 +163,7 @@ suite "NAT config - switch composition":
     )
     check:
       not switch.services.anyIt(it of WildcardAddressResolverService)
-      switch.peerInfo.addressMappers.len == 0
+      switch.addressManager.mapperSources().len == 0
     await switch.start()
     check:
       switch.peerInfo.addrs.len == 1

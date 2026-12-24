@@ -1182,7 +1182,7 @@ suite "Waku v2 Rest API - Filter V2":
     defer:
       releaseReq.fire()
     proc silentFilterHandler(
-        conn: Connection, proto: string
+        conn: Connection, proto: ProtoCodec
     ) {.async: (raises: [CancelledError]).} =
       try:
         discard await conn.readLp(int(DefaultMaxSubscribeSize))

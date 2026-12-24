@@ -271,7 +271,7 @@ suite "Delivery record into the peer store":
     pm.addPeer(info, PeerOrigin.Kademlia)
 
     check:
-      LogosDeliveryServiceId in info.protocols
+      ProtoCodec(LogosDeliveryServiceId) in info.protocols
       info.advertisedShards == TestShards
       info.shards.len == 0
       pm.selectPeer(WakuLightPushCodec, shardTopic).isSome()

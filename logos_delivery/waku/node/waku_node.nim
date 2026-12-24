@@ -351,9 +351,7 @@ proc getWakuPeerRecordGetter(node: WakuNode, clusterId: uint16): GetWakuPeerReco
       # Never pair a Mix key with an advert that disclaims Mix.
       mixKey = ""
     var record = WakuPeerRecord.init(
-      peerId = node.switch.peerInfo.peerId,
-      addresses = node.announcedAddresses,
-      mixKey = mixKey,
+      peerId = node.switch.peerId, addresses = node.announcedAddresses, mixKey = mixKey
     )
     # Rendezvous advertises the cluster and capability flags without shards.
     record.deliveryAdvert = encodeDeliveryAdvert(clusterId, CapabilitiesBitfield(caps))
@@ -393,7 +391,7 @@ proc enrBaseline*(node: WakuNode): EnrBaseline =
   ## external port stays beside its host when the local port differs.
   if node.enrPort.isSome():
     return (ip: node.enrHost, tcp: node.enrPort)
-  let ports = getPorts(node.switch.peerInfo.listenAddrs).valueOr:
+  let ports = getPorts(node.switch.addressManager.boundAddrs).valueOr:
     return (ip: node.enrHost, tcp: Opt.none(Port))
   let bound =
     if ports.tcpPort.isSome() and ports.tcpPort.get() != Port(0):
@@ -461,14 +459,14 @@ proc copyCommittedAddresses*(node: WakuNode) =
   ## Changed addresses change this node's advertised record too.
   if node.baseAnnounced.isNone():
     return
-  let changed = node.announcedAddresses != node.switch.peerInfo.addrs
-  node.announcedAddresses = node.switch.peerInfo.addrs
+  let changed = node.announcedAddresses != node.switch.peerAddrs
+  node.announcedAddresses = node.switch.peerAddrs
   node.updateMixSelfHop()
   if not node.onCommittedAddresses.isNil():
     node.onCommittedAddresses()
   else:
     node.enr.updateEnrAddresses(
-      node.switch.peerInfo.privateKey, node.enrAddresses(), node.enrBaseline()
+      node.switch.localPeerInfo.privateKey, node.enrAddresses(), node.enrBaseline()
     ).isOkOr:
       error "failed to refresh the ENR addresses", error = error
   if changed:
@@ -507,7 +505,7 @@ proc new*(
 
   if netConfig.extMultiAddrsOnly:
     ## libp2p announces this list as is. NetConfig.init guarantees concrete entries.
-    switch.peerInfo.announcedAddrs = netConfig.announcedAddresses
+    switch.addressManager.setAnnouncedAddrs(netConfig.announcedAddresses)
 
   ## Resolves the configured addresses against the listen addresses libp2p
   ## passes in. After the bind, this gives the announced base. The entries
@@ -521,8 +519,8 @@ proc new*(
     )
     node.baseAnnounced = Opt.some(base)
     return base
-  switch.peerInfo.addObserver(
-    proc(p: PeerInfo) {.gcsafe, raises: [].} =
+  switch.localPeerInfo.addObserver(
+    proc(p: PeerInfo, kind: PeerInfoChangeKind) {.gcsafe, raises: [].} =
       node.copyCommittedAddresses()
   )
 
@@ -536,18 +534,16 @@ proc peerInfo*(node: WakuNode): PeerInfo =
   node.switch.peerInfo
 
 proc peerId*(node: WakuNode): PeerId =
-  node.peerInfo.peerId
+  node.switch.peerId
 
 # TODO: Move to application instance (e.g., the node app)
 # TODO: Extend with more relevant info: topics, peers, memory usage, online time, etc
 proc info*(node: WakuNode): WakuInfo =
   ## Returns information about the Node, such as what multiaddress it can be reached at.
 
-  let peerInfo = node.switch.peerInfo
-
   var listenStr: seq[string]
   for address in node.announcedAddresses:
-    var fulladdr = $address & "/p2p/" & $peerInfo.peerId
+    var fulladdr = $address & "/p2p/" & $node.switch.peerId
     listenStr &= fulladdr
   let enrUri = node.enr.toUri()
   let wakuInfo =
@@ -780,7 +776,7 @@ proc mountMix*(
   node.mixNeedsReachability = not allowAllAddresses
   #TODO: should we do the below only for exit node? Also, what if multiple protocols use mix?
   node.wakuMix.registerDestReadBehavior(
-    WakuLightPushCodec, readLp(lightpush_protocol.DefaultMaxPushResponseSize)
+    $WakuLightPushCodec, readLp(lightpush_protocol.DefaultMaxPushResponseSize)
   )
   let catchRes = catch:
     node.switch.mount(node.wakuMix)
@@ -1331,6 +1327,10 @@ proc stop*(node: WakuNode) {.async.} =
   ## Protocols stop before the connections close, and one that waits for a dial
   ## to a stalled peer would hold the whole switch stop.
   node.switch.abortDials()
+
+  ## The AddressManager forgets the bound ports on stop.
+  ## With this list, a restart binds the same ports, also when the config has port 0.
+  node.switch.addressManager.setListenAddrs(node.switch.addressManager.boundAddrs)
 
   ## NOTE: This will dispatch gossipsub stop to the WakuRelay.stop method override
   await node.switch.stop()

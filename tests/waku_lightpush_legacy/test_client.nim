@@ -365,7 +365,9 @@ suite "Waku Legacy Lightpush Client - response size":
     let
       serverSwitch = newTestSwitch()
       clientSwitch = newTestSwitch()
-    proc reply(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+    proc reply(
+        conn: Connection, proto: ProtoCodec
+    ) {.async: (raises: [CancelledError]).} =
       try:
         let buf = await conn.readLp(int(DefaultMaxWakuMessageSize) * 2)
         let rpc = PushRPC.decode(buf).valueOr:

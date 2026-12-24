@@ -42,9 +42,9 @@ import
 import logos_delivery/conf/kernel_conf, logos_delivery/waku/factory/node_factory
 import ../testlib/resolved_conf
 
-proc servicePeerGauge(codec: string): float64 =
+proc servicePeerGauge(codec: ProtoCodec): float64 =
   try:
-    return logos_delivery_service_peers.value([codec])
+    return logos_delivery_service_peers.value([$codec])
   except KeyError:
     return 0.0
 
@@ -739,7 +739,7 @@ asynctest "Start a node based on default test configuration":
 
   # Default conf has p2pTcpPort=0, so the OS must have assigned a real port.
   var hasNonZeroTcp = false
-  for a in node.switch.peerInfo.listenAddrs:
+  for a in node.switch.addressManager.boundAddrs:
     let s = $a
     if ("/tcp/" in s) and not ("/tcp/0" in s):
       hasNonZeroTcp = true

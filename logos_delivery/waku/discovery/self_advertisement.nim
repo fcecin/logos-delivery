@@ -16,6 +16,7 @@
 
 import std/sequtils
 import chronos, chronicles, results
+import libp2p/protocodec
 import libp2p/crypto/curve25519
 import libp2p_mix/mix_protocol
 import

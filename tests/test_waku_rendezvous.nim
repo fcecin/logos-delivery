@@ -45,7 +45,7 @@ proc addRendezvousPeer(node: WakuNode, listener: StreamServer) =
 proc newMuteRendezvousPeer(requested: AsyncEvent, release: AsyncEvent): Switch =
   ## A switch serving the rendezvous codec that reads a request and never answers
   ## it, holding the stream open until `release` fires.
-  proc hold(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+  proc hold(conn: Connection, proto: ProtoCodec) {.async: (raises: [CancelledError]).} =
     try:
       discard await conn.readLp(4096)
     except LPStreamError:
@@ -243,7 +243,7 @@ procSuite "Waku Rendezvous":
     keyless.seqNo = appliedSeqNo + 1
     keyless.mixKey = ""
     let keylessSigned = SignedPayload[WakuPeerRecord]
-      .init(node1.switch.peerInfo.privateKey, keyless)
+      .init(node1.switch.localPeerInfo.privateKey, keyless)
       .get()
     for signed in [legacySigned, keylessSigned]:
       require node2.wakuRendezvous
@@ -268,8 +268,9 @@ procSuite "Waku Rendezvous":
     var stale = records[0]
     stale.seqNo = appliedSeqNo - 1
     stale.addresses = @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").get()]
-    let staleSigned =
-      SignedPayload[WakuPeerRecord].init(node1.switch.peerInfo.privateKey, stale).get()
+    let staleSigned = SignedPayload[WakuPeerRecord]
+      .init(node1.switch.localPeerInfo.privateKey, stale)
+      .get()
     require node2.wakuRendezvous
       .save(
         namespace,

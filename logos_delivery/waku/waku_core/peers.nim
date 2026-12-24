@@ -49,7 +49,7 @@ type RemotePeerInfo* {.proto3.} = ref object
   peerId* {.fieldNumber: 1, ext.}: PeerID
   addrs* {.fieldNumber: 2, ext.}: seq[MultiAddress]
   enr* {.fieldNumber: 7, ext.}: Opt[enr.Record]
-  protocols* {.fieldNumber: 3.}: seq[string]
+  protocols* {.fieldNumber: 3, ext.}: seq[ProtoCodec]
   shards* {.dontSerialize.}: seq[uint16]
   advertisedShards* {.dontSerialize.}: seq[uint16]
     ## The shards a discovery record of the peer claims. `shards` (metadata)
@@ -109,7 +109,7 @@ proc init*(
     peerId: PeerID,
     addrs: seq[MultiAddress] = @[],
     enr: Opt[enr.Record] = Opt.none(enr.Record),
-    protocols: seq[string] = @[],
+    protocols: seq[ProtoCodec] = @[],
     shards: seq[uint16] = @[],
     publicKey: crypto.PublicKey = crypto.PublicKey(),
     agent: string = "",
@@ -147,7 +147,7 @@ proc init*(
     peerId: string,
     addrs: seq[MultiAddress] = @[],
     enr: Opt[enr.Record] = Opt.none(enr.Record),
-    protocols: seq[string] = @[],
+    protocols: seq[ProtoCodec] = @[],
     shards: seq[uint16] = @[],
 ): T {.raises: [Defect, ResultError[cstring], LPError].} =
   let peerId = PeerID.init(peerId).tryGet()
@@ -355,7 +355,7 @@ proc toRemotePeerInfo*(enrRec: enr.Record): Result[RemotePeerInfo, cstring] =
   let protocolsRes = catch:
     enrRec.getCapabilitiesCodecs()
 
-  var protocols: seq[string]
+  var protocols: seq[ProtoCodec]
   if not protocolsRes.isErr():
     protocols = protocolsRes.get()
   else:
@@ -374,7 +374,7 @@ converter toRemotePeerInfo*(peerInfo: PeerInfo): RemotePeerInfo =
   ## Useful for testing or internal connections
   RemotePeerInfo(
     peerId: peerInfo.peerId,
-    addrs: peerInfo.listenAddrs,
+    addrs: peerInfo.addrs,
     enr: Opt.none(enr.Record),
     protocols: peerInfo.protocols,
     shards: @[],

@@ -94,7 +94,9 @@ proc initProtocolHandler(self: WakuStore) =
     statusDesc: $ErrorCode.TOO_MANY_REQUESTS,
   ).encode()
 
-  proc handler(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+  proc handler(
+      conn: Connection, proto: ProtoCodec
+  ) {.async: (raises: [CancelledError]).} =
     var successfulQuery = false ## only consider the correct queries in metrics
     var resBuf: StoreResp
     var queryDuration: float
@@ -113,7 +115,7 @@ proc initProtocolHandler(self: WakuStore) =
         return
 
       logos_delivery_service_network_bytes.inc(
-        amount = reqBuf.len().int64, labelValues = [WakuStoreCodec, "in"]
+        amount = reqBuf.len().int64, labelValues = [codecLabel(WakuStoreCodec), "in"]
       )
 
       let queryStartTime = getTime().toUnixFloat()
@@ -153,7 +155,8 @@ proc initProtocolHandler(self: WakuStore) =
         writeStreamDurationSecs = writeDuration
 
     logos_delivery_service_network_bytes.inc(
-      amount = resBuf.resp.len().int64, labelValues = [WakuStoreCodec, "out"]
+      amount = resBuf.resp.len().int64,
+      labelValues = [codecLabel(WakuStoreCodec), "out"],
     )
 
   self.handler = handler

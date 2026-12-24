@@ -42,7 +42,7 @@ type RequestRateLimiter* = ref object of RootObj
   peerBucketSetting*: RateLimitSetting
   peerUsage: TimedMap[PeerId, TokenBucket]
   checkUsageImpl: proc(
-    t: var RequestRateLimiter, proto: string, conn: Connection, now: Moment
+    t: var RequestRateLimiter, proto: ProtoCodec, conn: Connection, now: Moment
   ): bool {.gcsafe, raises: [].}
 
 proc newMainTokenBucket(
@@ -82,12 +82,12 @@ proc mgetOrPut(
   return requestRateLimiter.peerUsage.mgetOrPut(peerId, bucketForNew)
 
 proc checkUsageUnlimited(
-    t: var RequestRateLimiter, proto: string, conn: Connection, now: Moment
+    t: var RequestRateLimiter, proto: ProtoCodec, conn: Connection, now: Moment
 ): bool {.gcsafe, raises: [].} =
   true
 
 proc checkUsageLimited(
-    t: var RequestRateLimiter, proto: string, conn: Connection, now: Moment
+    t: var RequestRateLimiter, proto: ProtoCodec, conn: Connection, now: Moment
 ): bool {.gcsafe, raises: [].} =
   # Lazy-init the main bucket using the first observed request time. This makes
   # refill behavior deterministic under tests where `now` is controlled.
@@ -107,13 +107,13 @@ proc checkUsageLimited(
   return true
 
 proc checkUsage*(
-    t: var RequestRateLimiter, proto: string, conn: Connection, now = Moment.now()
+    t: var RequestRateLimiter, proto: ProtoCodec, conn: Connection, now = Moment.now()
 ): bool {.raises: [].} =
   t.checkUsageImpl(t, proto, conn, now)
 
 template checkUsageLimit*(
     t: var RequestRateLimiter,
-    proto: string,
+    proto: ProtoCodec,
     conn: Connection,
     bodyWithinLimit, bodyRejected: untyped,
 ) =

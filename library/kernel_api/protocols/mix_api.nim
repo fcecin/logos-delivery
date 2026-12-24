@@ -1,6 +1,6 @@
 import std/json
 import chronos, results, ffi, stew/byteutils
-import libp2p/[peerid, multiaddress]
+import libp2p/[local_peer_info, multiaddress, peerid]
 import libp2p/crypto/[crypto, secp]
 import libp2p_mix/[mix_protocol, mix_node, curve25519]
 import logos_delivery, logos_delivery/waku/waku_mix
@@ -20,8 +20,9 @@ proc waku_mix_get_peer_record(
         "peerId": $info.peerId,
         "multiaddrs": @[$info.multiAddr],
         "mixPubKeyHex": byteutils.toHex(fieldElementToBytes(info.mixPubKey)),
-        "libp2pPubKeyHex":
-          byteutils.toHex(self.waku.node.switch.peerInfo.publicKey.skkey.getBytes()),
+        "libp2pPubKeyHex": byteutils.toHex(
+          self.waku.node.switch.localPeerInfo.publicKey.skkey.getBytes()
+        ),
       }
     )
   )

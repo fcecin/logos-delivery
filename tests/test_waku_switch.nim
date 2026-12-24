@@ -75,13 +75,13 @@ suite "Waku Switch":
       msg = "Just one relay away..."
 
     # Create a custom protocol
-    let customProtoCodec = "/vac/waku/test/1.0.0"
+    let customProtoCodec = ProtoCodec("/vac/waku/test/1.0.0")
     var
       completionFut = newFuture[bool]()
       proto = new LPProtocol
     proto.codec = customProtoCodec
     proto.handler = proc(
-        conn: Connection, proto: string
+        conn: Connection, proto: ProtoCodec
     ) {.async: (raises: [CancelledError]).} =
       try:
         assert (await conn.readLp(1024)) == msg.toBytes()

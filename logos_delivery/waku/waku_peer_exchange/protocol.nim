@@ -236,7 +236,9 @@ proc discv5Ping*(wd: WakuDiscoveryV5): PxPing =
     return pong.isOk()
 
 proc initProtocolHandler(wpx: WakuPeerExchange) =
-  proc handler(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+  proc handler(
+      conn: Connection, proto: ProtoCodec
+  ) {.async: (raises: [CancelledError]).} =
     var buffer: seq[byte]
     wpx.requestRateLimiter.checkUsageLimit(WakuPeerExchangeCodec, conn):
       try:

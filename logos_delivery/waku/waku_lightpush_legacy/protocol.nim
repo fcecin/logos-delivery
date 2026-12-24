@@ -48,7 +48,7 @@ proc handleRequest*(
     logos_delivery_lightpush_messages.inc(labelValues = ["PushRequest"])
 
     debug "Handling legacy lightpush request",
-      my_peer_id = wl.peerManager.switch.peerInfo.peerId,
+      my_peer_id = wl.peerManager.switch.peerId,
       peer_id = peerId,
       requestId = requestId,
       pubsubTopic = pubsubTopic,
@@ -68,7 +68,9 @@ proc handleRequest*(
   return rpc
 
 proc initProtocolHandler(wl: WakuLegacyLightPush) =
-  proc handler(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+  proc handler(
+      conn: Connection, proto: ProtoCodec
+  ) {.async: (raises: [CancelledError]).} =
     var rpc: PushRPC
     defer:
       await conn.closeWithEOF()
@@ -97,7 +99,8 @@ proc initProtocolHandler(wl: WakuLegacyLightPush) =
           return
 
         logos_delivery_service_network_bytes.inc(
-          amount = buffer.len().int64, labelValues = [WakuLegacyLightPushCodec, "in"]
+          amount = buffer.len().int64,
+          labelValues = [codecLabel(WakuLegacyLightPushCodec), "in"],
         )
 
         try:

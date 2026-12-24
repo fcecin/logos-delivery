@@ -218,7 +218,7 @@ proc addPeer*(peerStore: PeerStore, peer: RemotePeerInfo, origin = UnknownOrigin
   for new_proto in peer.protocols:
     ## append new discovered protocols to the current known protocols set
     if not protos.contains(new_proto):
-      protos.add($new_proto)
+      protos.add(new_proto)
   peerStore[ProtoBook][peer.peerId] = protos
 
   ## A discovery record's shards replace the ones an earlier record claimed,
@@ -296,11 +296,11 @@ proc hasConnectedPeers*(peerStore: PeerStore): bool =
       return true
   return false
 
-proc hasPeer*(peerStore: PeerStore, peerId: PeerID, proto: string): bool =
+proc hasPeer*(peerStore: PeerStore, peerId: PeerID, proto: ProtoCodec): bool =
   # Returns `true` if peer is included in manager for the specified protocol
   return peerStore[ProtoBook][peerId].contains(proto)
 
-proc hasPeers*(peerStore: PeerStore, proto: string): bool =
+proc hasPeers*(peerStore: PeerStore, proto: ProtoCodec): bool =
   # Returns `true` if the peerstore has any peer for exactly the specified protocol
   for protocols in peerStore[ProtoBook].book.values():
     if protocols.contains(proto):
@@ -313,7 +313,7 @@ proc getCapacity*(peerStore: PeerStore): int =
 proc setCapacity*(peerStore: PeerStore, capacity: int) =
   peerStore.capacity = capacity
 
-proc getWakuProtos*(peerStore: PeerStore): seq[string] =
+proc getWakuProtos*(peerStore: PeerStore): seq[ProtoCodec] =
   ## Only our codecs: peers advertise any protocol string they like.
   toSeq(peerStore[ProtoBook].book.values()).flatten().deduplicate().filterIt(
     it in WakuCodecs
@@ -330,7 +330,7 @@ proc getDisconnectedPeers*(peerStore: PeerStore): seq[RemotePeerInfo] =
 proc getConnectedPeers*(peerStore: PeerStore): seq[RemotePeerInfo] =
   return peerStore.peers.filterIt(it.connectedness == Connected)
 
-proc getPeersByProtocol*(peerStore: PeerStore, proto: string): seq[RemotePeerInfo] =
+proc getPeersByProtocol*(peerStore: PeerStore, proto: ProtoCodec): seq[RemotePeerInfo] =
   # Returns the peers that support exactly the specified protocol
   var matching: seq[RemotePeerInfo]
   for peerId, protocols in peerStore[ProtoBook].book.pairs():

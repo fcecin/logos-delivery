@@ -35,7 +35,7 @@ proc selfHop(node: WakuNode): MultiAddress =
   node.wakuMix.localMixPubInfo().get().multiAddr
 
 proc boundTcpPort(node: WakuNode): Port =
-  getPorts(node.switch.peerInfo.listenAddrs).expect("bound ports").tcpPort.get()
+  getPorts(node.switch.addressManager.boundAddrs).expect("bound ports").tcpPort.get()
 
 proc mountTestMix(node: WakuNode) {.async.} =
   let mixKeys = generateKeyPair().expect("mix key pair")
@@ -80,7 +80,7 @@ suite "Waku Mix - short packet handling":
       await sender.stop()
       await node.stop()
     let conn = await sender.dial(
-      node.switch.peerInfo.peerId, node.switch.peerInfo.addrs, MixProtocolID
+      node.switch.peerInfo.peerId, node.switch.peerInfo.addrs, ProtoCodec(MixProtocolID)
     )
     defer:
       await conn.close()
