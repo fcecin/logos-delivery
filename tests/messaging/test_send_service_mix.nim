@@ -1392,7 +1392,7 @@ suite "SendService - anonymity level with a mounted mix":
       addMixPeer(60160 + i, lightpush = true)
     check waku.mixReady()
 
-    discard waku.node.wakuMix.updateSelfHop(
+    discard await waku.node.wakuMix.updateSelfHop(
       @[MultiAddress.init("/dns4/node.test/tcp/30303").tryGet()], @[]
     )
     check:
@@ -1416,7 +1416,7 @@ suite "SendService - anonymity level with a mounted mix":
       task.errorDesc == MixSelfHopReason
 
     # An address the encoder takes, committed later, reopens the gate.
-    discard waku.node.wakuMix.updateSelfHop(
+    discard await waku.node.wakuMix.updateSelfHop(
       @[MultiAddress.init("/ip4/127.0.0.1/tcp/30303").tryGet()], @[]
     )
     check waku.mixReady()

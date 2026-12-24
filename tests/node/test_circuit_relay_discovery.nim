@@ -380,6 +380,25 @@ procSuite "Circuit Relay Client Discovery":
     report(@[])
     check changes.count == 1
 
+  asyncTest "only a report with different relays updates the addresses of the node":
+    ## AutoRelay also reports each failed reservation, which can occur each 5 s.
+    let relay = await newLoopbackWaku(externalAddress = true)
+    let client = await newLoopbackWaku(hop = false, client = true)
+    await startNodes(@[relay, client])
+    defer:
+      await stopNodes(@[client, relay])
+    await client.reserveOn(relay)
+
+    var updates = 0
+    client.reservations.onRelaysSynced = proc() {.gcsafe, raises: [].} =
+      updates.inc()
+    let autoRelay = client.reservations.autoRelayService
+    autoRelay.onReservation(relay.routes())
+    check updates == 0
+    autoRelay.relayAddresses.clear()
+    autoRelay.onReservation(@[])
+    check updates == 1
+
   asyncTest "a false relay cannot push a real relay out of the published records":
     let relay = await newLoopbackWaku(externalAddress = true)
     let hostile = await newLoopbackWaku(hop = false)
