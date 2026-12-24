@@ -17,7 +17,6 @@ logScope:
 type
   OnReachabilityCallback* =
     proc(reachability: NetworkReachability) {.gcsafe, raises: [].}
-  OnAutoRelayStoppedCallback = proc() {.gcsafe, raises: [].}
 
   ReachabilityService* = ref object of Service
     autonatService: DualAutonatService
@@ -26,7 +25,6 @@ type
     dcutrEnabled: bool
     forceReachability: Opt[ForceReachability]
     onReachability: OnReachabilityCallback
-    onAutoRelayStopped: OnAutoRelayStoppedCallback
     externalUnreachableReported: bool
     statusHandler: reachabilityobservers.ReachabilityHandler
     desiredReachability: Opt[NetworkReachability]
@@ -42,7 +40,6 @@ proc new*(
     dcutrEnabled = false,
     forceReachability = Opt.none(ForceReachability),
     onReachability: OnReachabilityCallback = nil,
-    onAutoRelayStopped: OnAutoRelayStoppedCallback = nil,
 ): T =
   return T(
     autonatService: autonatService,
@@ -51,7 +48,6 @@ proc new*(
     dcutrEnabled: dcutrEnabled,
     forceReachability: forceReachability,
     onReachability: onReachability,
-    onAutoRelayStopped: onAutoRelayStopped,
   )
 
 proc notifyReachability(self: ReachabilityService, reachability: NetworkReachability) =
@@ -81,11 +77,8 @@ proc startAutoRelay(
 proc stopAutoRelay(
     self: ReachabilityService, switch: Switch
 ) {.async: (raises: [CancelledError]).} =
-  if self.autoRelayService.isNil() or not self.autoRelayService.isRunning():
-    return
-  await self.autoRelayService.stop(switch)
-  if not self.onAutoRelayStopped.isNil():
-    self.onAutoRelayStopped()
+  if not self.autoRelayService.isNil():
+    await self.autoRelayService.stop(switch)
 
 proc syncReachability(
     self: ReachabilityService, switch: Switch

@@ -259,12 +259,21 @@ type NodeCliConf* = object
 
   ## Circuit-relay config
   circuitRelayClient* {.
-    desc: """Set the node as a circuit-relay client.
-Set it to true for nodes that run behind a NAT or firewall and
-hence would have reachability issues.""",
-    defaultValue: false,
+    desc:
+      """Request circuit-relay v2 reservations when AutoNAT reports the node unreachable.
+A node with an explicit external endpoint skips reservations even when this is true.
+Default is true for a node that serves relay, store, filter or lightpush, or that uses mix.
+Default is false for an edge node that only sends requests.""",
+    defaultValue: Opt.none(bool),
     name: "circuit-relay-client"
-  .}: bool
+  .}: Opt[bool]
+
+  circuitRelayMaxRelays* {.
+    desc:
+      "Maximum circuit-relay servers to have a reservation on at the same time. Default is 2.",
+    defaultValue: Opt.none(int),
+    name: "circuit-relay-max-relays"
+  .}: Opt[int]
 
   dcutr* {.
     desc:
@@ -1197,6 +1206,12 @@ func ignoredFlagWarnings*(
     ),
     ("rln-relay-epoch-sec", "rln-relay", rln, changed(rlnEpochSizeSec)),
     ("rln-relay-membership-index", "rln-relay", rln, changed(rlnRelayCredIndex)),
+    (
+      "circuit-relay-max-relays",
+      "circuit-relay-client",
+      k.circuitRelayClientEnabled(),
+      changed(circuitRelayMaxRelays),
+    ),
     ("circuit-relay-hop", "relay", p.relay, n.circuitRelayHop == Opt.some(true)),
     (
       "circuit-relay-reservation-ttl",

@@ -4,13 +4,13 @@
 ## protocols start. These tests check that result and its copies (ENR, API).
 
 import results
-import std/[net, sequtils, strutils]
+import std/[importutils, net, sequtils, strutils, tables]
 import testutils/unittests, chronos
 import libp2p/[address_manager, multiaddress, peerid, switch, wire]
 import libp2p/crypto/crypto as libp2pcrypto
 import libp2p/protocols/protocol
 import libp2p/stream/connection
-import libp2p/services/natservice
+import libp2p/services/[autorelayservice, natservice]
 import chronos/transports/osnet
 import libp2p/services/nat/portmapper
 import eth/p2p/discoveryv5/protocol as discv5_protocol
@@ -18,7 +18,8 @@ import ../logos_delivery/waku/discovery/waku_discv5
 import eth/common/keys, eth/p2p/discoveryv5/enr
 import stew/byteutils
 import
-  ../logos_delivery/waku/net/net_config,
+  ../logos_delivery/waku/net/[net_config, relay_route],
+  ../logos_delivery/waku/node/relay_reservations,
   ../logos_delivery/waku/node/waku_node,
   ../logos_delivery/waku/waku,
   ../logos_delivery/waku/waku_enr
@@ -29,6 +30,14 @@ const LoopbackIp = parseIpAddress("127.0.0.1")
 const CircuitAddr =
   "/ip4/93.184.216.34/tcp/4001/p2p/" &
   "16Uiu2HAm7YEh2wwbYNvayrSQe2bdm1aL4FnhCLkvSNaScMxcgt4n/p2p-circuit"
+
+proc reserveCircuit(node: WakuNode) =
+  # Simulate the reservation that permits the fixture route.
+  privateAccess(AutoRelayService)
+  let route = MultiAddress.init(CircuitAddr).get()
+  let service = AutoRelayService()
+  service.relayAddresses[route.relayOf().get()] = @[route]
+  node.relayReservations = RelayReservations(autoRelayService: service)
 
 type RecordingMapper = ref object of PortMapper
   grantIp: IpAddress
@@ -170,6 +179,7 @@ procSuite "Announced addresses":
       newTestWakuNode(generateSecp256k1Key(), parseIpAddress("127.0.0.1"), Port(0))
     await node.start()
 
+    node.reserveCircuit()
     let circuit = MultiAddress.init(CircuitAddr).get()
     var injecting = true
     node.switch.addressManager.addMapper(
@@ -256,13 +266,13 @@ procSuite "Announced addresses":
       await node.start()
       let
         bound = MultiAddress.init(PrivateInterfaceIp, tcpProtocol, node.boundTcpPort())
-        announced = @[bound, direct, named, route]
+        announced = @[bound, direct, named]
       check node.announcedAddresses == announced
 
       ## An address that a peer could not dial comes last.
-      ## A relay route comes last when a peer confirmed a direct address.
+      ## The configured relay has no reservation in either state.
       for (state, expected) in [
-        (AddrState.Unreachable, @[bound, route, direct, named]),
+        (AddrState.Unreachable, @[bound, direct, named]),
         (AddrState.Confirmed, announced),
       ]:
         for address in [direct, named]:
@@ -369,6 +379,7 @@ procSuite "Announced addresses":
     let bound = MultiAddress.init("/ip4/127.0.0.1/tcp/" & $node.boundTcpPort()).get()
     check node.announcedAddresses == @[bound]
 
+    node.reserveCircuit()
     ## `AutoRelayService` also adds a mapper that puts the relay routes first.
     let relayMapper = proc(
         addrs: seq[MultiAddress]
@@ -566,6 +577,7 @@ procSuite "Announced addresses":
     for i in 0 ..< 6:
       addrs.add(MultiAddress.init(CircuitAddr).get())
       addrs.add(MultiAddress.init("/ip4/203.0.113." & $i & "/tcp/60000").get())
+    node.reserveCircuit()
     node.announcedAddresses = addrs
 
     check refreshEnrAddrs(node, key, nil).isOk()
@@ -612,6 +624,7 @@ procSuite "Announced addresses":
     let wd = WakuDiscoveryV5(protocol: proto)
     let seqBefore = proto.localNode.record.seqNum
 
+    node.reserveCircuit()
     node.announcedAddresses = @[
       MultiAddress.init(CircuitAddr).get(),
       MultiAddress.init("/ip4/203.0.113.9/tcp/60000").get(),

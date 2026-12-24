@@ -22,25 +22,55 @@ const QuicDialTimeout* = 3.seconds
   ## address. An unreachable quic address otherwise stalls for lsquic's 10s
   ## handshake timeout, which is the peer manager's whole dial budget.
 
-proc sortQuicFirst(addrs: seq[MultiAddress]): seq[MultiAddress] =
-  ## Puts one quic address first, and keeps the order of the other addresses.
-  ## Each host keeps one quic address when there is something to fall back to.
-  ## So a host that lists several dead quic addresses costs one QuicDialTimeout.
-  ## A host is the peer itself, or the relay of a circuit relay route.
-  let quicAddrs = addrs.filterIt(it.isQuicAddress())
-  if quicAddrs.len == 0 or quicAddrs.len == addrs.len:
-    return addrs
-  var
-    hosts = @[quicAddrs[0].relayOf()]
-    sorted = quicAddrs[0 .. 0]
-  for address in addrs:
-    if address.isQuicAddress():
-      let relay = address.relayOf()
-      if relay in hosts:
-        continue
-      hosts.add(relay)
-    sorted.add(address)
-  return sorted
+func relayDialOrder(routes: openArray[MultiAddress]): seq[MultiAddress] =
+  ## The best route over each relay comes first, and a quic route is the best one.
+  ## A relay keeps one quic route when it also has another route to fall back to.
+  ## Thus a relay that is down does not delay the first route over another relay.
+  ## The first relay can use all the dial time, so its other routes come last.
+  var quicLeads, otherLeads: seq[MultiAddress]
+  var fallbacks: seq[(Opt[PeerId], seq[MultiAddress])]
+  for relay in routes.mapIt(it.relayOf()).deduplicate():
+    let own = routes.filterIt(it.relayOf() == relay)
+    let quic = own.filterIt(it.isQuicAddress())
+    let others = own.filterIt(not it.isQuicAddress())
+    # A route without a relay ID can go over any relay, so it does not count here.
+    let keptQuic =
+      if relay.isSome() and others.len > 0:
+        quic[0 ..< min(quic.len, 1)]
+      else:
+        quic
+    let ranked = keptQuic & others
+    if quic.len > 0:
+      quicLeads.add(ranked[0])
+    else:
+      otherLeads.add(ranked[0])
+    fallbacks.add((relay, ranked[1 .. ^1]))
+
+  let leads = quicLeads & otherLeads
+  if leads.len == 0:
+    return @[]
+  let firstRelay = leads[0].relayOf()
+  let ofFirst = fallbacks.filterIt(it[0] == firstRelay)
+  let ofOthers = fallbacks.filterIt(it[0] != firstRelay)
+  return leads & (ofOthers & ofFirst).mapIt(it[1]).concat()
+
+const LeadingDirectQuic = 2
+  ## The direct quic addresses that a dial tries before the other direct transports.
+  ## Two cover a LAN and a public address, or an IPv4 and an IPv6 address.
+  ## More dead quic addresses could use the whole dial time before tcp is tried.
+
+func sortQuicFirst(addrs: openArray[MultiAddress]): seq[MultiAddress] =
+  ## The direct addresses come before all the routes over a relay.
+  ## The first `LeadingDirectQuic` direct quic addresses come first.
+  ## Then come the other direct transports, and then the other direct quic addresses.
+  ## All the direct quic addresses stay, because each one can be the one that works.
+  let direct = addrs.filterIt(not it.isCircuitRelayMA())
+  let relayed = addrs.filterIt(it.isCircuitRelayMA())
+  let quic = direct.filterIt(it.isQuicAddress())
+  let leading = min(quic.len, LeadingDirectQuic)
+  return
+    quic[0 ..< leading] & direct.filterIt(not it.isQuicAddress()) & quic[leading .. ^1] &
+    relayDialOrder(relayed)
 
 type QuicDialBudget = ref object of Transport
   ## The dialer's view of the quic transport: bounds the outgoing handshake
