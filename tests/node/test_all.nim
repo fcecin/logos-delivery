@@ -22,4 +22,5 @@ import
   ./test_wakunode_rln_metrics,
   ./test_circuit_relay_hop,
   ./test_dcutr,
+  ./test_circuit_relay_discovery,
   ./peer_manager/test_all

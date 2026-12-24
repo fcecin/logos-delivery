@@ -18,12 +18,15 @@ import
     discovery/autonat_service,
     node/circuit_relay_client,
     node/reachability_service,
+    node/relay_reservations,
+    node/waku_node,
   ],
   ./[futures, testasync, wakucore, wakunode]
 
 privateAccess(Waku)
 privateAccess(DualAutonatService)
 privateAccess(ReachabilityService)
+privateAccess(RelayReservations)
 
 const
   EchoCodec = ProtoCodec("/test/circuit-relay-echo/1.0.0")
@@ -46,7 +49,7 @@ proc newLoopbackWaku*(
   conf.networkConf.discovery.rendezvous = Opt.some(false)
   conf.nodeConf.transport.address = parseIpAddress("127.0.0.1")
   conf.nodeConf.transport.circuitRelayHop.enabled = hop
-  conf.nodeConf.transport.circuitRelayClient = client
+  conf.nodeConf.transport.circuitRelayClient = Opt.some(client)
   if externalAddress:
     conf.nodeConf.transport.nat = parseNatStrategy("extip:127.0.0.1").get()
   if not setOptions.isNil():
@@ -93,6 +96,9 @@ proc connectThrough*(dialer, relay, responder: Waku) {.async.} =
   let relayed = relay.peerId().routeOver($relayAddr)
   await dialer.node.switch.connect(responder.peerId(), @[relayed])
 
+proc reservations*(waku: Waku): RelayReservations =
+  return waku.node.relayReservations
+
 proc findRelayClient*(waku: Waku): CircuitRelayClient =
   for holder in waku.node.switch.ms.handlers:
     if holder.protocol of CircuitRelayClient:
@@ -109,7 +115,7 @@ proc reserveOn*(client, relay: Waku) {.async.} =
   await client.connect(relay)
   await client.notifyReachability(NetworkReachability.NotReachable)
   checkUntilTimeout:
-    relay.peerId() in client.authorizedStopPeers
+    relay.peerId() in client.reservations.reservedRelayPeers
 
 proc refusal*(stream: Stream): Future[StopMessage] {.async.} =
   ## The answer of a client that refuses a STOP stream, and the end of the stream.

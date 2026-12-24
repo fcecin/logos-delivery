@@ -15,9 +15,9 @@ import
 import ../net/relay_route
 
 const
-  MaxClientInboundStop = 128
+  MaxClientInboundStop* = 128
     ## The STOP streams that a node accepts from all its relays together.
-  MaxClientInboundStopPerPeer = 32
+  MaxClientInboundStopPerPeer* = 32
 
 type CircuitRelayClient* = ref object of RelayClient
   allowInboundStop*: RelayStopAllowed
