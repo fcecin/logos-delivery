@@ -5,7 +5,9 @@ import
   testutils/unittests,
   stew/byteutils,
   chronos,
-  libp2p/switch,
+  libp2p/[address_manager, switch],
+  libp2p/protocols/protocol,
+  libp2p/stream/connection,
   libp2p/peerId,
   libp2p/crypto/crypto,
   eth/common/keys,
@@ -23,7 +25,11 @@ import
   ],
   ./testlib/wakucore,
   ./testlib/wakunode,
+  ./testlib/futures,
   ./testlib/testasync
+
+proc noShards(): seq[uint16] {.gcsafe, raises: [].} =
+  return @[]
 
 procSuite "Waku Metadata Protocol":
   asyncTest "request() returns the supported metadata of the peer":
@@ -300,3 +306,108 @@ suite "Waku Metadata - shards on the wire":
     check:
       request.encode() == hexToSeqByte("0801100010051a020005")
       response.encode() == hexToSeqByte("0801100010051a020005")
+
+  asyncTest "a cancelled request ends at once and closes its stream":
+    let clusterId = 10.uint16
+    let
+      node1 = newTestWakuNode(generateSecp256k1Key(), clusterId = clusterId)
+      node2 = newTestWakuNode(generateSecp256k1Key(), clusterId = clusterId)
+      client = WakuMetadata.new(clusterId, noShards)
+      silent = WakuMetadata.new(clusterId, noShards)
+      requestArrived = newAsyncEvent()
+      streamEnded = newAsyncEvent()
+    silent.handler = proc(
+        stream: Stream, proto: ProtoCodec
+    ) {.async: (raises: [CancelledError]).} =
+      try:
+        discard await stream.readLp(1024)
+        requestArrived.fire()
+        discard await stream.readLp(1024)
+      except LPStreamError:
+        streamEnded.fire()
+    node1.switch.mount(silent)
+    # `node2` mounts no metadata, because its own request would delay the dial.
+    await allFutures(node1.start(), node2.start())
+    defer:
+      await allFutures(node1.stop(), node2.stop())
+    let peerId = node1.switch.peerInfo.peerId
+    let addrs = node1.switch.addressManager.boundAddrs
+    let stream = await node2.switch.dial(peerId, addrs, WakuMetadataCodec)
+    let request = client.request(stream)
+    await requestArrived.wait().wait(FUTURE_TIMEOUT_MEDIUM)
+
+    let hasEnded = await request.cancelAndWait().withTimeout(FUTURE_TIMEOUT_MEDIUM)
+    check:
+      hasEnded
+      request.cancelled()
+    await streamEnded.wait().wait(FUTURE_TIMEOUT_MEDIUM)
+
+  asyncTest "a malformed request resets the stream without waiting for EOF":
+    let clusterId = 10.uint16
+    let
+      node1 = newTestWakuNode(generateSecp256k1Key(), clusterId = clusterId)
+      node2 = newTestWakuNode(generateSecp256k1Key(), clusterId = clusterId)
+    discard node1.mountMetadata(clusterId, @[0'u16])
+    await allFutures(node1.start(), node2.start())
+    defer:
+      await allFutures(node1.stop(), node2.stop())
+
+    let peerId = node1.switch.peerInfo.peerId
+    let addrs = node1.switch.addressManager.boundAddrs
+    let stream = await node2.switch.dial(peerId, addrs, WakuMetadataCodec)
+    defer:
+      await stream.close()
+    # Send invalid protobuf bytes and hold the write side open.
+    var sawReset = false
+    try:
+      await stream.writeLp(@[0xff'u8, 0xff'u8, 0xff'u8])
+      discard await stream.readLp(1024).wait(chronos.seconds(2))
+    except LPStreamError:
+      sawReset = true
+    check sawReset
+
+  asyncTest "cancelling request while waiting for remote EOF cancels promptly":
+    let clusterId = 10.uint16
+    let
+      node1 = newTestWakuNode(generateSecp256k1Key(), clusterId = clusterId)
+      node2 = newTestWakuNode(generateSecp256k1Key(), clusterId = clusterId)
+      client = WakuMetadata.new(clusterId, noShards)
+      silentEof = WakuMetadata.new(clusterId, noShards)
+      eofSeen = newAsyncEvent()
+      release = newAsyncEvent()
+    silentEof.handler = proc(
+        stream: Stream, proto: ProtoCodec
+    ) {.async: (raises: [CancelledError]).} =
+      try:
+        discard await stream.readLp(1024)
+        let resp =
+          WakuMetadataResponse(clusterId: Opt.some(clusterId.uint32), shards: @[])
+        await stream.writeLP(resp.encode())
+        # Wait for the client's half-close so we know it entered `retireOrReset`.
+        try:
+          discard await stream.readLp(1024)
+        except LPStreamError:
+          eofSeen.fire()
+        # Hold our write side open without sending EOF until the test releases us.
+        await release.wait()
+      except LPStreamError:
+        discard
+      finally:
+        await noCancel stream.close()
+    node1.switch.mount(silentEof)
+    await allFutures(node1.start(), node2.start())
+    defer:
+      release.fire()
+      await allFutures(node1.stop(), node2.stop())
+
+    let peerId = node1.switch.peerInfo.peerId
+    let addrs = node1.switch.addressManager.boundAddrs
+    let stream = await node2.switch.dial(peerId, addrs, WakuMetadataCodec)
+    let reqFut = client.request(stream)
+    await eofSeen.wait().wait(FUTURE_TIMEOUT_MEDIUM)
+
+    let cancelled = await reqFut.cancelAndWait().withTimeout(chronos.seconds(1))
+    check:
+      cancelled
+      reqFut.cancelled()
+      stream.closed() or stream.wasResetLocally()

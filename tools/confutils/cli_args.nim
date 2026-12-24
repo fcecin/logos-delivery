@@ -234,7 +234,7 @@ type NodeCliConf* = object
 
   colocationLimit* {.
     desc:
-      "Max num allowed peers from the same IP. Set it to 0 to remove the limitation.",
+      "Max num allowed peers from the same IP. IPv4 peers are grouped by address and IPv6 peers by /56 network. Set it to 0 to remove the limitation.",
     defaultValue: defaultColocationLimit(),
     name: "ip-colocation-limit"
   .}: int
