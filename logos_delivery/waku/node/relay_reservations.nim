@@ -19,14 +19,19 @@ logScope:
 declarePublicGauge logos_delivery_circuit_relay_client_reservations,
   "relays that this node holds a circuit relay reservation on"
 
-type RelayReservations* = ref object
-  peerManager: PeerManager
-  autoRelayService*: AutoRelayService
-  reservedRelayPeers: HashSet[PeerId]
-    ## The relays of the last report from AutoRelay.
-    ## The peer manager keeps them connected.
-  lastReservationAddrs: seq[MultiAddress]
-    ## The relay routes of the last report from AutoRelay.
+type
+  OnRelaysSyncedCallback* = proc() {.gcsafe, raises: [].}
+
+  RelayReservations* = ref object
+    peerManager: PeerManager
+    autoRelayService*: AutoRelayService
+    onRelaysSynced: OnRelaysSyncedCallback
+      ## Runs after each change of the relays that AutoRelay reports.
+    reservedRelayPeers: HashSet[PeerId]
+      ## The relays of the last report from AutoRelay.
+      ## The peer manager keeps them connected.
+    lastReservationAddrs: seq[MultiAddress]
+      ## The relay routes of the last report from AutoRelay.
 
 func relays*(self: RelayReservations): HashSet[PeerId] =
   ## The relays that this node has a reservation on, without the ones it cannot use.
@@ -49,12 +54,15 @@ func hasReservation*(self: RelayReservations, peerId: PeerId): bool =
 proc syncRelays(self: RelayReservations) =
   ## Takes the relays that AutoRelay has now.
   let relays = self.relays()
+  if relays == self.reservedRelayPeers:
+    return
   for peerId in self.reservedRelayPeers - relays:
     self.peerManager.unprotect(peerId, CircuitRelayProtectionTag)
   for peerId in relays - self.reservedRelayPeers:
     self.peerManager.protect(peerId, CircuitRelayProtectionTag)
   self.reservedRelayPeers = relays
   logos_delivery_circuit_relay_client_reservations.set(relays.len.int64)
+  self.onRelaysSynced()
 
 proc onReservation(self: RelayReservations, addresses: seq[MultiAddress]) =
   if addresses != self.lastReservationAddrs:
@@ -70,11 +78,12 @@ proc new*(
     peerManager: PeerManager,
     relayClient: CircuitRelayClient,
     maxRelays: int,
+    onRelaysSynced: OnRelaysSyncedCallback,
     rng: Rng,
 ): T =
   ## Creates the AutoRelay service, which starts only while the node is not reachable.
   ## `relayClient` then accepts the STOP streams of the relays.
-  let self = T(peerManager: peerManager)
+  let self = T(peerManager: peerManager, onRelaysSynced: onRelaysSynced)
   self.autoRelayService = AutoRelayService.new(
     maxRelays,
     relayClient,

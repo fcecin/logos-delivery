@@ -2,6 +2,7 @@
 
 import std/[os, sequtils, strutils]
 import testutils/unittests, chronos, results, metrics
+from chronicles import enabledLogLevel
 import libp2p/[crypto/crypto, peerid, multiaddress, stream/connection]
 import libp2p/nameresolving/nameresolver
 import
@@ -152,6 +153,25 @@ suite "Waku Mix - the node's own hop":
       node.selfHop() == outside
     await node.stop()
 
+  asyncTest "the hop is the operator address without the peer ID of the node":
+    ## Mix cannot encode an address that ends with this ID.
+    let key = generateSecp256k1Key()
+    let outside = "/ip4/203.0.113.9/tcp/60000"
+    let node = newTestWakuNode(
+      key,
+      parseIpAddress("0.0.0.0"),
+      Port(0),
+      extMultiAddrs =
+        @[MultiAddress.init(outside & "/p2p/" & $PeerId.init(key).get()).tryGet()],
+      quicEnabled = false,
+    )
+    await node.mountTestMix()
+    await node.start()
+    check:
+      $node.selfHop() == outside
+      node.wakuMix.selfHopUsable()
+    await node.stop()
+
   asyncTest "an explicit bind host stays first, as in the ENR":
     ## A concrete `--listen-address` is announced ahead of an `--ext-multiaddr`.
     ## The hop follows the order of the ENR scalars, so both name one endpoint.
@@ -186,7 +206,7 @@ suite "Waku Mix - the node's own hop":
       quicEnabled = false,
     )
     await node.mountTestMix()
-    check node.selfHop() == circuit # the mount takes the first announced address
+    check not node.wakuMix.selfHopUsable()
 
     await node.start()
     check:
@@ -337,15 +357,17 @@ suite "Waku Mix - the node's own hop":
     let name = MultiAddress.init("/dns4/node.test/tcp/30303").tryGet()
     check node.wakuMix.selfHopUsable() # the mount-time hop encodes
 
+    let noHop = await node.wakuMix.updateSelfHop(@[name], @[name])
     check:
-      node.wakuMix.updateSelfHop(@[name], @[name]).isNone()
+      noHop == SelfHopUpdate()
       $node.selfHop() == "/ip4/127.0.0.1/tcp/0" # left as it was
       node.wakuMix.selfHopMissing()
       not node.wakuMix.selfHopUsable()
 
     let direct = MultiAddress.init("/ip4/127.0.0.1/tcp/60000").tryGet()
+    let update = await node.wakuMix.updateSelfHop(@[name], @[direct])
     check:
-      node.wakuMix.updateSelfHop(@[name], @[direct]) == Opt.some(direct)
+      update == SelfHopUpdate(hop: Opt.some(direct))
       not node.wakuMix.selfHopMissing()
       node.wakuMix.selfHopUsable()
     await node.stop()
@@ -611,6 +633,10 @@ suite "Waku Mix - hop address policy":
     )
     removeFile(logPath())
 
+  const
+    ExpectedWarnings = int(enabledLogLevel <= logging.LogLevel.WARN)
+    ExpectedInfo = int(enabledLogLevel <= logging.LogLevel.INFO)
+
   proc hintLines(): seq[string] =
     readFile(logPath()).splitLines().filterIt("--mix-allow-all-addresses" in it)
 
@@ -658,9 +684,9 @@ suite "Waku Mix - hop address policy":
     )
     let lines = hintLines()
     check:
-      lines.countIt(it.startsWith("WRN") and "unroutable=3" in it) == 1
-      lines.countIt(it.startsWith("INF") and "excluded=3" in it) == 1
-      lines.len == 2
+      lines.countIt(it.startsWith("WRN") and "unroutable=3" in it) == ExpectedWarnings
+      lines.countIt(it.startsWith("INF") and "excluded=3" in it) == ExpectedInfo
+      lines.len == ExpectedWarnings + ExpectedInfo
 
   asyncTest "discovered mix nodes with no usable address give one log line":
     logToFile()
@@ -678,7 +704,7 @@ suite "Waku Mix - hop address policy":
     node.wakuMix.updatePoolSize(node.getMixNodePoolSize())
     let lines = hintLines()
     check:
-      lines.len == 1
+      lines.len == ExpectedInfo
       lines.allIt(it.startsWith("INF") and "excluded=2" in it)
 
 suite "Waku Mix - bootstrap nodes":

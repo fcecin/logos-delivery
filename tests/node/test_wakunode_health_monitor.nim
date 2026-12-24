@@ -1,7 +1,11 @@
 {.used.}
 
 import
-  std/[json, sequtils, strutils, tables], testutils/unittests, chronos, results, metrics
+  std/[importutils, json, sequtils, strutils, tables],
+  testutils/unittests,
+  chronos,
+  results,
+  metrics
 import mix_rln_spam_protection/module_api
 import brokers/broker_context
 import libp2p_mix/[curve25519, mix_metrics, pool], libp2p/[peerid, multiaddress]
@@ -39,6 +43,8 @@ import logos_delivery/messaging/messaging_client
 import logos_delivery/conf/messaging_conf
 import logos_delivery/messaging/messaging_client_lifecycle
 import ../testlib/resolved_conf
+
+privateAccess(NodeHealthMonitor)
 
 const MockDLow = 4 # Mocked GossipSub DLow value
 
@@ -1118,6 +1124,22 @@ suite "Health Monitor - events":
       nodeA.peerManager.selectPeers(WakuFilterSubscribeCodec, Opt.some(shard)).len == 0
       nodeA.subscriptionManager.edgeFilterPeerCount(shard) == 0
 
+  asyncTest "the health event exists before the first listener that fires it":
+    ## This start ends before its first listener.
+    var node: WakuNode
+    lockNewGlobalBrokerContext:
+      node =
+        newTestWakuNode(generateSecp256k1Key(), parseIpAddress("127.0.0.1"), Port(0))
+    let monitor = NodeHealthMonitor.new(node)
+    let peerManager = node.peerManager
+    node.peerManager = nil
+    let started = monitor.startHealthMonitor()
+    node.peerManager = peerManager
+    check:
+      started.isErr()
+      not monitor.healthUpdateEvent.isNil()
+    await monitor.stopHealthMonitor()
+
   asyncTest "protocol health changes are published, identify included":
     ## The Store client is READY once the peer's identify lists Store. libp2p
     ## completes identify after the connection event.
@@ -1376,6 +1398,43 @@ suite "Health Monitor - mix readiness":
     await monitorA.stopHealthMonitor()
     await nodeB.stop()
     await nodeA.stop()
+
+  asyncTest "Mix health follows the reply address of the node":
+    ## A change of the reply address makes no peer event and changes no mix key.
+    var node: WakuNode
+    lockNewGlobalBrokerContext:
+      node = newTestWakuNode(
+        generateSecp256k1Key(), parseIpAddress("0.0.0.0"), Port(0), quicEnabled = false
+      )
+      await node.mountTestMix()
+      await node.start()
+    for i in 0 ..< MinMixPoolSize:
+      node.addMixPeer(62500 + i, lightpush = true)
+
+    let monitor = NodeHealthMonitor.new(node)
+    monitor.startHealthMonitor().expect("Health monitor failed to start")
+    proc mixHealth(): HealthStatus =
+      return monitor.reportedProtocolHealth(WakuProtocol.MixProtocol).health
+
+    checkUntilTimeout:
+      mixHealth() == HealthStatus.READY
+
+    # Mix cannot encode a name.
+    let localPeerInfo = node.switch.localPeerInfo
+    let addrs = localPeerInfo.peerAddrs
+    let named = MultiAddress.init("/dns4/node.test/tcp/30303").tryGet()
+    localPeerInfo.publishAddrs(@[named])
+    check not node.wakuMix.selfHopUsable()
+    checkUntilTimeout:
+      mixHealth() == HealthStatus.NOT_READY
+
+    localPeerInfo.publishAddrs(addrs)
+    check node.wakuMix.selfHopUsable()
+    checkUntilTimeout:
+      mixHealth() == HealthStatus.READY
+
+    await monitor.stopHealthMonitor()
+    await node.stop()
 
   asyncTest "Required mix status follows the Mix RLN membership":
     ## The send path refuses mix without a usable membership, so a `Required`

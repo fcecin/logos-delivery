@@ -8,6 +8,7 @@ import std/[net, sequtils, strutils]
 import testutils/unittests, chronos
 import libp2p/[multiaddress, peerid, wire]
 import libp2p/crypto/crypto as libp2pcrypto
+import libp2p_mix/curve25519
 import eth/common/keys, eth/p2p/discoveryv5/enr
 import eth/p2p/discoveryv5/node as discv5_node
 import eth/p2p/discoveryv5/protocol as discv5_protocol
@@ -19,6 +20,7 @@ import
   ../logos_delivery/waku/node/waku_node,
   ../logos_delivery/waku/waku,
   ../logos_delivery/waku/waku_enr,
+  ../logos_delivery/waku/waku_mix,
   ../logos_delivery/waku/waku_core/peers
 import ./testlib/[wakucore, wakunode]
 
@@ -665,6 +667,54 @@ procSuite "ENR endpoints":
       node.enr.ipOf().get() == [198'u8, 51, 100, 4]
       node.enr.tcpOf().get() == 60123'u16
       node.enr.udpOf().get() == 30303'u16
+
+  asyncTest "the Mix replies go to the host that discv5 learned":
+    let key = generateSecp256k1Key()
+    let node =
+      newTestWakuNode(key, parseIpAddress("0.0.0.0"), Port(0), quicEnabled = false)
+    let mixKeys = generateKeyPair().expect("mix key pair")
+    let mounted = await node.mountMix(DefaultClusterId, mixKeys.privateKey, @[])
+    require mounted.isOk()
+    await node.start()
+    let port = getPorts(node.switch.addressManager.boundAddrs).get().tcpPort.get()
+
+    let keyBytes = key.getRawBytes().expect("raw")
+    let ethPk = keys.PrivateKey.fromHex(byteutils.toHex(keyBytes)).expect("pk")
+    let proto = discv5_protocol.newProtocol(
+      ethPk,
+      enrIp = Opt.none(IpAddress),
+      enrTcpPort = Opt.none(Port),
+      enrUdpPort = Opt.none(Port),
+      previousRecord = Opt.some(node.enr),
+      bindPort = Port(9916),
+      bindIp = Opt.none(IpAddress),
+    )
+    let wd = WakuDiscoveryV5(protocol: proto)
+    proto.localNode.record = node.enr
+
+    proc learnHost(ip: string) =
+      let learned = proto.localNode.update(
+        ethPk, ip = Opt.some(parseIpAddress(ip)), udpPort = Opt.some(Port(30303))
+      )
+      check learned.isOk()
+
+    proc replyAddress(ip: string): Opt[MultiAddress] =
+      return Opt.some(MultiAddress.init("/ip4/" & ip & "/tcp/" & $port).get())
+
+    # discv5 tells nobody, so the reconcile step also updates Mix.
+    learnHost("93.184.216.34")
+    check:
+      reconcileEnrAddrs(node, key, wd).get(false)
+      node.wakuMix.selfHop() == replyAddress("93.184.216.34")
+      node.wakuMix.selfHopUsable()
+
+    # An update of the addresses can find the new host before that step.
+    node.onCommittedAddresses = proc() {.gcsafe, raises: [].} =
+      discard refreshEnrAddrs(node, key, wd)
+    learnHost("93.184.216.35")
+    node.copyCommittedAddresses()
+    check node.wakuMix.selfHop() == replyAddress("93.184.216.35")
+    await node.stop()
 
   test "the discv5 address follows the endpoint the record advertises":
     ## discv5 compares the host its peers vote for with this address. Left

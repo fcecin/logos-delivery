@@ -143,12 +143,17 @@ proc setupSwitchServices(waku: Waku, relayClient: CircuitRelayClient) =
     if not hopService.isNil():
       hopService.onReachabilityChanged(reachability)
 
+  proc onRelaysSynced() {.gcsafe, raises: [].} =
+    # A reservation can end before the switch withdraws the route.
+    node.copyCommittedAddresses()
+
   let reservations =
     if not hasExternalAddress and waku.conf.circuitRelayClientEnabled():
       ## The node assumes it is behind NAT.
       ## It requests circuit-relay reservations to stay reachable.
       RelayReservations.new(
-        node.peerManager, relayClient, transport.circuitRelayMaxRelays, rng
+        node.peerManager, relayClient, transport.circuitRelayMaxRelays, onRelaysSynced,
+        rng,
       )
     else:
       nil
@@ -446,6 +451,8 @@ proc reconcileEnrAddrs*(
   if wakuDiscv5.isNil() or wakuDiscv5.protocol.localNode.record == node.enr:
     return ok(false)
   ?refreshEnrAddrs(node, key, wakuDiscv5)
+  # Mix can use the host that discv5 learned in its own hop.
+  node.updateMixSelfHop()
   return ok(true)
 
 proc logEnrReachability(waku: Waku) =
@@ -541,7 +548,9 @@ proc clearStopProviders(waku: Waku) =
   RequestHealthReport.clearProvider(waku.brokerCtx)
   waku.clearNodeState()
 
-proc stopWakuLoops(waku: Waku) {.async: (raises: []).} =
+proc stopLoops(waku: Waku) {.async: (raises: []).} =
+  ## Ends the loops that use the node and its discv5.
+  ## They connect to peers and write the ENR, so end them before the node stops.
   if not waku.dnsRetryLoopHandle.isNil():
     await waku.dnsRetryLoopHandle.cancelAndWait()
     waku.dnsRetryLoopHandle = nil
@@ -550,8 +559,22 @@ proc stopWakuLoops(waku: Waku) {.async: (raises: []).} =
     await waku.enrReconcileLoopHandle.cancelAndWait()
     waku.enrReconcileLoopHandle = nil
 
+proc stopWakuLoops(waku: Waku) {.async: (raises: []).} =
+  await waku.stopLoops()
+
   if not waku.healthMonitor.isNil():
     await waku.healthMonitor.stopHealthMonitor()
+
+proc releaseDiscv5(waku: Waku) =
+  ## Forgets the discv5 that stopped, because the next start makes a new one.
+  if waku.wakuDiscv5.isNil():
+    return
+  # discv5 can write its own record after the last copy to the node.
+  # A peer ignores a record with a lower sequence number than the one it has.
+  let live = waku.wakuDiscv5.protocol.localNode.record
+  if live.seqNum > waku.node.enr.seqNum:
+    waku.node.enr = live
+  waku.wakuDiscv5 = nil
 
 proc closeDiscoveryBackends(waku: Waku) =
   ## Clears discovery BrokerImplement providers and event listeners.
@@ -586,6 +609,8 @@ proc stop*(
       await waku.metricsServer.close()
       waku.metricsServer = nil
 
+    await waku.stopLoops()
+
     # discv5 (as attached IPeerDiscovery backend) is stopped by node.stop()
 
     if not waku.node.isNil() and not waku.node.wakuPeerExchange.isNil():
@@ -594,9 +619,10 @@ proc stop*(
     if not waku.node.isNil():
       await waku.node.stopMixRln()
       await waku.node.stop()
+      waku.releaseDiscv5()
 
-    await waku.stopWakuLoops()
-
+    if not waku.healthMonitor.isNil():
+      await waku.healthMonitor.stopHealthMonitor()
     ## Node-state getters: provided again by the next start(). Cleared after
     ## node.stop() because discovery backends read them while stopping.
     waku.clearStopProviders()
@@ -673,9 +699,8 @@ proc start*(waku: Waku): Future[Result[void, string]] {.async: (raises: []).} =
       else:
         # The node did not start, but mix RLN, the DNS retry loop and the
         # persistency can run, and the node state is provided.
+        await waku.stopLoops()
         await waku.node.stopMixRln()
-        if not waku.dnsRetryLoopHandle.isNil():
-          await waku.dnsRetryLoopHandle.cancelAndWait()
         waku.closePersistency()
         waku.clearNodeState()
 

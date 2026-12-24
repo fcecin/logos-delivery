@@ -16,6 +16,7 @@ import
   libp2p_mix/serialization,
   libp2p_mix/tag_manager,
   libp2p/[multiaddress, peerid, peeraddrpolicy, stream/lpstream, wire],
+  libp2p/nameresolving/nameresolver,
   eth/common/keys
 from libp2p/protocols/service_discovery/types import Default_E
 
@@ -38,9 +39,9 @@ const MixAllowAllAddressesHint* =
 const DirectPublicHopAddressPolicy = proc(
     maddr: MultiAddress
 ): bool {.gcsafe, raises: [].} =
-  ## Accepts a hop address that each node of the public network can dial
-  ## directly. `publicHopAddressPolicy` also accepts a circuit relay route, and
-  ## a node dials that only as a circuit relay client.
+  ## Accepts a hop address that each node of the public network can dial directly.
+  ## `publicHopAddressPolicy` also accepts a circuit relay route.
+  ## That is no forward hop, because a relay limits the time and data of a circuit.
   publicHopAddressPolicy(maddr) and not isCircuitRelayMA(maddr)
 
 const
@@ -71,6 +72,11 @@ type
       ## The hop that mix still holds is then a leftover, unusable even if it
       ## encodes.
     hopAddressPolicy: PeerAddressPolicy
+    selfHopPolicy: PeerAddressPolicy
+      ## The addresses that this node can use as its own hop.
+      ## A circuit relay route is permitted, because it can end a reply.
+      ## It always needs a live reservation on the relay of a circuit relay route.
+      ## `allowAllAddresses` only removes the check for a public address.
     excludedLogged: bool
       ## `true` once a log line reported the mix nodes that `countExcluded` counts.
     configuredMixPeers: HashSet[PeerId]
@@ -78,6 +84,11 @@ type
       ## Retained here so the `MixPubKeyBook` handler can restore the `"mix"` protection tag
       ## if a configured peer loses its mix key temporarily and later rejoins with a valid key,
       ## while keeping unconfigured peers learned only from discovery unprotected.
+
+  SelfHopUpdate* = object
+    hop*: Opt[MultiAddress] ## The new hop, or none when mix can use no candidate.
+    lookupFailed*: bool
+      ## Mix skipped a relay route, because its DNS name gave no usable address.
 
   WakuMixResult*[T] = Result[T, string]
 
@@ -312,11 +323,15 @@ proc new*(
     spamProtection: Opt[SpamProtection] = Opt.none(SpamProtection),
     allowAllAddresses: bool = false,
     keyRotation: bool = false,
+    inboundPolicy: PeerAddressPolicy = nil,
 ): WakuMixResult[T] =
   ## A path uses a pool member only at a public address, because each node of
   ## the path must dial the next one. With `allowAllAddresses`, a path also uses
   ## a private, a loopback or a circuit relay address. Set it for a local
   ## simulation, a test or a private network.
+  ##
+  ## The replies to this node also need a public address, or a relay with one.
+  ## With `allowAllAddresses`, they can go to a private or a loopback address.
   ##
   ## With `keyRotation`, mix generates this node's mix keys and rotates them
   ## with `KeyRotationTiming`, and `mixPrivKey` is unused. Every node of a
@@ -334,6 +349,12 @@ proc new*(
 
   let hopAddressPolicy =
     if allowAllAddresses: defaultAddressPolicy else: DirectPublicHopAddressPolicy
+  # A reservation can end during a DNS lookup or while the previous hop is in use.
+  let selfHopPolicy: PeerAddressPolicy = proc(
+      address: MultiAddress
+  ): bool {.gcsafe, raises: [].} =
+    inboundPolicy.accepts(address) and
+      (allowAllAddresses or publicHopAddressPolicy(address))
   # DefaultMaxTags, the replay cache size without rotation, holds about 101
   # packets per second over the 2 h 45 min each key is accepted; a full table
   # discards packets.
@@ -351,6 +372,7 @@ proc new*(
       else: 0),
     ring: ring,
     hopAddressPolicy: hopAddressPolicy,
+    selfHopPolicy: selfHopPolicy,
   )
   procCall MixProtocol(m).init(
     localMixNodeInfo,
@@ -417,23 +439,63 @@ proc selfHopUsable*(mix: WakuMix): bool =
   ## a circuit relay over one), `hopMissing` is not set and mix holds a key for
   ## this node's record. Every reply path and cover packet fails at build time
   ## without them.
+  ## `selfHopPolicy` must also accept the hop, because no reply arrives without this.
   if mix.hopMissing:
     return false
   let info = mix.localMixPubInfo().valueOr:
     return false
-  return mix_multiaddr.multiAddrToBytes(info.peerId, info.multiAddr).isOk()
+  # The hop from the mount can be a private address or a wildcard address.
+  return
+    mix.selfHopPolicy.accepts(info.multiAddr) and
+    mix_multiaddr.multiAddrToBytes(info.peerId, info.multiAddr).isOk()
+
+proc setSelfHop(
+    mix: WakuMix, candidate: MultiAddress
+): Future[Result[MultiAddress, string]] {.async: (raises: [CancelledError]).} =
+  ## Returns the hop, which has an IP address in place of the DNS name of a relay.
+  if candidate.isCircuitRelayMA():
+    # A relay selects its name and the answer to the lookup.
+    # Another Mix node dials this answer, so it must not be in a private network.
+    let resolved = ?(
+      await resolveMultiAddr(
+        candidate,
+        mix.switch.nameResolver,
+        policy = mix.selfHopPolicy,
+        timeout = DefaultDnsResolveTimeout,
+      )
+    )
+    ?mix.setLocalMultiAddr(resolved)
+    return ok(resolved)
+  # No lookup for the name of this node.
+  # The hosts file of this node can map it to a loopback address.
+  if not mix.selfHopPolicy.accepts(candidate):
+    return err("direct self hop rejected by address policy")
+  ?mix.setLocalMultiAddr(candidate)
+  return ok(candidate)
 
 proc updateSelfHop*(
     mix: WakuMix, preferred: seq[MultiAddress], fallback: seq[MultiAddress]
-): Opt[MultiAddress] =
+): Future[SelfHopUpdate] {.async: (raises: [CancelledError]).} =
   ## Sets this node's own hop to the first candidate in `preferred`, then in
-  ## `fallback`, that the library accepts, and returns it. When none encodes,
-  ## the hop stays as it was, `hopMissing` is set, and the result is none.
+  ## `fallback`, that `selfHopPolicy` and the library accept, and returns it.
+  ## When there is none, the hop stays as it was, `hopMissing` is set, and the
+  ## result is none.
+  ##
+  ## Only a relay route with a DNS name needs a lookup.
+  ## Without such a route, the call ends at once.
+  ## A call that waits for a lookup can still set its hop.
+  ## So cancel it and wait for its end before the next call.
+  var lookupFailed = false
   for candidate in preferred & fallback:
-    if mix.setLocalMultiAddr(candidate).isOk():
-      mix.hopMissing = false
-      return Opt.some(candidate)
+    let hop = (await mix.setSelfHop(candidate)).valueOr:
+      if candidate.isCircuitRelayMA() and candidate.containsDnsComponent():
+        debug "Mix found no usable address for the DNS name of a relay",
+          route = candidate, error = error
+        lookupFailed = true
+      continue
+    mix.hopMissing = false
+    return SelfHopUpdate(hop: Opt.some(hop), lookupFailed: lookupFailed)
   mix.hopMissing = true
-  return Opt.none(MultiAddress)
+  return SelfHopUpdate(lookupFailed: lookupFailed)
 
 # Mix Protocol

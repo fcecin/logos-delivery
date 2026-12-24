@@ -1,6 +1,6 @@
 ## Counts log lines in a test.
 
-import std/strutils
+import std/[sequtils, strutils]
 import chronicles
 
 type LogCounter* = ref object
@@ -12,15 +12,16 @@ func atInfo*(count: int): int =
   ## A build with a higher `chronicles_log_level` has none of these lines.
   return if enabledLogLevel <= LogLevel.INFO: count else: 0
 
-proc countLogs*(text: string): LogCounter =
-  ## Counts the lines that contain `text`, until `stop`.
+proc countLogs*(texts: varargs[string]): LogCounter =
+  ## Counts the lines that contain each of `texts`, until `stop`.
   ## `Waku.new` sets a new log writer, so make the nodes first.
+  let wanted = @texts
   let counter = LogCounter()
   let writer = defaultChroniclesStream.outputs[0].writer
   defaultChroniclesStream.outputs[0].writer = proc(
       level: LogLevel, message: LogOutputStr
   ) {.gcsafe, raises: [].} =
-    if text in message:
+    if wanted.allIt(it in message):
       counter.count.inc()
     writer(level, message)
   counter.restore = proc() {.gcsafe, raises: [].} =
