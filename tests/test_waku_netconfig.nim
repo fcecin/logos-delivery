@@ -599,6 +599,23 @@ procSuite "Waku NetConfig":
       not MultiAddress.init("/ip4/1.2.3.4/tcp/0").get().isConcreteEndpoint()
       not MultiAddress.init("/ip4/0.0.0.0/udp/60001/quic-v1").get().isConcreteEndpoint()
 
+  test "isDialableTransport accepts only an endpoint that a peer can dial":
+    let dialable = [
+      "/ip4/1.2.3.4/tcp/60000", "/ip4/192.168.1.5/tcp/60000", "/ip6/::1/tcp/60000",
+      "/dns4/x.example.org/tcp/443/wss", "/dns4/x.example.org/tcp/443/tls/ws",
+      "/ip4/1.2.3.4/udp/60001/quic-v1", "/dns6/x.example.org/udp/60001/quic-v1",
+    ]
+    let others = [
+      "/unix/foo", "/dns4/a", "/dnsaddr/x.example.org", "/dnsaddr/x.example.org/tcp/1",
+      "/ip4/1.2.3.4", "/ip4/1.2.3.4/udp/60001", "/ip4/1.2.3.4/tcp/0",
+      "/ip4/0.0.0.0/tcp/60000", "/ip6/::/udp/60001/quic-v1",
+      "/ip4/1.2.3.4/tcp/80/unix/x",
+    ]
+    for text in dialable:
+      check MultiAddress.init(text).get().isDialableTransport()
+    for text in others:
+      check not MultiAddress.init(text).get().isDialableTransport()
+
 proc resolveMa(s: string): MultiAddress =
   MultiAddress.init(s).get()
 

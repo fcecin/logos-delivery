@@ -24,6 +24,12 @@ const MaxConnectionsPerPeer* = 2
 
 const MaxConnections* = 50
 
+const
+  # Inbound peers must not take all the slots of a node with a public address.
+  # Relay, Store, Filter and AutoNAT need free slots for their own dials.
+  OutboundReserveDivisor = 5
+  MinConnectionsForReserve = 20
+
 # One failed check of a public address can be a fault of the peers that did it.
 # So a confirmed address becomes unreachable when this many checks in a row fail.
 const UnconfirmThreshold = 2
@@ -62,6 +68,12 @@ proc primaryInterfaceProvider*(
       Ipv4Loopback
   let prefix = if ip.family == IpAddressFamily.IPv4: 32 else: 128
   @[InterfaceAddress.init(initTAddress(ip, Port(0)), prefix)]
+
+func outboundReserve(maxConnections: int): int =
+  ## The slots of the shared cap that inbound connections cannot take.
+  if maxConnections < MinConnectionsForReserve:
+    return 0
+  return maxConnections div OutboundReserveDivisor
 
 proc withWsTransport*(b: SwitchBuilder): SwitchBuilder =
   b.withTransport(
@@ -157,7 +169,9 @@ proc newWakuSwitch*(
   if maxIn > 0 and maxOut > 0:
     b = b.withMaxInOut(maxIn, maxOut)
   else:
-    b = b.withMaxConnections(maxConnections)
+    b = b.withMaxConnections(
+      maxConnections, outboundReserve = outboundReserve(maxConnections)
+    )
 
   if peerStoreCapacity.isSome():
     b = b.withPeerStore(peerStoreCapacity.get())

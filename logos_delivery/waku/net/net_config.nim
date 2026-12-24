@@ -100,6 +100,14 @@ func isConcreteEndpoint*(ma: MultiAddress): bool =
     return true
   return not ip.isWildcard()
 
+const WireTransport = mapOr(TCP, WebSockets, QUIC_V1)
+
+func isDialableTransport*(ma: MultiAddress): bool =
+  ## True for a TCP, WebSocket or QUIC v1 endpoint that a peer can dial.
+  ## The relay client of nim-libp2p accepts the same addresses of a relay.
+  ## A `/dnsaddr` name is no endpoint, because it can resolve to any address.
+  return WireTransport.match(ma) and not DNSADDR.matchPartial(ma) and ma.isDialableMA()
+
 proc isWsAddress*(ma: MultiAddress): bool =
   let
     isWs = ma.contains(multiCodec("ws")).get()

@@ -2,13 +2,18 @@
 
 {.push raises: [].}
 
-import std/net, results, chronos, libp2p/multiaddress, libp2p/nameresolving/nameresolver
+import
+  std/[net, sequtils],
+  results,
+  chronos,
+  libp2p/multiaddress,
+  libp2p/nameresolving/nameresolver
 import logos_delivery/waku/net/[nat_strategy, net_config]
 import logos_delivery/waku/waku_enr/capabilities
 import logos_delivery/waku/common/system_resolver
-import ./websocket_conf
+import ./[circuit_relay_conf, websocket_conf]
 
-export net, nat_strategy, websocket_conf
+export net, nat_strategy, circuit_relay_conf, websocket_conf
 
 type QuicConf* = object
   port*: Port
@@ -33,6 +38,7 @@ type TransportConf* = object
   dns4DomainName*: string
   dnsNameServers*: seq[IpAddress] ## Empty: the host's resolver.
   circuitRelayClient*: bool
+  circuitRelayHop*: CircuitRelayHopConf
 
 proc validate*(self: TransportConf): Result[void, string] =
   ## --ext-multiaddr-only announces only the --ext-multiaddr list. The list
@@ -60,6 +66,23 @@ proc parseExtMultiAddrs(self: TransportConf): Result[seq[MultiAddress], string] 
       return err("Invalid multiaddress provided: " & address)
     extMultiAddrs.add(ma)
   return ok(extMultiAddrs)
+
+func isExternalEndpoint(address: MultiAddress): bool =
+  ## True for an address that a peer can dial without a relay.
+  ## The operator can end it with the peer ID of this node.
+  let endpoint = address.stripPeerId()
+  return endpoint.isDialableTransport() or DNSADDR.match(endpoint)
+
+proc hasConfiguredExternalAddress*(self: TransportConf): bool =
+  ## True when the operator configured an external endpoint that a peer can dial.
+  ## Such a node takes no reservation on a relay.
+  if self.nat.kind == NatExtIp and not self.nat.extIp.isWildcard():
+    return true
+  if self.dns4DomainName != "":
+    return true
+  let extMultiAddrs = self.parseExtMultiAddrs().valueOr:
+    return false
+  return extMultiAddrs.anyIt(it.isExternalEndpoint())
 
 proc endpointConf*(self: TransportConf): Result[EndpointConf, string] =
   let extMultiAddrs = self.parseExtMultiAddrs().valueOr:
