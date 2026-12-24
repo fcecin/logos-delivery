@@ -6,7 +6,7 @@
 import results
 import std/[net, sequtils, strutils]
 import testutils/unittests, chronos
-import libp2p/[multiaddress, switch, wire]
+import libp2p/[address_manager, multiaddress, switch, wire]
 import libp2p/crypto/crypto as libp2pcrypto
 import libp2p/protocols/protocol
 import libp2p/stream/connection
@@ -227,7 +227,88 @@ procSuite "Announced addresses":
       node.switch.addressManager.mapperSources() == mappersAfterFirstStart
       ## The new grant is announced. The mapper got the configured address.
       node.announcedAddresses.anyIt("203.0.113.77" in $it and "62002" in $it)
+      ## The grant takes the place of the private address.
+      node.announcedAddresses.allIt("192.168.77.7" notin $it)
       recorders.allIt(Port(0) notin it.mappedInternal)
+    await node.stop()
+
+  asyncTest "a configured address stays announced in each state that a peer gives it":
+    let
+      direct = MultiAddress.init("/ip4/93.184.216.34/tcp/4001").get()
+      named = MultiAddress.init("/dns4/node.example.org/tcp/443/wss").get()
+      route = MultiAddress.init(CircuitAddr).get()
+      node = newTestWakuNode(
+        generateSecp256k1Key(),
+        parseIpAddress("0.0.0.0"),
+        extMultiAddrs = @[direct, named, route],
+        quicEnabled = false,
+      )
+      manager = node.switch.addressManager
+    manager.networkInterfaceProvider = privateInterfaceProvider
+    for _ in 0 ..< 2:
+      await node.start()
+      let
+        bound = MultiAddress.init(PrivateInterfaceIp, tcpProtocol, node.boundTcpPort())
+        announced = @[bound, direct, named, route]
+      check node.announcedAddresses == announced
+
+      ## An address that a peer could not dial comes last.
+      ## A relay route comes last when a peer confirmed a direct address.
+      for (state, expected) in [
+        (AddrState.Unreachable, @[bound, route, direct, named]),
+        (AddrState.Confirmed, announced),
+      ]:
+        for address in [direct, named]:
+          check manager.update(address, state)
+        await node.switch.refreshAddresses()
+        check:
+          node.switch.peerInfo.addrs == expected
+          node.announcedAddresses == expected
+      await node.stop()
+
+  asyncTest "each list that an observer gets has all the configured addresses":
+    ## The services of the switch publish the list that their observers get.
+    let
+      direct = MultiAddress.init("/ip4/93.184.216.34/tcp/4001").get()
+      named = MultiAddress.init("/dns4/node.example.org/tcp/443/wss").get()
+      node = newTestWakuNode(
+        generateSecp256k1Key(),
+        LoopbackIp,
+        extMultiAddrs = @[direct, named],
+        quicEnabled = false,
+      )
+    await node.start()
+    let bound = MultiAddress.init(LoopbackIp, tcpProtocol, node.boundTcpPort())
+    check node.announcedAddresses == @[bound, direct, named]
+    var published: seq[seq[MultiAddress]]
+    node.switch.localPeerInfo.addObserver(
+      proc(p: PeerInfo, kind: PeerInfoChangeKind) {.gcsafe, raises: [].} =
+        published.add(p.addrs)
+    )
+
+    check node.switch.addressManager.update(direct, AddrState.Unreachable)
+    await node.switch.refreshAddresses()
+    check published == @[@[bound, named, direct]]
+    await node.stop()
+
+  asyncTest "a relay route stays before a configured private address":
+    let
+      route = MultiAddress.init(CircuitAddr).get()
+      node = newTestWakuNode(
+        generateSecp256k1Key(), parseIpAddress("127.0.0.1"), quicEnabled = false
+      )
+    await node.start()
+    let bound = MultiAddress.init("/ip4/127.0.0.1/tcp/" & $node.boundTcpPort()).get()
+    check node.announcedAddresses == @[bound]
+
+    ## `AutoRelayService` also adds a mapper that puts the relay routes first.
+    let relayMapper = proc(
+        addrs: seq[MultiAddress]
+    ): Future[seq[MultiAddress]] {.gcsafe, async: (raises: [CancelledError]).} =
+      return @[route] & addrs
+    node.switch.addressManager.addMapper(relayMapper, AddrSource.Circuit)
+    await node.switch.refreshAddresses()
+    check node.announcedAddresses == @[route, bound]
     await node.stop()
 
   asyncTest "NAT maps the port a wildcard bind actually bound":

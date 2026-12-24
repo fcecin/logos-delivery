@@ -24,6 +24,10 @@ const MaxConnectionsPerPeer* = 2
 
 const MaxConnections* = 50
 
+# One failed check of a public address can be a fault of the peers that did it.
+# So a confirmed address becomes unreachable when this many checks in a row fail.
+const UnconfirmThreshold = 2
+
 logScope:
   topics = "waku switch"
 
@@ -139,6 +143,7 @@ proc newWakuSwitch*(
     .withAutonatV2Server()
     .withIdentifyPusher()
     .withWildcardResolver(false)
+    .withAddressManager(AddressManagerConfig(unconfirmThreshold: UnconfirmThreshold))
 
   # UPnP and NAT-PMP port mapping via libp2p's NATService.
   # The extip strategy stays static in NetConfig.
