@@ -15,7 +15,7 @@ proc defaultTestWakuFlags(): CapabilitiesBitfield =
     lightpush = false, filter = false, store = false, relay = true
   )
 
-suite "Waku NetConfig":
+procSuite "Waku NetConfig":
   asyncTest "Create NetConfig with default values":
     let conf = defaultTestKernelConf().resolveAll().get()
 
