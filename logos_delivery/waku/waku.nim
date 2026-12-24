@@ -10,7 +10,9 @@ import
   libp2p/protocols/pubsub/gossipsub,
   libp2p/protocols/ping,
   libp2p/services/autorelayservice,
-  libp2p/[peerid, switch, wire],
+  libp2p/services/hpservice,
+  libp2p/stream/connection,
+  libp2p/[peerid, switch],
   eth/p2p/discoveryv5/enr,
   eth/p2p/discoveryv5/node as discv5_node,
   eth/net/utils,
@@ -170,6 +172,7 @@ proc setupSwitchServices(waku: Waku, relayClient: CircuitRelayClient) =
     DualAutonatService.new(rng),
     autoRelayService,
     hasExternalAddress = hasExternalAddress,
+    dcutrEnabled = transport.dcutr,
     forceReachability = transport.forceReachability,
     onReachability = onReachability,
     onAutoRelayStopped = onAutoRelayStopped,
@@ -180,6 +183,14 @@ proc setupSwitchServices(waku: Waku, relayClient: CircuitRelayClient) =
   node.switch.services.add(Service(waku.reachabilityService))
   if not hopService.isNil():
     node.switch.services.add(Service(hopService))
+  if transport.dcutr:
+    # The close of a relayed connection ends its streams, so a Store request ends first.
+    let config = HPServiceConfig(
+      shouldCloseRelay: proc(conn: RawConn): bool {.gcsafe, raises: [].} =
+        return not node.peerManager.hasActiveStoreRequest(conn.peerId)
+    )
+    # AutoNAT and AutoRelay have their own service, so this one only does the upgrades.
+    node.switch.services.add(Service(HPService.new(config = config)))
 
 ## Initialisation
 
