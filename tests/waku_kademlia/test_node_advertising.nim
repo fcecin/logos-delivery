@@ -5,7 +5,7 @@ import testutils/unittests, chronos, results
 import mix_rln_spam_protection/module_api
 import libp2p/extended_peer_record
 import libp2p/protocols/service_discovery/types as sd_types
-import libp2p/protocols/kademlia/types
+import libp2p/protocols/kademlia/[protobuf, store, types]
 import libp2p/protocols/connectivity/autonat/types as autonat_types
 import libp2p_mix, libp2p_mix/curve25519
 import
@@ -39,10 +39,12 @@ proc selfRecordKey(node: WakuNode): RecordKey =
 
 proc publishedRecord(node: WakuNode): Opt[ExtendedPeerRecord] =
   ## The self record the protocol stored in its own table.
-  let disco = node.wakuKademlia.protocol
-  let entry = disco.dataTable.get(node.selfRecordKey()).valueOr:
-    return Opt.none(ExtendedPeerRecord)
-  let record = SignedExtendedPeerRecord.decode(entry.value.toBytes()).valueOr:
+  let store = node.wakuKademlia.protocol.store
+  let stored = store
+    .getValue(node.selfRecordKey(), UnixTimestamp.now())
+    .expect("a DHT store that can be read").valueOr:
+      return Opt.none(ExtendedPeerRecord)
+  let record = SignedExtendedPeerRecord.decode(stored.record.value.toBytes()).valueOr:
     return Opt.none(ExtendedPeerRecord)
   Opt.some(record.data)
 
@@ -109,7 +111,9 @@ suite "Waku Kademlia node advertising":
     await node.stop()
     check not node.isAdvertised(service)
     ## The stored record survives the stop. Delete it so the restart must publish anew.
-    node.wakuKademlia.protocol.dataTable.del(node.selfRecordKey())
+    node.wakuKademlia.protocol.store.delValue(node.selfRecordKey()).expect(
+      "a DHT store that can be changed"
+    )
 
     await node.start()
     check node.isAdvertised(service)
@@ -163,9 +167,9 @@ suite "Waku Kademlia node advertising":
       node.isAdvertised(first)
 
     let addrs = node.switch.peerInfo.addrs
-    node.switch.peerInfo.addrs = @[]
+    node.switch.localPeerInfo.publishAddrs(@[])
     let res = await backend.startAdvertising(key, @[2'u8], @[])
-    node.switch.peerInfo.addrs = addrs
+    node.switch.localPeerInfo.publishAddrs(addrs)
     check:
       res.isErr()
       not node.isAdvertised(first)
@@ -257,7 +261,8 @@ suite "Waku Kademlia node advertising":
     check signed.data.services.anyIt(it.id == MixProtocolID)
 
     ## An address change makes libp2p publish its self record again.
-    node.switch.peerInfo.notifyObservers()
+    let added = MultiAddress.init("/ip4/10.1.2.3/tcp/60123").get()
+    node.switch.localPeerInfo.publishAddrs(node.switch.peerInfo.addrs & added)
     checkUntilTimeout:
       node.publishedRecord().isSome()
     check:
@@ -337,7 +342,8 @@ suite "Waku Kademlia node advertising":
     )
 
     ## A change of another part of the record does not end the hold.
-    node.switch.peerInfo.notifyObservers()
+    let added = MultiAddress.init("/ip4/10.1.2.3/tcp/60123").get()
+    node.switch.localPeerInfo.publishAddrs(node.switch.peerInfo.addrs & added)
     await sleepAsync(500.milliseconds)
     check not node.wakuKademlia.protocol.advertiser.providedAdverts.hasKey(
       LogosDeliveryServiceId.hashServiceId()
@@ -427,10 +433,9 @@ suite "Waku Kademlia node advertising":
       node.advertisedAddresses(LogosDeliveryServiceId).len > 0
       node.advertisedAddresses(LogosDeliveryServiceId) == node.announcedAddresses
 
-    ## What PeerInfo.update does once the address mappers give other addresses.
+    ## What a refresh of the switch does once the address mappers give other addresses.
     let moved = @[MultiAddress.init("/ip4/10.1.2.3/tcp/60123").get()]
-    node.switch.peerInfo.addrs = moved
-    node.switch.peerInfo.notifyObservers()
+    node.switch.localPeerInfo.publishAddrs(moved)
     check node.announcedAddresses == moved
     checkUntilTimeout:
       node.advertisedAddresses(LogosDeliveryServiceId) == moved

@@ -75,7 +75,7 @@ proc requestAll*(
   for record in records:
     if not self.switch.peerStore.peerExists(record.peerId):
       logos_delivery_rendezvous_peer_found.inc()
-    if record.peerId == self.switch.peerInfo.peerId:
+    if record.peerId == self.switch.peerId:
       continue
     # A stale registration must not replace the addresses of a newer Mix hop.
     if record.seqNo < self.switch.peerStore[MixRecordSeqBook][record.peerId]:

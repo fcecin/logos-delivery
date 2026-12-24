@@ -71,6 +71,12 @@ proc newTestSwitch*(
   let peerAddr = address.get(MultiAddress.init("/ip4/127.0.0.1/tcp/0").get())
   return newStandardSwitch(privKey = Opt.some(peerKey), addrs = peerAddr)
 
+proc publishAddrs*(localPeerInfo: LocalPeerInfo, addrs: seq[MultiAddress]) =
+  ## Replaces the announced addresses until the next refresh of the switch.
+  let resolution =
+    AddressResolution(revision: localPeerInfo.addressRevision, addrs: addrs)
+  discard localPeerInfo.publishAddresses(resolution).expect("published addresses")
+
 # Waku message
 
 export waku_core.DefaultPubsubTopic, waku_core.DefaultContentTopic

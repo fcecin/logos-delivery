@@ -1,6 +1,7 @@
 {.push raises: [].}
 
 import
+  std/sequtils,
   chronicles,
   json_serialization,
   json_serialization/pkg/results,
@@ -279,7 +280,7 @@ func `==`*(a, b: WakuPeer): bool {.inline.} =
 proc init*(T: type WakuPeer, peerInfo: RemotePeerInfo): WakuPeer =
   result = WakuPeer(
     multiaddr: constructMultiaddrStr(peerInfo),
-    protocols: peerInfo.protocols,
+    protocols: peerInfo.protocols.mapIt($it),
     shards: peerInfo.getShards(),
     connected: peerInfo.connectedness,
     agent: peerInfo.agent,
@@ -291,7 +292,7 @@ proc init*(T: type WakuPeer, pubsubPeer: PubSubPeer, pm: PeerManager): WakuPeer 
   let peerInfo = pm.getPeer(pubsubPeer.peerId)
   result = WakuPeer(
     multiaddr: constructMultiaddrStr(peerInfo),
-    protocols: peerInfo.protocols,
+    protocols: peerInfo.protocols.mapIt($it),
     shards: peerInfo.getShards(),
     connected: peerInfo.connectedness,
     agent: peerInfo.agent,

@@ -115,7 +115,7 @@ type ExternalServiceDiscovery* = ref object of IPeerDiscovery
     ## The records of other clusters are refused, see `advertisedServing`.
   announceWanted: AsyncEvent
   announceLoop: Future[void]
-  observedPeerInfo: PeerInfo
+  observedPeerInfo: LocalPeerInfo
   addressObserver: PeerInfoObserver
     ## Set while running: the plugin publishes the record it was handed and
     ## never refreshes it, so adverts are re-signed when the addresses move.
@@ -158,7 +158,7 @@ proc admitPeers(self: ExternalServiceDiscovery, peers: seq[DiscoveredPeer]) =
   for peer in peers:
     let peerId = PeerId.init(peer.peerId).valueOr:
       continue
-    if peerId == peerManager.switch.peerInfo.peerId:
+    if peerId == peerManager.switch.peerId:
       continue
     let
       info = peer.toRemotePeerInfo(self.ownClusterId)
@@ -302,7 +302,7 @@ proc signRecord(
   let serviceId = key[ServiceKeyPrefix.len ..^ 1]
   let peerInfo = ?GetNodePeerInfo.request(self.nodeCtx)
   let nodeKey = ?GetNodeKey.request(self.nodeCtx)
-  signedServiceRecord(peerInfo, nodeKey, serviceId, data, extraServices)
+  signedServiceRecord(peerInfo.current(), nodeKey, serviceId, data, extraServices)
 
 proc resignAll(self: ExternalServiceDiscovery) =
   ## Every advert is handed to the plugin again, stopped first and signed
@@ -321,7 +321,9 @@ proc observeAddresses(self: ExternalServiceDiscovery) =
     return
   if peerInfo.isNil():
     return
-  self.addressObserver = proc(p: PeerInfo) {.gcsafe, raises: [].} =
+  self.addressObserver = proc(
+      p: PeerInfo, kind: PeerInfoChangeKind
+  ) {.gcsafe, raises: [].} =
     if self.running and self.adverts.len > 0:
       debug "node addresses changed, re-signing external adverts",
         adverts = self.adverts.len

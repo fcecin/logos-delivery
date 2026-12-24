@@ -22,7 +22,7 @@ import
 proc pingServer(clientClosed: Future[void], wrongAnswer: bool): LPProtocol =
   ## Answers one ping, with wrong data when `wrongAnswer` is set.
   ## Completes `clientClosed` when the client closes its side of the stream.
-  proc handle(stream: Stream, proto: string) {.async: (raises: [CancelledError]).} =
+  proc handle(stream: Stream, proto: ProtoCodec) {.async: (raises: [CancelledError]).} =
     var buf: array[32, byte]
     try:
       await stream.readExactly(addr buf[0], buf.len)

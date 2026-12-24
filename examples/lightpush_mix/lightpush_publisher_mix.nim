@@ -158,7 +158,7 @@ proc setupAndPublish(rng: crypto.Rng, conf: LightPushMixConf) {.async.} =
     else:
       conn = node.wakuMix.toConnection(
         MixDestination.exitNode(dPeerId), # destination lightpush peer
-        WakuLightPushCodec, # protocol codec which will be used over the mix connection
+        $WakuLightPushCodec, # protocol codec which will be used over the mix connection
         MixParameters(
           expectReply: Opt.some(true), numSurbs: Opt.some(MixLightpushSurbs)
         ), # mix parameters indicating we expect a single reply

@@ -115,7 +115,7 @@ proc completeCmdArg*(T: type chronos.Duration, val: string): seq[string] =
   return @[]
 
 proc areProtocolsSupported(
-    toValidateProtocols: seq[string], nodeProtocols: seq[string]
+    toValidateProtocols: seq[string], nodeProtocols: seq[ProtoCodec]
 ): bool =
   ## Checks if all toValidateProtocols are contained in nodeProtocols.
   ## nodeProtocols contains the full list of protocols currently informed by the node under analysis.
@@ -128,7 +128,7 @@ proc areProtocolsSupported(
 
     var protocolSupported = false
     for nodeProtocol in nodeProtocols:
-      if nodeProtocol.startsWith(protocolTag):
+      if ($nodeProtocol).startsWith(protocolTag):
         info "The node supports the protocol", supported_protocol = nodeProtocol
         numOfSupportedProt += 1
         protocolSupported = true

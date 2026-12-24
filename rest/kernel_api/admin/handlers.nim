@@ -71,7 +71,7 @@ proc tuplesToWakuPeers(peers: var WakuPeers, peersTup: seq[PeerProtocolTuple]) =
     )
 
 proc populateAdminPeerInfo(
-    peers: var WakuPeers, node: WakuNode, codec: Opt[string] = Opt.none(string)
+    peers: var WakuPeers, node: WakuNode, codec: Opt[ProtoCodec] = Opt.none(ProtoCodec)
 ) =
   if codec.isNone():
     peers = node.peerManager.switch.peerStore.peers().mapIt(WakuPeer.init(it))
@@ -81,7 +81,7 @@ proc populateAdminPeerInfo(
       .mapIt(
         (
           multiaddr: constructMultiaddrStr(it),
-          protocol: codec.get(),
+          protocol: $codec.get(),
           shards: it.getShards(),
           connected: it.connectedness,
           agent: it.agent,
@@ -95,7 +95,9 @@ proc populateAdminPeerInfoForAll(node: WakuNode): WakuPeers =
   populateAdminPeerInfo(peers, node)
   return peers
 
-proc populateAdminPeerInfoForCodecs(node: WakuNode, codecs: seq[string]): WakuPeers =
+proc populateAdminPeerInfoForCodecs(
+    node: WakuNode, codecs: seq[ProtoCodec]
+): WakuPeers =
   var peers: WakuPeers = @[]
 
   for codec in codecs:
@@ -363,20 +365,12 @@ proc installAdminV1GetPeersHandler(router: var RestRouter, node: WakuNode) =
       stat
 
     var protoStats = initOrderedTable[string, int]()
-    protoStats[WakuRelayCodec] = peers.countIt(it.protocols.contains(WakuRelayCodec))
-    protoStats[WakuFilterSubscribeCodec] =
-      peers.countIt(it.protocols.contains(WakuFilterSubscribeCodec))
-    protoStats[WakuFilterPushCodec] =
-      peers.countIt(it.protocols.contains(WakuFilterPushCodec))
-    protoStats[WakuStoreCodec] = peers.countIt(it.protocols.contains(WakuStoreCodec))
-    protoStats[WakuLightPushCodec] =
-      peers.countIt(it.protocols.contains(WakuLightPushCodec))
-    protoStats[WakuLegacyLightPushCodec] =
-      peers.countIt(it.protocols.contains(WakuLegacyLightPushCodec))
-    protoStats[WakuPeerExchangeCodec] =
-      peers.countIt(it.protocols.contains(WakuPeerExchangeCodec))
-    protoStats[WakuReconciliationCodec] =
-      peers.countIt(it.protocols.contains(WakuReconciliationCodec))
+    for codec in [
+      WakuRelayCodec, WakuFilterSubscribeCodec, WakuFilterPushCodec, WakuStoreCodec,
+      WakuLightPushCodec, WakuLegacyLightPushCodec, WakuPeerExchangeCodec,
+      WakuReconciliationCodec,
+    ]:
+      protoStats[$codec] = peers.countIt(it.protocols.contains($codec))
 
     stats["By Protocols"] = protoStats
 

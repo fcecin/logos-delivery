@@ -21,9 +21,9 @@ func agentLabel*(agent: string): string =
       return known
   return OtherLabel
 
-func codecLabel*(codec: string): string =
+func codecLabel*(codec: ProtoCodec): string =
   if codec in WakuCodecs:
-    return codec
+    return $codec
   return OtherLabel
 
 func enumLabel*[E: enum](value: E): string =

@@ -44,6 +44,17 @@ method handles*(
 ): bool {.gcsafe, raises: [].} =
   self.quic.handles(address)
 
+proc withinBudget(
+    self: QuicDialBudget,
+    dial: Future[RawConn].Raising([transport.TransportError, CancelledError]),
+): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
+  try:
+    return await dial.wait(self.dialTimeout)
+  except AsyncTimeoutError as e:
+    raise newException(
+      TransportDialError, "quic dial timed out after " & $self.dialTimeout, e
+    )
+
 method dial*(
     self: QuicDialBudget,
     hostname: string,
@@ -51,16 +62,22 @@ method dial*(
     peerId: Opt[PeerId] = Opt.none(PeerId),
     dir: Direction = Direction.Out,
 ): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
+  let dial = self.quic.dial(hostname, address, peerId, dir)
   # An inbound-direction dial is DCUtR's hole punch, which loops until DCUtR
   # cancels it.
   if dir != Direction.Out:
-    return await self.quic.dial(hostname, address, peerId, dir)
-  try:
-    return await self.quic.dial(hostname, address, peerId, dir).wait(self.dialTimeout)
-  except AsyncTimeoutError as e:
-    raise newException(
-      TransportDialError, "quic dial timed out after " & $self.dialTimeout, e
-    )
+    return await dial
+  return await self.withinBudget(dial)
+
+method dialEphemeral*(
+    self: QuicDialBudget,
+    hostname: string,
+    address: MultiAddress,
+    peerId: Opt[PeerId] = Opt.none(PeerId),
+): Future[RawConn] {.async: (raises: [transport.TransportError, CancelledError]).} =
+  ## A dial from a new UDP socket, which an AutoNAT dial-back needs.
+  # The base method calls `dial`, which shares the socket of the listener.
+  return await self.withinBudget(self.quic.dialEphemeral(hostname, address, peerId))
 
 method upgrade*(
     self: QuicDialBudget, conn: RawConn, peerId: Opt[PeerId]
@@ -87,8 +104,8 @@ proc install*(
   )
   let dialer = DeliveryDialer(
     DeliveryDialer.new(
-      switch.peerInfo.peerId, switch.connManager, switch.peerStore, transports,
-      switch.ms, switch.nameResolver,
+      switch.peerId, switch.connManager, switch.peerStore, transports, switch.ms,
+      switch.nameResolver,
     )
   )
   dialer.abortEvent = newAsyncEvent()
@@ -148,7 +165,7 @@ method dial*(
     self: DeliveryDialer,
     peerId: PeerId,
     addrs: seq[MultiAddress],
-    protos: seq[string],
+    protos: seq[ProtoCodec],
     forceDial = false,
 ): Future[Stream] {.async: (raises: [DialFailedError, CancelledError]).} =
   let dial = procCall Dialer(self).dial(peerId, sortQuicFirst(addrs), protos, forceDial)

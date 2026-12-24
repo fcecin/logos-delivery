@@ -494,7 +494,9 @@ suite "Waku Lightpush Client - response size":
     let
       serverSwitch = newTestSwitch()
       clientSwitch = newTestSwitch()
-    proc reply(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+    proc reply(
+        conn: Connection, proto: ProtoCodec
+    ) {.async: (raises: [CancelledError]).} =
       try:
         let buf = await conn.readLp(int(DefaultMaxWakuMessageSize) * 2)
         let req = LightpushRequest.decode(buf).valueOr:
@@ -582,7 +584,7 @@ suite "Waku Lightpush Client request timeout":
     wasReset {.threadvar.}: Future[bool]
 
   proc unresponsiveHandler(
-      conn: Connection, proto: string
+      conn: Connection, proto: ProtoCodec
   ) {.async: (raises: [CancelledError]).} =
     var buf: array[32, byte]
     try:
@@ -818,7 +820,7 @@ suite "Waku Lightpush Client request timeout":
   asyncTest "a reply without remote EOF does not hang stream teardown":
     let holdOpen = newAsyncEvent()
     proc noEofHandler(
-        conn: Connection, proto: string
+        conn: Connection, proto: ProtoCodec
     ) {.async: (raises: [CancelledError]).} =
       try:
         let raw = await conn.readLp(int(DefaultMaxWakuMessageSize) * 2)

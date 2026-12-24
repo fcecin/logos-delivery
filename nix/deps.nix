@@ -75,8 +75,8 @@
 
   bearssl = pkgs.fetchgit {
     url = "https://github.com/status-im/nim-bearssl";
-    rev = "b6c9a38964a574f6bc51f69efaf8fb2fedea905e";
-    sha256 = "0cv4g2l1pk97qgyy53nqyabpnayr8qx6fw35vjs08zs6af05c4fm";
+    rev = "38a5622be728fb083f6fe55c124502995b2f4e3d";
+    sha256 = "1adk164l8xk3mdxcqfic9man7bmbl90bsvgkpfdyhif0v2ffy1lw";
     fetchSubmodules = true;
   };
 
@@ -96,8 +96,8 @@
 
   chronos = pkgs.fetchgit {
     url = "https://github.com/status-im/nim-chronos";
-    rev = "0de7b335d0ad5557ad5ba71a4b7662f7b201750e";
-    sha256 = "1g2aml18f47qayg8ckl38l6i3dmvxdz2zcjf0gxim9dzzs0kam0m";
+    rev = "4df99a511ad12ee90fe758004c22d9e6fac83e60";
+    sha256 = "0jgmq61kdyf7aa08kczj8rwr3rc86h3yqy0fia1wl68g18lziir9";
     fetchSubmodules = true;
   };
 
@@ -187,8 +187,8 @@
 
   lsquic = pkgs.fetchgit {
     url = "https://github.com/vacp2p/nim-lsquic";
-    rev = "f09db7565f79327c76faff547b1a33bfaf68d047";
-    sha256 = "1kn468r17szslqbv31s46pyxa0hjcgdckd3ksv4vm2zhk700lxs7";
+    rev = "e20f04505d5d3d72956341ce9ef21a2ff904fcb0";
+    sha256 = "02qw815xjwrxyvw8m7v9lvd4k8fdw18hp4k26fw0jyiy7k1ca8wl";
     fetchSubmodules = true;
   };
 
@@ -257,15 +257,15 @@
 
   websock = pkgs.fetchgit {
     url = "https://github.com/status-im/nim-websock";
-    rev = "3f7ec0e0241f0abe6b4d6a124c6a2b6755c4b9da";
-    sha256 = "1dik9gmivzbhk111hyh2phb1jgwbgr1x1vivnn8khm81jxmg7ynm";
+    rev = "828709b9b2e4672f6909c5eafe9d455dde6f0731";
+    sha256 = "1s53455y377db3nwpsw8divxgzd246ks1yvpng8rdq7q9x2w9gsd";
     fetchSubmodules = true;
   };
 
   json_rpc = pkgs.fetchgit {
     url = "https://github.com/status-im/nim-json-rpc";
-    rev = "07a7e2fe5df53f9fccc8f91c81892112a289de0b";
-    sha256 = "19r2xkdr92hamhc6y7lscl32gnfgwqdvr47bhhwizdf42l1k0bbp";
+    rev = "cf506daf71fcfe85c4f8ac6a9571c6a561e8d6fd";
+    sha256 = "0c53isl358kkc4y3rfnj8fi9g2g8wybs841kqhaidxd2k270gp6r";
     fetchSubmodules = true;
   };
 
@@ -277,16 +277,16 @@
   };
 
   libp2p = pkgs.fetchgit {
-    url = "https://github.com/vacp2p/nim-libp2p";
-    rev = "7a92a5b1991c7cdaa6b1a74fee5ff43aa9591acf";
-    sha256 = "13gv0d4qfnn0w99g5vn87m4h0idk2m2s6w29sp43r0ybql3cfg7g";
+    url = "https://github.com/fcecin/nim-libp2p";
+    rev = "6564a209a826463b6584d7e3f145d136e0f838c4";
+    sha256 = "1wy3pza1a1dl2y0jjxgv3p8hqi3pyc3ic73a5ksi4ylz5yadq3gc";
     fetchSubmodules = true;
   };
 
   libp2p_mix = pkgs.fetchgit {
-    url = "https://github.com/logos-co/nim-libp2p-mix";
-    rev = "ed6a72a990143cfc6b667223c7d0c38e408b348e";
-    sha256 = "0iig8p3jbdd2hm27xw7mgfqb7yzs42d1f5a68jfzdqw05mzb6mzr";
+    url = "https://github.com/fcecin/nim-libp2p-mix";
+    rev = "ed253de4b46fadc659241ee2c4ddb9e9efac1077";
+    sha256 = "0yp3vkz4wvwgxhh16bgb928w9m2wys45x5xf0vqxvpvr261f770p";
     fetchSubmodules = true;
   };
 

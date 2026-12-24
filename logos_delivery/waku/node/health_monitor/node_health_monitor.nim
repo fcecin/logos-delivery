@@ -8,7 +8,7 @@ import
   libp2p/protocols/rendezvous,
   libp2p/protocols/pubsub,
   libp2p/protocols/pubsub/rpc/messages,
-  libp2p_mix/pool,
+  libp2p_mix/[mix_protocol, pool],
   logos_delivery/api/types,
   logos_delivery/api/events/kernel_events,
   # EventConnectionStatusChange
@@ -100,13 +100,13 @@ func getHealth*(report: HealthReport, kind: WakuProtocol): ProtocolHealth =
   # Shouldn't happen, but if it does, then assume protocol is not mounted
   return ProtocolHealth.init(kind)
 
-proc countCapablePeers(hm: NodeHealthMonitor, codec: string): int =
+proc countCapablePeers(hm: NodeHealthMonitor, codec: ProtoCodec): int =
   if isNil(hm.node.peerManager):
     return 0
 
   return hm.node.peerManager.getCapablePeersCount(codec)
 
-proc countSelectablePeers(hm: NodeHealthMonitor, codec: string): int =
+proc countSelectablePeers(hm: NodeHealthMonitor, codec: ProtoCodec): int =
   if isNil(hm.node.peerManager):
     return 0
 

@@ -219,7 +219,7 @@ proc pushToPeer(
 
   debug "Published successful", peerId = shortLog(peerId), stream
   logos_delivery_service_network_bytes.inc(
-    amount = buffer.len().int64, labelValues = [WakuFilterPushCodec, "out"]
+    amount = buffer.len().int64, labelValues = [codecLabel(WakuFilterPushCodec), "out"]
   )
 
   return ok()
@@ -323,7 +323,9 @@ proc handleMessage*(
         target_peer_ids = subscribedPeers.mapIt(shortLog(it))
 
 proc initProtocolHandler(wf: WakuFilter) =
-  proc handler(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+  proc handler(
+      conn: Connection, proto: ProtoCodec
+  ) {.async: (raises: [CancelledError]).} =
     debug "Filter subscribe request handler triggered",
       peerId = shortLog(conn.peerId), conn
 
@@ -342,7 +344,8 @@ proc initProtocolHandler(wf: WakuFilter) =
         return
 
       logos_delivery_service_network_bytes.inc(
-        amount = buf.len().int64, labelValues = [WakuFilterSubscribeCodec, "in"]
+        amount = buf.len().int64,
+        labelValues = [codecLabel(WakuFilterSubscribeCodec), "in"],
       )
 
       let request = FilterSubscribeRequest.decode(buf).valueOr:
@@ -414,7 +417,7 @@ proc new*(
     except CatchableError:
       error "onPeerEventHandler failed",
         remote_peer_id = shortLog(peerId),
-        event = event,
+        event = event.kind,
         error = getCurrentExceptionMsg()
 
   peerManager.addExtPeerEventHandler(peerEventHandler, PeerEventKind.Left)

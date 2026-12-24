@@ -33,7 +33,7 @@ proc newTokenBucket*(
   )
 
 proc checkUsage(
-    t: var TokenBucket, proto: string, now = Moment.now()
+    t: var TokenBucket, proto: ProtoCodec, now = Moment.now()
 ): bool {.raises: [].} =
   if not t.tryConsume(1, now):
     return false
@@ -41,7 +41,7 @@ proc checkUsage(
   return true
 
 proc checkUsage(
-    t: var Opt[TokenBucket], proto: string, now = Moment.now()
+    t: var Opt[TokenBucket], proto: ProtoCodec, now = Moment.now()
 ): bool {.raises: [].} =
   if t.isNone():
     return true
@@ -51,7 +51,7 @@ proc checkUsage(
 
 template checkUsageLimit*(
     t: var Opt[TokenBucket] | var TokenBucket,
-    proto: string,
+    proto: ProtoCodec,
     conn: Connection,
     bodyWithinLimit, bodyRejected: untyped,
 ) =

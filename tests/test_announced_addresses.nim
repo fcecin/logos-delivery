@@ -50,13 +50,13 @@ method close(self: RecordingMapper) {.async: (raises: []), gcsafe.} =
   discard
 
 type UpdateBeforeBind = ref object of Service
-  ## Calls peerInfo.update() before the transports bind, as libp2p's AutonatService
-  ## does in production. The base mapper must drop port-0 entries in that update.
+  ## Resolves the addresses before the transports bind, as the AutoTLS service can.
+  ## The base mapper must drop port-0 entries in that run.
 
 method start(
     self: UpdateBeforeBind, switch: Switch
 ) {.async: (raises: [CancelledError, LPError]).} =
-  await switch.peerInfo.update()
+  discard await switch.addressManager.resolve()
 
 method stop(
     self: UpdateBeforeBind, switch: Switch
@@ -100,9 +100,9 @@ procSuite "Announced addresses":
       generateSecp256k1Key(), parseIpAddress("0.0.0.0"), Port(0), quicEnabled = false
     )
     let probe = AddressProbe(switch: node.switch)
-    probe.codec = "/waku/test/address-probe/1.0.0"
+    probe.codec = ProtoCodec("/waku/test/address-probe/1.0.0")
     probe.handler = proc(
-        stream: Stream, proto: string
+        stream: Stream, proto: ProtoCodec
     ) {.async: (raises: [CancelledError]).} =
       discard
     node.switch.mount(probe)
@@ -165,17 +165,18 @@ procSuite "Announced addresses":
 
     let circuit = MultiAddress.init(CircuitAddr).get()
     var injecting = true
-    node.switch.peerInfo.addressMappers.add(
+    node.switch.addressManager.addMapper(
       proc(
           addrs: seq[MultiAddress]
       ): Future[seq[MultiAddress]] {.gcsafe, async: (raises: [CancelledError]).} =
         if injecting:
           return @[circuit] & addrs
-        return addrs
+        return addrs,
+      AddrSource.Circuit,
     )
 
     ## The service's own update carries the route.
-    await node.switch.peerInfo.update()
+    await node.switch.refreshAddresses()
     check:
       circuit in node.switch.peerInfo.addrs
       circuit in node.announcedAddresses
@@ -185,7 +186,7 @@ procSuite "Announced addresses":
     ## The stale route stays until the next update.
     injecting = false
     check circuit in node.announcedAddresses ## stale until next update
-    await node.switch.peerInfo.update() ## any later natural commit
+    await node.switch.refreshAddresses() ## any later natural commit
     check:
       circuit notin node.switch.peerInfo.addrs
       circuit notin node.announcedAddresses
@@ -215,15 +216,15 @@ procSuite "Announced addresses":
     node.switch.services.add(Service(UpdateBeforeBind()))
 
     await node.start()
-    let mappersAfterFirstStart = node.switch.peerInfo.addressMappers.len
+    let mappersAfterFirstStart = node.switch.addressManager.mapperSources()
     check node.announcedAddresses.anyIt("203.0.113.77" in $it and "62001" in $it)
     await node.stop()
 
     grantPort = Port(62002)
     await node.start()
     check:
-      ## The mapper count stays flat across restarts.
-      node.switch.peerInfo.addressMappers.len == mappersAfterFirstStart
+      ## The mappers stay the same across restarts.
+      node.switch.addressManager.mapperSources() == mappersAfterFirstStart
       ## The new grant is announced. The mapper got the configured address.
       node.announcedAddresses.anyIt("203.0.113.77" in $it and "62002" in $it)
       recorders.allIt(Port(0) notin it.mappedInternal)
@@ -260,8 +261,8 @@ procSuite "Announced addresses":
     await node.stop()
 
   asyncTest "a fixed port is mapped in both mapper runs and announced once":
-    ## Production binds a fixed port and AutonatService updates peerInfo during the
-    ## bind, so the mappers run twice. Both runs map the configured port, never 0.
+    ## Production binds a fixed port, and a service can resolve the addresses before
+    ## the bind, so the mappers run twice. Both runs map the configured port, never 0.
     var recorders: seq[RecordingMapper]
     let grantIp = parseIpAddress("203.0.113.77")
     let factory = proc(mode: PortMappingMode): Opt[PortMapper] {.gcsafe, raises: [].} =
@@ -308,7 +309,7 @@ procSuite "Announced addresses":
       @[MultiAddress.init("/ip4/192.168.9.9/tcp/" & $bound).get()]
 
     primary = parseIpAddress("192.168.9.10")
-    await node.switch.peerInfo.update()
+    await node.switch.refreshAddresses()
     check node.announcedAddresses ==
       @[MultiAddress.init("/ip4/192.168.9.10/tcp/" & $bound).get()]
     await node.stop()
@@ -320,7 +321,7 @@ procSuite "Announced addresses":
     let committed = node.switch.peerInfo.addrs
 
     node.announcedAddresses = @[]
-    await node.switch.peerInfo.update()
+    await node.switch.refreshAddresses()
     check node.announcedAddresses.len == 0 ## unchanged commit, observer silent
 
     node.copyCommittedAddresses()
@@ -345,7 +346,7 @@ procSuite "Announced addresses":
       extMultiAddrsOnly = true,
     )
     ## The override is active from construction, before any start.
-    check node.switch.peerInfo.announcedAddrs == @[ext]
+    check node.switch.addressManager.announcedAddrs == @[ext]
 
     node.switch.services.add(Service(UpdateBeforeBind()))
     node.switch.services.add(

@@ -406,11 +406,12 @@ suite "WakuNode - Relay":
     (await node2.mountRelay()).isOkOr:
       assert false, "Failed to mount relay"
 
-    #delete websocket peer address
-    # TODO: a better way to find the index - this is too brittle
-    node2.switch.peerInfo.listenAddrs.delete(0)
+    # node1 knows only the WebSocket address, which its TCP transport cannot dial.
+    let peer2 = node2.switch.peerInfo.toRemotePeerInfo()
+    peer2.addrs.keepItIf("/ws" in $it)
+    check peer2.addrs.len > 0
 
-    await node1.connectToNodes(@[node2.switch.peerInfo.toRemotePeerInfo()])
+    await node1.connectToNodes(@[peer2])
 
     var completionFut = newFuture[bool]()
     proc relayHandler(
@@ -940,7 +941,7 @@ suite "WakuNode - Relay":
     # A stream that the relay peer limit refuses ends for the dialler in the
     # same way as one that the handler closes, and this handler can count them.
     proc refusing(
-        stream: Connection, proto: string
+        stream: Connection, proto: ProtoCodec
     ) {.async: (raises: [CancelledError]).} =
       opened[].inc()
       await stream.close()
