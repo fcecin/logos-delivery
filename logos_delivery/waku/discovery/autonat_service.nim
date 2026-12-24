@@ -30,7 +30,7 @@ type DualAutonatService* = ref object of Service
   ## Uses AutoNAT v2 while two outbound peers support it, and AutoNAT v1 before that.
   ## Only one of the two versions runs, so the last result is always the valid one.
   ## The peers on one public IP address count as one peer.
-  autonatService*: AutonatService
+  autonatService: AutonatService
   autonatV2Service: AutonatV2Service
   reachabilityObservers*: ReachabilityObservers
     ## The subscribers of each result that is not `Unknown`.
