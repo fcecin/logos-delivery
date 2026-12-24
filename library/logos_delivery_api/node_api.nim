@@ -10,7 +10,7 @@ import
   logos_delivery/waku/api/events/health_events,
   logos_delivery/waku/api/events/peer_events,
   logos_delivery/waku/api/events/node_events,
-  logos_delivery/api/conf/logos_delivery_conf_json,
+  library/conf/json_conf,
   logos_delivery/waku/factory/preset_registry,
   logos_delivery/waku/rln/rln_lez/transport,
   rest/rest_service,
@@ -145,7 +145,7 @@ proc restOf(self: LogosDelivery): RestService =
 proc logosdelivery_create_node(
     configJson: string
 ): Future[Result[LogosDelivery, string]] {.ffiCtor.} =
-  let conf = parseLogosDeliveryConf(configJson).valueOr:
+  let parsed = parseLogosDeliveryConfWithWarnings(configJson, logWarnings = false).valueOr:
     # Do not log configJson: it can hold private keys and RLN passwords.
     error "Failed to parse Logos Delivery configuration JSON", error = error
     return err("failed parseLogosDeliveryConf " & error)
@@ -162,7 +162,9 @@ proc logosdelivery_create_node(
     discard initThreadBrokerContext()
   setThreadBrokerContext(newInstanceCtx(threadGlobalBrokerContext()))
 
-  let lib = (await LogosDelivery.new(conf)).valueOr:
+  let libRes = await LogosDelivery.new(parsed.conf)
+  logConfEntries(parsed.logs)
+  let lib = libRes.valueOr:
     let errMsg = $error
     chronicles.error "CreateNodeRequest failed", err = errMsg
     return err(errMsg)

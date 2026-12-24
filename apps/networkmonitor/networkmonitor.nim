@@ -7,7 +7,6 @@ import
   chronicles/topics_registry,
   chronos,
   chronos/timer as ctime,
-  confutils,
   eth/common/keys,
   eth/p2p/discoveryv5/enr,
   libp2p/crypto/crypto,
@@ -553,13 +552,12 @@ proc subscribeAndHandleMessages(
     quit(1)
 
 when isMainModule:
-  # known issue: confutils.nim(775, 17) Error: can raise an unlisted exception: ref IOError
   {.pop.}
   var conf = NetworkMonitorConf.loadConfig().valueOr:
     error "could not load cli variables", error = error
     quit(QuitFailure)
 
-  info "cli flags", conf = conf
+  info "cli flags", conf = formatRedacted(conf, ["rln-relay-eth-client-address"])
 
   if conf.clusterId == 1:
     let twnNetworkConf = NetworkPresetConf.TheWakuNetworkConf()
@@ -627,7 +625,7 @@ when isMainModule:
       dynamic: conf.rlnRelayDynamic,
       credIndex: Opt.some(uint(0)),
       ethContractAddress: conf.rlnRelayEthContractAddress,
-      ethClientUrls: conf.ethClientUrls.mapIt(string(it)),
+      ethClientUrls: conf.ethClientUrls,
       epochSizeSec: conf.rlnEpochSizeSec,
       creds: Opt.none(RlnCreds),
       onFatalErrorAction: onFatalErrorAction,

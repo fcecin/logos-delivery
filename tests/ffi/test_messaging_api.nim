@@ -41,9 +41,11 @@ suite "FFI messaging API logosdelivery_max_payload_size":
 
   proc newFfiDelivery(level: AnonymityLevel): Future[LogosDelivery] {.async.} =
     var conf = defaultTestNodeConf()
-    conf.kernel.quicSupport = false
-    conf.anonymityLevel = Opt.some(level)
-    conf.kernel.mix = Opt.some(level != AnonymityLevel.None)
+    conf.kernelConf.nodeConf.transport.quic = false
+    var messaging = conf.messagingConf.get()
+    messaging.anonymityLevel = level
+    conf.messagingConf = Opt.some(messaging)
+    conf.kernelConf.protocolsConf.mix.enabled = level != AnonymityLevel.None
     var delivery: LogosDelivery
     lockNewGlobalBrokerContext:
       delivery = (await LogosDelivery.new(conf)).expect("LogosDelivery.new")
@@ -112,7 +114,7 @@ suite "FFI messaging API logosdelivery_max_payload_size":
     lockNewGlobalBrokerContext:
       kernelOnly = (
         await LogosDelivery.new(
-          LogosDeliveryConf.init(defaultTestWakuNodeConf()).expect("kernel conf")
+          LogosDeliveryConf(kernelConf: defaultTestWakuNodeConf())
         )
       ).expect("LogosDelivery.new")
 

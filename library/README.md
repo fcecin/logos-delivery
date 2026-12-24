@@ -119,8 +119,14 @@ remaining keys (`mode`, `rate-limit-*`, `backfill-*`) exist only in this JSON:
   - `config-file` is rejected in JSON.
 
 With the Messaging API, the TCP, discv5 and websocket ports are ephemeral unless
-set. A key can also be the config field name (`"clusterId"` for `"cluster-id"`).
-Unknown keys are rejected.
+set. JSON values are strictly typed: booleans must be JSON booleans, integer
+fields must be JSON integers (decimal, including 64-bit unsigned values), and
+string fields must be JSON strings. A key can be canonical kebab-case
+(`"tcp-port"`, `"max-msg-size"`), mechanical camelCase (`"tcpPort"`,
+`"maxMsgSize"`), or a legacy field alias (`"maxMessageSize"`, `"entryNodes"`).
+Unknown keys and duplicate keys (exact or case-insensitive) are rejected.
+`logosdelivery_get_available_configs` returns every public option under its
+canonical kebab-case key.
 Use `"preset"` to select a network preset (e.g., `"twn"`, `"logos.dev"`,
 `"status.prod"`) which auto-configures entry nodes, cluster ID, sharding, and
 other network-specific settings.
@@ -474,6 +480,6 @@ The library uses the nim-ffi framework for FFI infrastructure, which handles:
 
 ## See Also
 
-- Main API documentation: `waku/api/api.nim`
-- Original libwaku library: `library/libwaku.nim`
-- nim-ffi framework: `vendor/nim-ffi/`
+- Main Nim API entry point: `logos_delivery.nim`
+- C FFI library entry point: `library/liblogosdelivery.nim`
+- Node configuration guide: `docs/operators/how-to/configure.md`

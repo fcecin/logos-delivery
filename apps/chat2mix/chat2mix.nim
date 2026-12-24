@@ -8,7 +8,6 @@ when not (compileOption("threads")):
 
 import std/[strformat, strutils, times, random, sequtils, sets]
 import
-  confutils,
   chronicles,
   chronos,
   eth/common/keys,
@@ -375,7 +374,6 @@ proc maintainSubscription(
       await sleepAsync(SubscriptionMaintenance)
 
 {.pop.}
-  # @TODO confutils.nim(775, 17) Error: can raise an unlisted exception: ref IOError
 proc processInput(rfd: AsyncFD, rng: crypto.Rng) {.async.} =
   let
     transp = fromPipe(rfd)

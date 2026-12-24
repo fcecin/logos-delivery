@@ -18,7 +18,6 @@ import
   rest/client,
   rest/serdes,
   logos_delivery/waku/common/base64
-import tools/confutils/node_app_conf
 import tests/testlib/[wakucore, wakunode, wakunodeconf, rest_requests, rest_service]
 
 ## Integration test for the messaging REST endpoints and their event cache.
@@ -30,7 +29,7 @@ import tests/testlib/[wakucore, wakunode, wakunodeconf, rest_requests, rest_serv
 ## the same context the send/recv services emit on — so we do not depend on real
 ## network delivery.
 
-proc restNodeConf(): NodeAppConf =
+proc restNodeConf(): LogosDeliveryConf =
   defaultTestNodeConf(rest = true)
 
 proc restClientFor(rest: RestService): RestClientRef =
@@ -57,7 +56,7 @@ proc startBystander(): Future[WakuNode] {.async.} =
   return bystander
 
 proc startConnectedWithRest(
-    conf: NodeAppConf | LogosDeliveryConf
+    conf: LogosDeliveryConf
 ): Future[(LogosDelivery, RestService, WakuNode)] {.async.} =
   ## A node with REST connected only to a bystander, and that bystander, so that a
   ## send is accepted and stays in the send queue.
@@ -338,8 +337,9 @@ suite "Messaging REST API":
       errEvents.anyIt(it.kind == SendEventKind.Error and not it.anonymized)
 
   asyncTest "a send answers 429 with Retry-After when the node has its maximum of sends in flight":
-    let conf = LogosDeliveryConf.init(restNodeConf().kernel, MessagingConf()).valueOr:
-      raiseAssert error
+    let conf = LogosDeliveryConf(
+      kernelConf: restNodeConf().kernelConf, messagingConf: Opt.some(MessagingConf())
+    )
     let (node, rest, bystander) = await startConnectedWithRest(conf)
     defer:
       await rest.stop(node)
@@ -365,8 +365,9 @@ suite "Messaging REST API":
     messaging.rateLimit.enabled = true
     messaging.rateLimit.epochPeriodSec = epochSec
     messaging.rateLimit.messagesPerEpoch = 0
-    let conf = LogosDeliveryConf.init(restNodeConf().kernel, messaging).valueOr:
-      raiseAssert error
+    let conf = LogosDeliveryConf(
+      kernelConf: restNodeConf().kernelConf, messagingConf: Opt.some(messaging)
+    )
     let (node, rest, bystander) = await startConnectedWithRest(conf)
     defer:
       await rest.stop(node)
@@ -388,7 +389,7 @@ suite "Messaging REST API":
 
   asyncTest "a send over the maximum message size answers 413":
     var conf = restNodeConf()
-    conf.kernel.maxMessageSize = "1KiB"
+    conf.kernelConf.networkConf.maxMessageSizeBytes = 1024'u64
     let (node, rest, bystander) = await startConnectedWithRest(conf)
     defer:
       await rest.stop(node)
@@ -559,7 +560,9 @@ suite "Messaging REST API":
 
   asyncTest "received cache capacity follows --rest-messaging-cache-capacity":
     var conf = restNodeConf()
-    conf.kernel.restMessagingCacheCapacity = 5
+    var restConf = conf.kernelConf.nodeConf.rest.get()
+    restConf.messagingCacheCapacity = 5'u32
+    conf.kernelConf.nodeConf.rest = Opt.some(restConf)
     var node: LogosDelivery
     var rest: RestService
     lockNewGlobalBrokerContext:

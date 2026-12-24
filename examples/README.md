@@ -13,7 +13,7 @@ Uses the simplified Logos Delivery API to create and start a node,
 you need an RPC endpoint for Linea Sepolia for RLN:
 
 ```console
-./build/api_example --ethRpcEndpoint=https://linea-sepolia.infura.io/v3/<your key>
+./build/api_example --eth-rpc-endpoint=https://linea-sepolia.infura.io/v3/<your key>
 ```
 
 If you can't be bothered but still want to see some action,

@@ -6,6 +6,7 @@ import
     [net/auto_port, rln/protocol_metrics as rln_metrics, utils/collector],
   ./peer_manager,
   ./node_telemetry
+from logos_delivery/conf/conf_ontology import opt
 
 const LogInterval = 10.minutes
 
@@ -13,8 +14,9 @@ logScope:
   topics = "waku node metrics"
 
 type MetricsServerConf* = object
-  httpAddress*: IpAddress
-  httpPort*: Port
+  httpAddress* {.opt("Listening address of the metrics server.", name = "address").}:
+    IpAddress
+  httpPort* {.opt("Listening port of the metrics server.", name = "port").}: Port
 
 var metricsLogStarted {.threadvar.}: bool
   ## The log runs until its thread stops, so a restart of the node on that

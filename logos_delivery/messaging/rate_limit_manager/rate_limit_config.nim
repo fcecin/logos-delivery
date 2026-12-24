@@ -3,19 +3,29 @@
 ## Kept separate from `rate_limit_manager` so `messaging_conf` can depend on
 ## `RateLimitConfig` without pulling in the manager itself.
 
+from logos_delivery/conf/conf_ontology import opt
+
 type
   RateLimitError* {.pure.} = enum
     OverBudget
 
   RateLimitConfig* = object
-    enabled*: bool
-    epochPeriodSec*: uint64
+    enabled* {.opt("Enable Messaging API client-side send rate limiting.").}: bool
+    epochPeriodSec* {.
+      opt(
+        "Messaging API rate-limit epoch period in seconds.",
+        name = "epoch-sec",
+        alias = "rateLimitEpochPeriodSec",
+      )
+    .}: uint64
       ## Epoch length in seconds. Shapes only the wall-clock fallback window;
       ## ignored once the RLN quota source supplies the period.
-    messagesPerEpoch*: uint64
+    messagesPerEpoch* {.opt("Maximum messages allowed per rate-limit epoch.").}: uint64
       ## Local cap on messages admitted per epoch. When RLN is mounted, RLN's
       ## remaining budget also gates admission, so the cap can only tighten it.
-    approachedThresholdPercent*: uint64
+    approachedThresholdPercent* {.
+      opt("Percentage of rate limit at which approached events emit.")
+    .}: uint64
       ## Share of the epoch's limit (0..100) that, once spent, reports the quota
       ## as approached. 0 selects `DefaultApproachedThresholdPercent`; 100 never
       ## reports approached, only exhausted.

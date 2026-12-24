@@ -7,11 +7,9 @@ import
   chronos,
   metrics,
   libp2p/crypto/crypto,
-  confutils,
   libp2p/wire
 
 import
-  tools/confutils/node_app_conf,
   logos_delivery/waku/[
     common/enr,
     waku_node,

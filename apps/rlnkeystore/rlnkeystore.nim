@@ -1,145 +1,138 @@
 {.push raises: [].}
 
-import std/[os, sequtils], chronicles, confutils, results, stew/endians2, stint
+import std/os, results
 import
-  ../../tools/[rln_keystore_generator/rln_keystore_generator, confutils/node_app_conf],
-  logos_delivery/waku/common/logging
+  logos_delivery/conf/
+    [conf_ontology, network/rln_network_conf, node/rln_conf, value_parsers],
+  logos_delivery/waku/common/logging,
+  logos_delivery/waku/waku_core/message/default_values
 
-logScope:
-  topics = "rlnkeystore main"
+const
+  RlnKeystoreEnvvarPrefix = "rlnkeystore"
+  NodeEnvvarPrefix = "logos_delivery_node"
+  git_version* {.strdefine.} = "n/a"
 
-const git_version* {.strdefine.} = "n/a"
+type RlnKeystoreLoadKind* = CliLoadKind
 
-type RlnKeystoreConf* = object
-  configFile* {.
-    desc: "Loads configuration from a TOML file (cmd-line parameters take precedence)",
-    name: "config-file"
-  .}: Opt[InputFile]
+configType RlnKeystoreConf:
+  opt configFile,
+    string,
+    "Load config from TOML (CLI > RLNKEYSTORE_* > LOGOS_DELIVERY_NODE_* > TOML)."
+  opt logLevel,
+    logging.LogLevel,
+    "Log level: TRACE, DEBUG, INFO, NOTICE, WARN, ERROR or FATAL.",
+    default = logging.LogLevel.INFO
+  opt logFormat,
+    logging.LogFormat, "Log format: TEXT or JSON.", default = logging.LogFormat.TEXT
+  opt rlnRelayCredPath, string, "Path for persisting RLN relay credentials."
+  opt ethClientUrls,
+    seq[string],
+    "HTTP Ethereum testnet RPC URL.",
+    name = "rln-relay-eth-client-address",
+    alias = "ethClientUrls",
+    tag = "eth-rpc-url",
+    default = @[DefaultEthClientUrl]
+  opt rlnRelayEthContractAddress, string, "RLN membership contract address."
+  opt rlnRelayChainId, uint, "Chain ID of contract (0 fetches from RPC provider)."
+  opt rlnRelayCredPassword, string, "Password for encrypting RLN credentials."
+  opt rlnRelayEthPrivateKey, string, "Private key for broadcasting transactions."
+  opt rlnRelayUserMessageLimit,
+    Opt[uint64],
+    "User message limit for RLN registration (default " &
+      $DefaultRlnRelayUserMessageLimit & ")."
+  # Accepted for compatibility with the former `generateRlnKeystore` subcommand.
+  opt rlnEpochSizeSec,
+    Opt[uint64],
+    "Accepted for node compatibility (unused).",
+    name = "rln-relay-epoch-sec",
+    alias = "rlnEpochSizeSec"
+  opt maxMessageSize,
+    string,
+    "Accepted for node compatibility (unused).",
+    name = "max-msg-size",
+    alias = "maxMessageSize",
+    default = DefaultMaxWakuMessageSizeStr
+  opt execute, bool, "Run on-chain registration (dry-run by default)."
 
-  logLevel* {.
-    desc:
-      "Sets the log level for process. Supported levels: TRACE, DEBUG, INFO, NOTICE, WARN, ERROR or FATAL",
-    defaultValue: logging.LogLevel.INFO,
-    name: "log-level"
-  .}: logging.LogLevel
+const RlnKeystoreMetas = schemaMetas(RlnKeystoreConf())
 
-  logFormat* {.
-    desc:
-      "Specifies what kind of logs should be written to stdout. Supported formats: TEXT, JSON",
-    defaultValue: logging.LogFormat.TEXT,
-    name: "log-format"
-  .}: logging.LogFormat
+static:
+  assertSchemaUnique(RlnKeystoreMetas)
 
-  rlnRelayCredPath* {.
-    desc: "The path for persisting rln-relay credential",
-    defaultValue: "",
-    name: "rln-relay-cred-path"
-  .}: string
-
-  ethClientUrls* {.
-    desc:
-      "HTTP address of an Ethereum testnet client e.g., http://localhost:8540/. Argument may be repeated.",
-    defaultValue: @[EthRpcUrl("http://localhost:8540/")],
-    defaultValueDesc: "http://localhost:8540/",
-    name: "rln-relay-eth-client-address"
-  .}: seq[EthRpcUrl]
-
-  rlnRelayEthContractAddress* {.
-    desc: "Address of membership contract on an Ethereum testnet.",
-    defaultValue: "",
-    name: "rln-relay-eth-contract-address"
-  .}: string
-
-  rlnRelayChainId* {.
-    desc:
-      "Chain ID of the provided contract (optional, will fetch from RPC provider if not used)",
-    defaultValue: 0,
-    name: "rln-relay-chain-id"
-  .}: uint
-
-  rlnRelayCredPassword* {.
-    desc: "Password for encrypting RLN credentials",
-    defaultValue: "",
-    name: "rln-relay-cred-password"
-  .}: string
-
-  rlnRelayEthPrivateKey* {.
-    desc: "Private key for broadcasting transactions",
-    defaultValue: "",
-    name: "rln-relay-eth-private-key"
-  .}: string
-
-  rlnRelayUserMessageLimit* {.
-    desc:
-      "Set a user message limit for the rln membership registration. Must be a positive integer. Default is " &
-      $DefaultRlnRelayUserMessageLimit & ".",
-    defaultValue: Opt.none(uint64),
-    name: "rln-relay-user-message-limit"
-  .}: Opt[uint64]
-
-  # Accepted but unused, as in the former `generateRlnKeystore` subcommand, so
-  # its invocations keep working.
-  rlnEpochSizeSec* {.
-    desc: "Not used by keystore generation; accepted for compatibility with the node.",
-    defaultValue: Opt.none(uint64),
-    name: "rln-relay-epoch-sec"
-  .}: Opt[uint64]
-
-  maxMessageSize* {.
-    desc: "Not used by keystore generation; accepted for compatibility with the node.",
-    defaultValue: DefaultMaxWakuMessageSizeStr,
-    name: "max-msg-size"
-  .}: string
-
-  execute* {.
-    desc: "Runs the registration function on-chain. By default, a dry-run will occur",
-    defaultValue: false,
-    name: "execute"
-  .}: bool
-
-func toGeneratorConf(conf: RlnKeystoreConf): RlnKeystoreGeneratorConf =
-  RlnKeystoreGeneratorConf(
-    execute: conf.execute,
-    chainId: UInt256.fromBytesBE(conf.rlnRelayChainId.toBytesBE()),
-    ethClientUrls: conf.ethClientUrls.mapIt(string(it)),
-    ethContractAddress: conf.rlnRelayEthContractAddress,
-    userMessageLimit: conf.rlnRelayUserMessageLimit.get(DefaultRlnRelayUserMessageLimit),
-    ethPrivateKey: conf.rlnRelayEthPrivateKey,
-    credPath: conf.rlnRelayCredPath,
-    credPassword: conf.rlnRelayCredPassword,
+proc loadRlnKeystore*(
+    cmdLine: openArray[string] = commandLineParams(),
+    readEnv = true,
+    version = git_version,
+): Result[
+    tuple[
+      kind: RlnKeystoreLoadKind,
+      conf: RlnKeystoreConf,
+      helpText: string,
+      unknownEnv: seq[string],
+    ],
+    string,
+] =
+  let res = ?loadCliSchema(
+    RlnKeystoreConf(),
+    "rlnkeystore",
+    version,
+    [NodeEnvvarPrefix, RlnKeystoreEnvvarPrefix],
+    cmdLine,
+    readEnv = readEnv,
+    supportToml = true,
+    ignoreUnknownToml = true,
+    metas = RlnKeystoreMetas,
   )
+  return ok((res.kind, res.conf, res.text, res.unknownEnv))
 
 proc load*(
-    T: type RlnKeystoreConf, version = "", cmdLine = commandLineParams()
-): ConfResult[T] =
-  try:
-    let conf = RlnKeystoreConf.load(
-      version = version,
-      cmdLine = cmdLine,
-      secondarySources = proc(
-          conf: RlnKeystoreConf, sources: auto
-      ) {.gcsafe, raises: [ConfigurationError].} =
-        sources.addConfigFile(Envvar, InputFile("rlnkeystore"))
-        # The former subcommand read the node's variables and config file;
-        # keep both working. Unknown TOML keys are the node's own options.
-        sources.addConfigFile(Envvar, InputFile(NodeEnvvarPrefix))
-
-        if conf.configFile.isSome():
-          sources.addConfigFileWithParams(
-            Toml, conf.configFile.get(), flags = {TomlUnknownFields}
-          )
-      ,
-    )
-    return ok(conf)
-  except CatchableError:
-    return err(getCurrentExceptionMsg())
+    T: type RlnKeystoreConf,
+    version = git_version,
+    cmdLine: openArray[string] = commandLineParams(),
+): Result[T, string] =
+  let loaded = ?loadRlnKeystore(cmdLine = cmdLine, version = version)
+  case loaded.kind
+  of CliLoadKind.Loaded:
+    ok(loaded.conf)
+  of CliLoadKind.ShowHelp:
+    err("help requested")
+  of CliLoadKind.ShowVersion:
+    err("version requested")
 
 {.pop.}
 
 when isMainModule:
-  let conf = RlnKeystoreConf.load(version = "version / git commit hash: " & git_version).valueOr:
+  import chronicles, stew/endians2, stint
+  import ../../tools/rln_keystore_generator/rln_keystore_generator
+
+  logScope:
+    topics = "rlnkeystore main"
+
+  let loaded = loadRlnKeystore().valueOr:
     error "failure while loading the configuration", error = error
     quit(QuitFailure)
-
-  logging.setupLog(conf.logLevel, conf.logFormat)
-  doRlnKeystoreGenerator(conf.toGeneratorConf())
+  case loaded.kind
+  of CliLoadKind.ShowHelp:
+    echo loaded.helpText
+    quit(QuitSuccess)
+  of CliLoadKind.ShowVersion:
+    echo "version / git commit hash: ", git_version
+    quit(QuitSuccess)
+  of CliLoadKind.Loaded:
+    logging.setupLog(loaded.conf.logLevel, loaded.conf.logFormat)
+    for envKey in loaded.unknownEnv:
+      warn "Unknown environment variable ignored", envVar = envKey
+    let c = loaded.conf
+    doRlnKeystoreGenerator(
+      RlnKeystoreGeneratorConf(
+        execute: c.execute,
+        chainId: UInt256.fromBytesBE(c.rlnRelayChainId.toBytesBE()),
+        ethClientUrls: c.ethClientUrls,
+        ethContractAddress: c.rlnRelayEthContractAddress,
+        userMessageLimit:
+          c.rlnRelayUserMessageLimit.get(DefaultRlnRelayUserMessageLimit),
+        ethPrivateKey: c.rlnRelayEthPrivateKey,
+        credPath: c.rlnRelayCredPath,
+        credPassword: c.rlnRelayCredPassword,
+      )
+    )

@@ -8,10 +8,10 @@ version = "0.42.0"
 author = "Status Research & Development GmbH"
 description = "Logos-delivery, Private P2P Messaging for Resource-Restricted Devices"
 license = "MIT or Apache License 2.0"
-skipDirs = @["tests", "examples", "apps", "simulations", "metrics"]
+skipDirs = @["tests", "examples", "tools", "apps", "simulations", "metrics"]
 
 # Nimble installs only the namesake directory; dependents need these too.
-installDirs = @["library", "migrations", "rest", "tools"]
+installDirs = @["library", "migrations", "rest"]
 
 const RequiredNimblePin = "0.26.0"
   ## The Nimble release the build installs.

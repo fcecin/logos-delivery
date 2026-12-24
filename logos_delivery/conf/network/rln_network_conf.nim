@@ -4,6 +4,8 @@
 
 import results, stint
 
+const DefaultRlnRelayUserMessageLimit* = 1'u64
+
 type RlnNetworkConf* = object
   required*: bool
     ## The network's relay nodes run RLN: an unset `enabled` is then on for
@@ -14,6 +16,6 @@ type RlnNetworkConf* = object
   chainId*: UInt256
   dynamic*: bool = true ## On-chain membership.
   epochSizeSec*: uint64 = 1
-  userMessageLimit*: uint64 = 1
+  userMessageLimit*: uint64 = DefaultRlnRelayUserMessageLimit
 
 {.pop.}
