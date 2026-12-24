@@ -341,15 +341,17 @@ suite "Waku Mix - the node's own hop":
     let name = MultiAddress.init("/dns4/node.test/tcp/30303").tryGet()
     check node.wakuMix.selfHopUsable() # the mount-time hop encodes
 
+    let noHop = await node.wakuMix.updateSelfHop(@[name], @[name])
     check:
-      node.wakuMix.updateSelfHop(@[name], @[name]).isNone()
+      noHop == SelfHopUpdate()
       $node.selfHop() == "/ip4/127.0.0.1/tcp/0" # left as it was
       node.wakuMix.selfHopMissing()
       not node.wakuMix.selfHopUsable()
 
     let direct = MultiAddress.init("/ip4/127.0.0.1/tcp/60000").tryGet()
+    let update = await node.wakuMix.updateSelfHop(@[name], @[direct])
     check:
-      node.wakuMix.updateSelfHop(@[name], @[direct]) == Opt.some(direct)
+      update == SelfHopUpdate(hop: Opt.some(direct))
       not node.wakuMix.selfHopMissing()
       node.wakuMix.selfHopUsable()
     await node.stop()

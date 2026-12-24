@@ -1377,6 +1377,43 @@ suite "Health Monitor - mix readiness":
     await nodeB.stop()
     await nodeA.stop()
 
+  asyncTest "Mix health follows the reply address of the node":
+    ## A change of the reply address makes no peer event and changes no mix key.
+    var node: WakuNode
+    lockNewGlobalBrokerContext:
+      node = newTestWakuNode(
+        generateSecp256k1Key(), parseIpAddress("0.0.0.0"), Port(0), quicEnabled = false
+      )
+      await node.mountTestMix()
+      await node.start()
+    for i in 0 ..< MinMixPoolSize:
+      node.addMixPeer(62500 + i, lightpush = true)
+
+    let monitor = NodeHealthMonitor.new(node)
+    monitor.startHealthMonitor().expect("Health monitor failed to start")
+    proc mixHealth(): HealthStatus =
+      return monitor.reportedProtocolHealth(WakuProtocol.MixProtocol).health
+
+    checkUntilTimeout:
+      mixHealth() == HealthStatus.READY
+
+    # Mix cannot encode a name.
+    let localPeerInfo = node.switch.localPeerInfo
+    let addrs = localPeerInfo.peerAddrs
+    let named = MultiAddress.init("/dns4/node.test/tcp/30303").tryGet()
+    localPeerInfo.publishAddrs(@[named])
+    check not node.wakuMix.selfHopUsable()
+    checkUntilTimeout:
+      mixHealth() == HealthStatus.NOT_READY
+
+    localPeerInfo.publishAddrs(addrs)
+    check node.wakuMix.selfHopUsable()
+    checkUntilTimeout:
+      mixHealth() == HealthStatus.READY
+
+    await monitor.stopHealthMonitor()
+    await node.stop()
+
   asyncTest "Required mix status follows the Mix RLN membership":
     ## The send path refuses mix without a usable membership, so a `Required`
     ## node without one cannot send, and no other event tells the health loop.

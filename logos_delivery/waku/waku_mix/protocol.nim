@@ -16,6 +16,7 @@ import
   libp2p_mix/serialization,
   libp2p_mix/tag_manager,
   libp2p/[multiaddress, peerid, peeraddrpolicy, stream/lpstream, wire],
+  libp2p/nameresolving/nameresolver,
   eth/common/keys
 from libp2p/protocols/service_discovery/types import Default_E
 
@@ -38,9 +39,9 @@ const MixAllowAllAddressesHint* =
 const DirectPublicHopAddressPolicy = proc(
     maddr: MultiAddress
 ): bool {.gcsafe, raises: [].} =
-  ## Accepts a hop address that each node of the public network can dial
-  ## directly. `publicHopAddressPolicy` also accepts a circuit relay route, and
-  ## a node dials that only as a circuit relay client.
+  ## Accepts a hop address that each node of the public network can dial directly.
+  ## `publicHopAddressPolicy` also accepts a circuit relay route.
+  ## That is no forward hop, because a relay limits the time and data of a circuit.
   publicHopAddressPolicy(maddr) and not isCircuitRelayMA(maddr)
 
 const
@@ -78,6 +79,11 @@ type
       ## Retained here so the `MixPubKeyBook` handler can restore the `"mix"` protection tag
       ## if a configured peer loses its mix key temporarily and later rejoins with a valid key,
       ## while keeping unconfigured peers learned only from discovery unprotected.
+
+  SelfHopUpdate* = object
+    hop*: Opt[MultiAddress] ## The new hop, or none when mix can use no candidate.
+    lookupFailed*: bool
+      ## Mix skipped a relay route, because it found no address for its DNS name.
 
   WakuMixResult*[T] = Result[T, string]
 
@@ -423,17 +429,39 @@ proc selfHopUsable*(mix: WakuMix): bool =
     return false
   return mix_multiaddr.multiAddrToBytes(info.peerId, info.multiAddr).isOk()
 
+proc setSelfHop(
+    mix: WakuMix, candidate: MultiAddress
+): Future[Result[MultiAddress, string]] {.async: (raises: [CancelledError]).} =
+  ## Returns the hop, which has an IP address in place of the DNS name of a relay.
+  if candidate.isCircuitRelayMA():
+    return await mix.resolveAndSetLocalMultiAddr(candidate)
+  # No lookup for the name of this node.
+  # The hosts file of this node can map it to a loopback address.
+  ?mix.setLocalMultiAddr(candidate)
+  return ok(candidate)
+
 proc updateSelfHop*(
     mix: WakuMix, preferred: seq[MultiAddress], fallback: seq[MultiAddress]
-): Opt[MultiAddress] =
+): Future[SelfHopUpdate] {.async: (raises: [CancelledError]).} =
   ## Sets this node's own hop to the first candidate in `preferred`, then in
   ## `fallback`, that the library accepts, and returns it. When none encodes,
   ## the hop stays as it was, `hopMissing` is set, and the result is none.
+  ##
+  ## Only a relay route with a DNS name needs a lookup.
+  ## Without such a route, the call ends at once.
+  ## A call that waits for a lookup can still set its hop.
+  ## So cancel it and wait for its end before the next call.
+  var lookupFailed = false
   for candidate in preferred & fallback:
-    if mix.setLocalMultiAddr(candidate).isOk():
-      mix.hopMissing = false
-      return Opt.some(candidate)
+    let hop = (await mix.setSelfHop(candidate)).valueOr:
+      if candidate.isCircuitRelayMA() and candidate.containsDnsComponent():
+        debug "Mix found no address for the DNS name of a relay",
+          route = candidate, error = error
+        lookupFailed = true
+      continue
+    mix.hopMissing = false
+    return SelfHopUpdate(hop: Opt.some(hop), lookupFailed: lookupFailed)
   mix.hopMissing = true
-  return Opt.none(MultiAddress)
+  return SelfHopUpdate(lookupFailed: lookupFailed)
 
 # Mix Protocol
