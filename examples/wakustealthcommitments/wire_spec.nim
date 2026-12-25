@@ -1,9 +1,9 @@
 import std/times
-import confutils, chronicles, chronos, results
+import chronicles, chronos, results
 
 import logos_delivery/waku/[waku_core, common/protobuf]
 
-export times, confutils, chronicles, chronos, results, waku_core, protobuf
+export times, chronicles, chronos, results, waku_core, protobuf
 
 type SerializedKey* = seq[byte]
 

@@ -1,102 +1,70 @@
 {.used.}
 
 import
-  std/[os, sequtils, strutils],
+  std/[os, strutils, tempfiles],
   testutils/unittests,
   chronos,
   libp2p/crypto/[crypto, curve25519, secp],
-  libp2p/multiaddress,
   nimcrypto/utils,
-  secp256k1,
-  confutils,
   stint
 
-import tools/confutils/node_app_conf
-
 import
-  ../../logos_delivery/waku/factory/networks_config,
-  ../../logos_delivery/waku/common/logging,
-  ../../logos_delivery/waku/common/utils/parse_size_units
-import tools/confutils/kernel_conf_from_cli
-import ../testlib/resolved_conf
+  apps/logos_delivery_node/conf/node_cli_conf,
+  logos_delivery/conf/value_parsers,
+  logos_delivery/waku/factory/networks_config,
+  logos_delivery/waku/common/utils/parse_size_units,
+  ../testlib/resolved_conf
+
+proc loadKernel(args: openArray[string] = @[]): KernelConf =
+  let loaded = loadNodeConf(args, readEnv = false, logWarnings = false).valueOr:
+    raiseAssert error
+  require loaded.kind == KnobLoadKind.klLoaded
+  return loaded.conf.kernelConf
 
 suite "Waku external config - default values":
   test "Default sharding value":
-    ## Setup
     let defaultShardingMode = StaticSharding
     let defaultSubscribeShards: seq[uint16] = @[]
 
-    ## Given
-    let preConfig = defaultKernelConf().get()
-
-    ## When
-    let res = preConfig.resolveAll()
-    assert res.isOk(), $res.error
-
-    ## Then
-    let conf = res.get()
+    let conf = loadKernel().resolveAll().expect("valid default config")
     check conf.networkConf.sharding.kind == defaultShardingMode
     check conf.subscribeShards().get() == defaultSubscribeShards
 
   test "Default shards value in static sharding":
-    ## Setup
     let defaultSubscribeShards: seq[uint16] = @[]
 
-    ## Given
-    var preConfig = defaultKernelConf().get()
-    preConfig.numShardsInNetwork = 0.uint16
-
-    ## When
-    let res = preConfig.resolveAll()
-    assert res.isOk(), $res.error
-
-    ## Then
-    let conf = res.get()
+    let conf = loadKernel(@["--num-shards-in-network=0"]).resolveAll().expect("valid")
     check conf.subscribeShards().get() == defaultSubscribeShards
 
   test "Max message size follows the preset when not given":
-    ## Given
-    var statusConfig = defaultKernelConf().get()
-    statusConfig.preset = "status.prod"
-    var explicitConfig = statusConfig
-    explicitConfig.maxMessageSize = "200KiB"
+    let statusConf = loadKernel(@["--preset=status.prod"]).resolveAll().expect("valid")
+    let explicitConf = loadKernel(@["--preset=status.prod", "--max-msg-size=200KiB"])
+      .resolveAll()
+      .expect("valid")
 
-    ## When
-    let statusRes = statusConfig.resolveAll()
-    assert statusRes.isOk(), $statusRes.error
-    let explicitRes = explicitConfig.resolveAll()
-    assert explicitRes.isOk(), $explicitRes.error
-
-    ## Then
     check:
-      statusRes.get().networkConf.maxMessageSizeBytes == 1024'u64 * 1024
-      explicitRes.get().networkConf.maxMessageSizeBytes == 200'u64 * 1024
+      statusConf.networkConf.maxMessageSizeBytes == 1024'u64 * 1024
+      explicitConf.networkConf.maxMessageSizeBytes == 200'u64 * 1024
 
   test "The Messaging API is off by default":
-    ## Given
-    let preConfig = defaultNodeAppConf().get()
-
-    ## Then
-    check not preConfig.messagingApi
+    let loaded = loadNodeConf(@[], readEnv = false).expect("defaults")
+    check:
+      loaded.kind == KnobLoadKind.klLoaded
+      loaded.conf.messagingConf.isNone()
 
 suite "Waku external config - apply preset":
   test "Preset is TWN":
-    ## Setup
     let expectedConf = NetworkPresetConf.TheWakuNetworkConf()
 
-    ## Given
-    let preConfig = NodeCliConf(
-      preset: "twn",
-      relay: Opt.some(true),
-      ethClientUrls: @["http://someaddress".EthRpcUrl],
-    )
+    let conf = loadKernel(
+        @[
+          "--preset=twn", "--relay=true",
+          "--rln-relay-eth-client-address=http://someaddress",
+        ]
+      )
+      .resolveAll()
+      .expect("valid")
 
-    ## When
-    let res = preConfig.resolveAll()
-    assert res.isOk(), $res.error
-
-    ## Then
-    let conf = res.get()
     check conf.networkConf.maxMessageSizeBytes ==
       uint64(parseCorrectMsgSize(expectedConf.maxMessageSize))
     check conf.networkConf.clusterId == expectedConf.clusterId
@@ -116,491 +84,354 @@ suite "Waku external config - apply preset":
       check discv5Conf.bootstrapNodes == expectedConf.discv5BootstrapNodes
 
   test "Subscribes to all valid shards in twn":
-    ## Setup
     let expectedConf = NetworkPresetConf.TheWakuNetworkConf()
+    var draft = NodeCliOptions()
+    draft.preset = "twn"
+    draft.relay = false
+    draft.subscriptions.shards = @[0'u16, 1, 2, 3, 4, 5, 6, 7]
 
-    ## Given
-    let shards: seq[uint16] = @[0, 1, 2, 3, 4, 5, 6, 7]
-    # Without relay, so that twn's RLN does not need an Ethereum client URL.
-    let preConfig = NodeCliConf(preset: "twn", shards: shards, relay: Opt.some(false))
-
-    ## When
-    let res = preConfig.resolveAll()
-    assert res.isOk(), $res.error
-
-    ## Then
-    let conf = res.get()
+    let conf = draft.resolveAll().expect("valid")
     check conf.subscribeShards().get().len == expectedConf.shardingConf.numShards.int
 
   test "Subscribes to some valid shards in twn":
-    ## Setup
-    let expectedConf = NetworkPresetConf.TheWakuNetworkConf()
-
-    ## Given
     let shards: seq[uint16] = @[0, 4, 7]
-    # Without relay, so that twn's RLN does not need an Ethereum client URL.
-    let preConfig = NodeCliConf(preset: "twn", shards: shards, relay: Opt.some(false))
+    var draft = NodeCliOptions()
+    draft.preset = "twn"
+    draft.relay = false
+    draft.subscriptions.shards = shards
 
-    ## When
-    let resConf = preConfig.resolveAll()
-    assert resConf.isOk(), $resConf.error
-
-    ## Then
-    let conf = resConf.get()
-    assert conf.subscribeShards().get().len() == shards.len()
-    for index, shard in shards:
-      assert shard in conf.subscribeShards().get()
+    let conf = draft.resolveAll().expect("valid")
+    check conf.subscribeShards().get().len == shards.len
+    for shard in shards:
+      check shard in conf.subscribeShards().get()
 
   test "Subscribes to invalid shards in twn":
-    ## Setup
+    var draft = NodeCliOptions()
+    draft.preset = "twn"
+    draft.relay = false
+    draft.subscriptions.shards = @[0'u16, 4, 7, 10]
 
-    ## Given
-    let shards: seq[uint16] = @[0, 4, 7, 10]
-    # Without relay, so that twn's RLN does not need an Ethereum client URL.
-    let preConfig = NodeCliConf(preset: "twn", shards: shards, relay: Opt.some(false))
-
-    ## When
-    let res = preConfig.resolveAll()
-
-    ## Then
-    assert res.isErr(), "Invalid shard was accepted"
+    check draft.resolveAll().isErr()
 
 suite "Waku external config - node key":
   test "Passed node key is used":
-    ## Setup
-    let nodeKeyStr =
-      "0011223344556677889900aabbccddeeff0011223344556677889900aabbccddeeff"
+    let nodeKeyStr = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
     let nodekey = block:
       let key = SkPrivateKey.init(utils.fromHex(nodeKeyStr)).tryGet()
       crypto.PrivateKey(scheme: Secp256k1, skkey: key)
 
-    ## Given
-    let config = NodeCliConf.load(version = "", cmdLine = @["--nodekey=" & nodeKeyStr])
-
-    ## When
-    let res = config.resolveAll()
-    assert res.isOk(), $res.error
-
-    ## Then
-    let resKey = res.get().nodeConf.nodeKey.get()
+    let conf = loadKernel(@["--nodekey=" & nodeKeyStr]).resolveAll().expect("valid")
+    let resKey = conf.nodeConf.nodeKey.get()
     assert utils.toHex(resKey.getRawBytes().get()) ==
       utils.toHex(nodekey.getRawBytes().get())
 
 suite "Waku external config - Shards":
   test "Shards are valid":
-    ## Setup
-
-    ## Given
-    let shards: seq[uint16] = @[0, 2, 4]
-    let numShardsInNetwork = 5.uint16
-    let wakuNodeConf =
-      NodeCliConf(shards: shards, numShardsInNetwork: numShardsInNetwork)
-
-    ## When
-    let res = wakuNodeConf.resolveAll()
-    assert res.isOk(), $res.error
+    var draft = NodeCliOptions()
+    draft.subscriptions.shards = @[0'u16, 2, 4]
+    draft.numShardsInNetwork = 5'u16
+    check draft.resolveAll().isOk()
 
   test "Shards are not in range":
-    ## Setup
-
-    ## Given
-    let shards: seq[uint16] = @[0, 2, 5]
-    let numShardsInNetwork = 5.uint16
-    let wakuNodeConf =
-      NodeCliConf(shards: shards, numShardsInNetwork: numShardsInNetwork)
-
-    ## When
-    let res = wakuNodeConf.resolveAll()
-
-    ## Then
-    assert res.isErr(), "Invalid shard was accepted"
+    var draft = NodeCliOptions()
+    draft.subscriptions.shards = @[0'u16, 2, 5]
+    draft.numShardsInNetwork = 5'u16
+    check draft.resolveAll().isErr()
 
   test "Shard is passed without num shards":
-    ## Setup
-
-    ## Given
-    let wakuNodeConf = NodeCliConf.load(version = "", cmdLine = @["--shard=0"])
-
-    ## When
-    let res = wakuNodeConf.resolveAll()
-
-    ## Then
-    assert res.isOk(), $res.error
+    check loadKernel(@["--shard=0"]).resolveAll().isOk()
 
   test "Any shard is valid without num shards in static sharding mode":
-    ## Setup
-
-    ## Given
-    let wakuNodeConf = NodeCliConf.load(version = "", cmdLine = @["--shard=32"])
-
-    ## When
-    let res = wakuNodeConf.resolveAll()
-
-    ## Then
-    assert res.isOk(), $res.error
+    check loadKernel(@["--shard=32"]).resolveAll().isOk()
 
   test "Shard is passed several times":
-    ## Given
-    let cmdLine = @["--shard=0", "--shard=2", "--shard=4"]
-
-    ## When
-    let wakuNodeConf = NodeCliConf.load(version = "", cmdLine = cmdLine)
-
-    ## Then
-    check wakuNodeConf.shards == @[0'u16, 2, 4]
+    let conf = loadKernel(@["--shard=0", "--shard=2", "--shard=4"])
+    check conf.nodeConf.subscriptions.shards == @[0'u16, 2, 4]
 
 suite "Waku external config - store retention policy":
   test "Default retention policy":
-    ## Given
-    var conf = defaultKernelConf().get()
-    conf.store = Opt.some(true)
-    conf.storeMessageDbUrl = "sqlite://test.db"
-    # storeMessageRetentionPolicy keeps its default: "time:<2 days in seconds>"
-
-    ## When
-    let res = conf.resolveAll()
-
-    ## Then
-    assert res.isOk(), $res.error
-    let wakuConf = res.get()
-    require wakuConf.storeServiceConf().get().isSome()
-    check wakuConf.storeServiceConf().get().get().retentionPolicies ==
+    let conf = loadKernel(@["--store=true", "--store-message-db-url=sqlite://test.db"])
+      .resolveAll()
+      .expect("valid")
+    require conf.storeServiceConf().get().isSome()
+    check conf.storeServiceConf().get().get().retentionPolicies ==
       @["time:" & $2.days.seconds]
 
   test "Single custom retention policy":
-    ## Given
-    var conf = defaultKernelConf().get()
-    conf.store = Opt.some(true)
-    conf.storeMessageDbUrl = "sqlite://test.db"
-    conf.storeMessageRetentionPolicy = "size:30GB"
-
-    ## When
-    let res = conf.resolveAll()
-
-    ## Then
-    assert res.isOk(), $res.error
-    let wakuConf = res.get()
-    require wakuConf.storeServiceConf().get().isSome()
-    check wakuConf.storeServiceConf().get().get().retentionPolicies == @["size:30GB"]
+    let conf = loadKernel(
+        @[
+          "--store=true", "--store-message-db-url=sqlite://test.db",
+          "--store-message-retention-policy=size:30GB",
+        ]
+      )
+      .resolveAll()
+      .expect("valid")
+    require conf.storeServiceConf().get().isSome()
+    check conf.storeServiceConf().get().get().retentionPolicies == @["size:30GB"]
 
   test "Retention policies with whitespace around semicolons and colons":
-    ## Given
-    var conf = defaultKernelConf().get()
-    conf.store = Opt.some(true)
-    conf.storeMessageDbUrl = "sqlite://test.db"
-    conf.storeMessageRetentionPolicy = "time:3600 ; size     : 30GB"
-
-    ## When
-    let res = conf.resolveAll()
-
-    ## Then
-    assert res.isOk(), $res.error
-    let wakuConf = res.get()
-    require wakuConf.storeServiceConf().get().isSome()
-    check wakuConf.storeServiceConf().get().get().retentionPolicies ==
+    let conf = loadKernel(
+        @[
+          "--store=true", "--store-message-db-url=sqlite://test.db",
+          "--store-message-retention-policy=time:3600 ; size     : 30GB",
+        ]
+      )
+      .resolveAll()
+      .expect("valid")
+    require conf.storeServiceConf().get().isSome()
+    check conf.storeServiceConf().get().get().retentionPolicies ==
       @["time:3600", "size:30GB"]
 
   test "Invalid retention policy type returns error":
-    ## Given
-    var conf = defaultKernelConf().get()
-    conf.store = Opt.some(true)
-    conf.storeMessageDbUrl = "sqlite://test.db"
-    conf.storeMessageRetentionPolicy = "foo:1234"
-
-    ## When
-    let res = conf.resolveAll()
-
-    ## Then
-    check res.isErr()
-    check res.error.contains("unknown retention policy type")
+    let res = loadKernel(
+        @[
+          "--store=true", "--store-message-db-url=sqlite://test.db",
+          "--store-message-retention-policy=foo:1234",
+        ]
+      )
+      .resolveAll()
+    check "unknown retention policy type" in res.errorOr("")
 
   test "Removed capacity retention policy returns error":
-    ## Given
-    var conf = defaultKernelConf().get()
-    conf.store = Opt.some(true)
-    conf.storeMessageDbUrl = "sqlite://test.db"
-    conf.storeMessageRetentionPolicy = "capacity:50000"
-
-    ## When
-    let res = conf.resolveAll()
-
-    ## Then
-    check res.isErr()
-    check res.error.contains(
-      "unknown retention policy type, valid types are time and size: capacity"
-    )
+    let res = loadKernel(
+        @[
+          "--store=true", "--store-message-db-url=sqlite://test.db",
+          "--store-message-retention-policy=capacity:50000",
+        ]
+      )
+      .resolveAll()
+    check "unknown retention policy type, valid types are time and size: capacity" in
+      res.errorOr("")
 
   test "Duplicated retention policy type returns error":
-    ## Given
-    var conf = defaultKernelConf().get()
-    conf.store = Opt.some(true)
-    conf.storeMessageDbUrl = "sqlite://test.db"
-    conf.storeMessageRetentionPolicy = "time:3600;time:7200;size:30GB"
-
-    ## When
-    let res = conf.resolveAll()
-
-    ## Then
-    check res.isErr()
-    check res.error.contains("duplicated retention policy type")
+    let res = loadKernel(
+        @[
+          "--store=true", "--store-message-db-url=sqlite://test.db",
+          "--store-message-retention-policy=time:3600;time:7200;size:30GB",
+        ]
+      )
+      .resolveAll()
+    check "duplicated retention policy type" in res.errorOr("")
 
 suite "Waku external config - store sync":
   test "Store sync without store builds no store service":
-    ## Given
-    var conf = defaultKernelConf().get()
-    conf.store = Opt.some(false)
-    conf.storeSync = true
-    let defaults = defaultKernelConf(ModeProtocolFlags()).get()
-
-    ## When
-    let wakuConf = conf.resolveAll().valueOr:
-      raiseAssert error
-
-    ## Then store sync is not configured, and the ignored flag is reported
+    let loaded = loadNodeConf(
+        @["--store=false", "--store-sync=true"], readEnv = false, logWarnings = false
+      )
+      .expect("loaded")
+    let wakuConf = loaded.conf.kernelConf.resolveAll().expect("valid")
     check:
       wakuConf.storeServiceConf().get().isNone()
-      ignoredFlagWarnings(conf, defaults, KernelConf.init(conf).get()) ==
-        @["--store-sync is ignored: --store is not enabled"]
+      loaded.warnings == @["--store-sync is ignored: --store is not enabled"]
 
   test "Store sync without any shard fails the conf build":
-    ## Given --cluster-id=99 --store --store-sync, which leaves static
-    ## sharding with no shard
-    var conf = defaultKernelConf().get()
-    conf.clusterId = Opt.some(99'u16)
-    conf.store = Opt.some(true)
-    conf.storeSync = true
-
-    ## When
-    let res = conf.resolveAll()
-
-    ## Then
-    check:
-      res.isErr()
-      res.error.contains("store-sync requires at least one shard")
+    let res =
+      loadKernel(@["--cluster-id=99", "--store=true", "--store-sync=true"]).resolveAll()
+    check "store-sync requires at least one shard" in res.errorOr("")
 
   test "Store sync with a shard builds the store sync conf":
-    ## Given
-    var conf = defaultKernelConf().get()
-    conf.clusterId = Opt.some(99'u16)
-    conf.store = Opt.some(true)
-    conf.storeSync = true
-    conf.shards = @[0'u16]
-
-    ## When
-    var wakuConf = conf.resolveAll().valueOr:
-      raiseAssert error
-
-    ## Then
+    let wakuConf = loadKernel(
+        @["--cluster-id=99", "--store=true", "--store-sync=true", "--shard=0"]
+      )
+      .resolveAll()
+      .expect("valid")
     check:
       wakuConf.subscribeShards().get() == @[0'u16]
       wakuConf.storeServiceConf().get().get().storeSyncConf.isSome()
 
 suite "Waku external config - http url parsing":
   test "Basic HTTP URLs without authentication":
-    check string(parseCmdArg(EthRpcUrl, "https://example.com/path")) ==
-      "https://example.com/path"
-    check string(parseCmdArg(EthRpcUrl, "https://example.com/")) ==
-      "https://example.com/"
-    check string(parseCmdArg(EthRpcUrl, "http://localhost:8545")) ==
-      "http://localhost:8545"
-    check string(parseCmdArg(EthRpcUrl, "https://mainnet.infura.io")) ==
+    check parseEthRpcUrl("https://example.com/path").get() == "https://example.com/path"
+    check parseEthRpcUrl("https://example.com/").get() == "https://example.com/"
+    check parseEthRpcUrl("http://localhost:8545").get() == "http://localhost:8545"
+    check parseEthRpcUrl("https://mainnet.infura.io").get() ==
       "https://mainnet.infura.io"
 
   test "Basic authentication with simple credentials":
-    check string(parseCmdArg(EthRpcUrl, "https://user:pass@example.com/path")) ==
+    check parseEthRpcUrl("https://user:pass@example.com/path").get() ==
       "https://user:pass@example.com/path"
-    check string(
-      parseCmdArg(EthRpcUrl, "https://john.doe:secret123@example.com/api/v1")
-    ) == "https://john.doe:secret123@example.com/api/v1"
-    check string(parseCmdArg(EthRpcUrl, "https://user_name:pass_word@example.com/")) ==
+    check parseEthRpcUrl("https://john.doe:secret123@example.com/api/v1").get() ==
+      "https://john.doe:secret123@example.com/api/v1"
+    check parseEthRpcUrl("https://user_name:pass_word@example.com/").get() ==
       "https://user_name:pass_word@example.com/"
-    check string(parseCmdArg(EthRpcUrl, "https://user-name:pass-word@example.com/")) ==
+    check parseEthRpcUrl("https://user-name:pass-word@example.com/").get() ==
       "https://user-name:pass-word@example.com/"
-    check string(parseCmdArg(EthRpcUrl, "https://user123:pass456@example.com/")) ==
+    check parseEthRpcUrl("https://user123:pass456@example.com/").get() ==
       "https://user123:pass456@example.com/"
 
   test "Special characters (percent-encoded) in credentials":
-    check string(
-      parseCmdArg(EthRpcUrl, "https://user%40email:pass%21%23%24@example.com/")
-    ) == "https://user%40email:pass%21%23%24@example.com/"
-    check string(parseCmdArg(EthRpcUrl, "https://user%2Bplus:pass%26and@example.com/")) ==
+    check parseEthRpcUrl("https://user%40email:pass%21%23%24@example.com/").get() ==
+      "https://user%40email:pass%21%23%24@example.com/"
+    check parseEthRpcUrl("https://user%2Bplus:pass%26and@example.com/").get() ==
       "https://user%2Bplus:pass%26and@example.com/"
-    check string(
-      parseCmdArg(EthRpcUrl, "https://user%3Acolon:pass%3Bsemi@example.com/")
-    ) == "https://user%3Acolon:pass%3Bsemi@example.com/"
-    check string(
-      parseCmdArg(EthRpcUrl, "https://user%2Fslash:pass%3Fquest@example.com/")
-    ) == "https://user%2Fslash:pass%3Fquest@example.com/"
-    check string(
-      parseCmdArg(EthRpcUrl, "https://user%5Bbracket:pass%5Dbracket@example.com/")
-    ) == "https://user%5Bbracket:pass%5Dbracket@example.com/"
-    check string(
-      parseCmdArg(EthRpcUrl, "https://user%20space:pass%20space@example.com/")
-    ) == "https://user%20space:pass%20space@example.com/"
-    check string(
-      parseCmdArg(EthRpcUrl, "https://user%3Cless:pass%3Egreater@example.com/")
-    ) == "https://user%3Cless:pass%3Egreater@example.com/"
-    check string(
-      parseCmdArg(EthRpcUrl, "https://user%7Bbrace:pass%7Dbrace@example.com/")
-    ) == "https://user%7Bbrace:pass%7Dbrace@example.com/"
-    check string(parseCmdArg(EthRpcUrl, "https://user%5Cback:pass%7Cpipe@example.com/")) ==
+    check parseEthRpcUrl("https://user%3Acolon:pass%3Bsemi@example.com/").get() ==
+      "https://user%3Acolon:pass%3Bsemi@example.com/"
+    check parseEthRpcUrl("https://user%2Fslash:pass%3Fquest@example.com/").get() ==
+      "https://user%2Fslash:pass%3Fquest@example.com/"
+    check parseEthRpcUrl("https://user%5Bbracket:pass%5Dbracket@example.com/").get() ==
+      "https://user%5Bbracket:pass%5Dbracket@example.com/"
+    check parseEthRpcUrl("https://user%20space:pass%20space@example.com/").get() ==
+      "https://user%20space:pass%20space@example.com/"
+    check parseEthRpcUrl("https://user%3Cless:pass%3Egreater@example.com/").get() ==
+      "https://user%3Cless:pass%3Egreater@example.com/"
+    check parseEthRpcUrl("https://user%7Bbrace:pass%7Dbrace@example.com/").get() ==
+      "https://user%7Bbrace:pass%7Dbrace@example.com/"
+    check parseEthRpcUrl("https://user%5Cback:pass%7Cpipe@example.com/").get() ==
       "https://user%5Cback:pass%7Cpipe@example.com/"
 
   test "Complex passwords with special characters":
-    check string(
-      parseCmdArg(
-        EthRpcUrl, "https://admin:P%40ssw0rd%21%23%24%25%5E%26*()@example.com/"
-      )
-    ) == "https://admin:P%40ssw0rd%21%23%24%25%5E%26*()@example.com/"
-    check string(
-      parseCmdArg(EthRpcUrl, "https://user:abc123%21%40%23DEF456@example.com/")
-    ) == "https://user:abc123%21%40%23DEF456@example.com/"
-    check string(
-      parseCmdArg(
-        EthRpcUrl,
-        "https://user:P%40%24%24w0rd%21%23%24%25%5E%26%2A%28%29_%2B-%3D%5B%5D%7B%7D%7C%3B%27%3A%22%2C.%2F%3C%3E%3F%60~%5C@example.com",
-      )
-    ) ==
+    check parseEthRpcUrl("https://admin:P%40ssw0rd%21%23%24%25%5E%26*()@example.com/")
+      .get() == "https://admin:P%40ssw0rd%21%23%24%25%5E%26*()@example.com/"
+    check parseEthRpcUrl("https://user:abc123%21%40%23DEF456@example.com/").get() ==
+      "https://user:abc123%21%40%23DEF456@example.com/"
+    check parseEthRpcUrl(
+      "https://user:P%40%24%24w0rd%21%23%24%25%5E%26%2A%28%29_%2B-%3D%5B%5D%7B%7D%7C%3B%27%3A%22%2C.%2F%3C%3E%3F%60~%5C@example.com"
+    )
+      .get() ==
       "https://user:P%40%24%24w0rd%21%23%24%25%5E%26%2A%28%29_%2B-%3D%5B%5D%7B%7D%7C%3B%27%3A%22%2C.%2F%3C%3E%3F%60~%5C@example.com"
 
   test "Different hostname types":
-    check string(parseCmdArg(EthRpcUrl, "https://user:pass@subdomain.example.com/path")) ==
+    check parseEthRpcUrl("https://user:pass@subdomain.example.com/path").get() ==
       "https://user:pass@subdomain.example.com/path"
-    check string(parseCmdArg(EthRpcUrl, "https://user:pass@192.168.1.1/admin")) ==
+    check parseEthRpcUrl("https://user:pass@192.168.1.1/admin").get() ==
       "https://user:pass@192.168.1.1/admin"
-    check string(parseCmdArg(EthRpcUrl, "https://user:pass@[2001:db8::1]/path")) ==
+    check parseEthRpcUrl("https://user:pass@[2001:db8::1]/path").get() ==
       "https://user:pass@[2001:db8::1]/path"
-    check string(parseCmdArg(EthRpcUrl, "https://user:pass@example.co.uk/path")) ==
+    check parseEthRpcUrl("https://user:pass@example.co.uk/path").get() ==
       "https://user:pass@example.co.uk/path"
 
   test "URLs with port numbers":
-    check string(parseCmdArg(EthRpcUrl, "https://user:pass@example.com:8080/path")) ==
+    check parseEthRpcUrl("https://user:pass@example.com:8080/path").get() ==
       "https://user:pass@example.com:8080/path"
-    check string(parseCmdArg(EthRpcUrl, "https://user:pass@example.com:443/")) ==
+    check parseEthRpcUrl("https://user:pass@example.com:443/").get() ==
       "https://user:pass@example.com:443/"
-    check string(parseCmdArg(EthRpcUrl, "http://user:pass@example.com:80/path")) ==
+    check parseEthRpcUrl("http://user:pass@example.com:80/path").get() ==
       "http://user:pass@example.com:80/path"
 
   test "URLs with query parameters and fragments":
-    check string(
-      parseCmdArg(EthRpcUrl, "https://user:pass@example.com/path?query=1#section")
-    ) == "https://user:pass@example.com/path?query=1#section"
-    check string(
-      parseCmdArg(EthRpcUrl, "https://user:pass@example.com/?foo=bar&baz=qux")
-    ) == "https://user:pass@example.com/?foo=bar&baz=qux"
-    check string(parseCmdArg(EthRpcUrl, "https://api.example.com/rpc?key=value")) ==
+    check parseEthRpcUrl("https://user:pass@example.com/path?query=1#section").get() ==
+      "https://user:pass@example.com/path?query=1#section"
+    check parseEthRpcUrl("https://user:pass@example.com/?foo=bar&baz=qux").get() ==
+      "https://user:pass@example.com/?foo=bar&baz=qux"
+    check parseEthRpcUrl("https://api.example.com/rpc?key=value").get() ==
       "https://api.example.com/rpc?key=value"
-    check string(parseCmdArg(EthRpcUrl, "https://api.example.com/rpc#section")) ==
+    check parseEthRpcUrl("https://api.example.com/rpc#section").get() ==
       "https://api.example.com/rpc#section"
 
   test "Edge cases with credentials":
-    check string(parseCmdArg(EthRpcUrl, "https://a:b@example.com/")) ==
-      "https://a:b@example.com/"
-    check string(parseCmdArg(EthRpcUrl, "https://user:@example.com/")) ==
+    check parseEthRpcUrl("https://a:b@example.com/").get() == "https://a:b@example.com/"
+    check parseEthRpcUrl("https://user:@example.com/").get() ==
       "https://user:@example.com/"
-    check string(parseCmdArg(EthRpcUrl, "https://:pass@example.com/")) ==
+    check parseEthRpcUrl("https://:pass@example.com/").get() ==
       "https://:pass@example.com/"
-    check string(parseCmdArg(EthRpcUrl, "http://user:pass@example.com/")) ==
+    check parseEthRpcUrl("http://user:pass@example.com/").get() ==
       "http://user:pass@example.com/"
 
   test "Websocket URLs are rejected":
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "ws://localhost:8545")
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "wss://mainnet.infura.io")
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "ws://user:pass@localhost:8545")
+    check parseEthRpcUrl("ws://localhost:8545").isErr()
+    check parseEthRpcUrl("wss://mainnet.infura.io").isErr()
+    check parseEthRpcUrl("ws://user:pass@localhost:8545").isErr()
 
   test "Invalid URLs are rejected":
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "https://user@pass@example.com/")
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "https://user:pass:extra@example.com/")
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "ftp://user:pass@example.com/")
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "https://user pass@example.com/")
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "https://user:pass word@example.com/")
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "user:pass@example.com/")
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "https://user:pass@")
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "https://user:pass@@example.com/")
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "not-a-url")
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "http://")
-    expect(ValueError):
-      discard parseCmdArg(EthRpcUrl, "https://")
+    for bad in [
+      "https://user@pass@example.com/", "https://user:pass:extra@example.com/",
+      "ftp://user:pass@example.com/", "https://user pass@example.com/",
+      "https://user:pass word@example.com/", "user:pass@example.com/",
+      "https://user:pass@", "https://user:pass@@example.com/", "not-a-url", "http://",
+      "https://",
+    ]:
+      check parseEthRpcUrl(bad).isErr()
 
-suite "Waku external config - environment variables":
-  test "options are read from the LOGOS_DELIVERY_NODE_ prefix":
-    ## Given
-    putEnv("LOGOS_DELIVERY_NODE_TCP_PORT", "8080")
+template withCleanNodeEnv(body: untyped) =
+  block:
+    var saved: seq[tuple[envKey, envVal: string]]
+    for k, v in envPairs():
+      let uk = k.toUpperAscii()
+      if uk.startsWith("LOGOS_DELIVERY_NODE_") or uk.startsWith("LOGOSDELIVERYNODE_"):
+        saved.add((k, v))
+    for (k, _) in saved:
+      delEnv(k)
     defer:
-      delEnv("LOGOS_DELIVERY_NODE_TCP_PORT")
+      var toDelete: seq[string]
+      for k, _ in envPairs():
+        let uk = k.toUpperAscii()
+        if uk.startsWith("LOGOS_DELIVERY_NODE_") or uk.startsWith("LOGOSDELIVERYNODE_"):
+          toDelete.add(k)
+      for k in toDelete:
+        delEnv(k)
+      for (k, v) in saved:
+        putEnv(k, v)
+    body
 
-    ## When
-    ## `cmdLine = @[]` ignores the test runner's own arguments.
-    let conf =
-      try:
-        NodeCliConf.load(
-          version = "",
-          cmdLine = @[],
-          secondarySources = proc(
-              conf: NodeCliConf, sources: auto
-          ) {.gcsafe, raises: [ConfigurationError].} =
-            sources.addConfigFile(Envvar, InputFile(NodeEnvvarPrefix)),
+suite "Waku external config environment variables and TOML":
+  test "options are read from the LOGOS_DELIVERY_NODE_ prefix":
+    withCleanNodeEnv:
+      putEnv("LOGOS_DELIVERY_NODE_TCP_PORT", "8080")
+      let loaded = loadNodeConf(@[], readEnv = true).expect("env loaded")
+      check loaded.conf.kernelConf.nodeConf.transport.tcpPort == Port(8080)
+
+  test "precedence is CLI over environment over TOML":
+    withCleanNodeEnv:
+      let tmpDir = createTempDir("node_app_conf_", "")
+      defer:
+        removeDir(tmpDir)
+      let path = tmpDir / "prec.toml"
+      writeFile(path, "tcp-port = 61001\nmax-connections = 77\nshard = [1, 3]\n")
+
+      putEnv("LOGOS_DELIVERY_NODE_TCP_PORT", "61002")
+      putEnv("LOGOS_DELIVERY_NODE_MAX_CONNECTIONS", "88")
+
+      let loaded = loadNodeConf(
+          @["--config-file=" & path, "--tcp-port=61003"], readEnv = true
         )
-      except CatchableError:
-        raiseAssert getCurrentExceptionMsg()
-
-    ## Then
-    check conf.tcpPort == Port(8080)
+        .expect("precedence loaded")
+      let kc = loaded.conf.kernelConf
+      check:
+        kc.nodeConf.transport.tcpPort == Port(61003)
+        kc.nodeConf.peerManager.maxConnections == 88
+        kc.nodeConf.subscriptions.shards == @[1'u16, 3'u16]
 
 suite "Waku external config - REST server caches":
   test "messaging cache capacity must be at least 1":
-    var conf = defaultKernelConf().get()
-    conf.rest = true
-    conf.restMessagingCacheCapacity = 0
-    check conf.resolveAll().isErr()
+    let res = loadNodeConf(
+      @["--rest=true", "--rest-messaging-cache-capacity=0"], readEnv = false
+    )
+    check res.isErr()
 
   test "messaging cache capacity flows into the REST server conf":
-    var conf = defaultKernelConf().get()
-    conf.rest = true
-    conf.restMessagingCacheCapacity = 1
-    let res = conf.resolveAll()
-    check res.isOk()
-    check res.get().nodeConf.rest.get().messagingCacheCapacity == 1'u32
+    let conf = loadKernel(@["--rest=true", "--rest-messaging-cache-capacity=7"])
+      .resolveAll()
+      .expect("valid")
+    check conf.nodeConf.rest.get().messagingCacheCapacity == 7'u32
 
   test "relay cache capacity must be at least 1":
-    var conf = defaultKernelConf().get()
-    conf.rest = true
-    conf.restRelayCacheCapacity = 0
-    check conf.resolveAll().isErr()
+    let res =
+      loadNodeConf(@["--rest=true", "--rest-relay-cache-capacity=0"], readEnv = false)
+    check res.isErr()
 
 suite "Node config - Messaging API flags":
   test "the messaging flags parse from the command line":
-    let conf = NodeAppConf.load(
-      version = "", cmdLine = @["--reliability=false", "--anonymity-level=Required"]
-    )
+    let loaded = loadNodeConf(
+        @["--messaging-api", "--reliability=false", "--anonymity-level=Required"],
+        readEnv = false,
+      )
+      .expect("loaded")
+    require loaded.conf.messagingConf.isSome()
     check:
-      conf.reliabilityEnabled == Opt.some(false)
-      conf.anonymityLevel == Opt.some(AnonymityLevel.Required)
+      not loaded.conf.messagingConf.get().reliability
+      loaded.conf.messagingConf.get().anonymityLevel == AnonymityLevel.Required
 
-  test "the messaging flags are unset by default":
-    let conf = NodeAppConf.load(version = "", cmdLine = @[])
-    check not conf.hasMessagingFlags()
+  test "the messaging flags fail without --messaging-api":
+    let res = loadNodeConf(
+      @["--reliability=false", "--anonymity-level=Required"], readEnv = false
+    )
+    check "require --messaging-api" in res.errorOr("")
 
 suite "Waku external config - mix hop addresses":
   const MixKey = "c288a425a6209c74ec07e2e8b6816e9b6995d1cd59b1ab482317c3dfb3ba200f"
 
-  proc allowsAllAddresses(cmdLine: seq[string]): bool =
-    let conf = NodeCliConf.load(version = "", cmdLine = cmdLine)
-    let wakuConf = conf.resolveAll().valueOr:
-      raiseAssert error
+  proc allowsAllAddresses(cmdLine: openArray[string]): bool =
+    let wakuConf = loadKernel(cmdLine).resolveAll().expect("valid")
     return wakuConf.protocolsConf.mix.allowAllAddresses
 
   test "the bare switch allows all addresses, and a node without it does not":
@@ -614,10 +445,8 @@ suite "Waku external config - mix hop addresses":
 suite "Waku external config - mix key rotation":
   const MixKey = "c288a425a6209c74ec07e2e8b6816e9b6995d1cd59b1ab482317c3dfb3ba200f"
 
-  proc rotatesMixKey(cmdLine: seq[string]): bool =
-    let conf = NodeCliConf.load(version = "", cmdLine = cmdLine)
-    let wakuConf = conf.resolveAll().valueOr:
-      raiseAssert error
+  proc rotatesMixKey(cmdLine: openArray[string]): bool =
+    let wakuConf = loadKernel(cmdLine).resolveAll().expect("valid")
     return wakuConf.networkConf.mix.keyRotation
 
   test "the switch rotates the mix key, also with a configured key, and a node without it does not":
@@ -628,18 +457,17 @@ suite "Waku external config - mix key rotation":
 
   test "a malformed mix key returns an error instead of crashing":
     for bad in ["abcd", MixKey & "zz"]:
-      let conf =
-        NodeCliConf.load(version = "", cmdLine = @["--mix=true", "--mixkey=" & bad])
-      check "mixkey" in conf.resolveAll().errorOr("")
+      let res = loadKernel(@["--mix=true", "--mixkey=" & bad]).resolveAll()
+      check "mixkey" in res.errorOr("")
 
-    let nonHex = NodeCliConf.load(
-      version = "",
-      cmdLine = @[
-        "--mix=true",
-        "--mixkey=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
-      ],
-    )
-    check "not hex" in nonHex.resolveAll().errorOr("")
+    let nonHex = loadKernel(
+        @[
+          "--mix=true",
+          "--mixkey=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ]
+      )
+      .resolveAll()
+    check "not hex" in nonHex.errorOr("")
 
   test "a mix key accepts a hex prefix, upper case and outer whitespace":
     proc keyOf(hex: string): Curve25519Key =
@@ -670,61 +498,43 @@ suite "Waku external config - flags removed in v0.42.0":
   test "removed flags are rejected":
     for arg in RemovedFlagArgs:
       checkpoint arg
-      expect ConfigurationError:
-        discard NodeCliConf.load(version = "", cmdLine = @[arg], quitOnFailure = false)
+      check loadNodeConf(@[arg], readEnv = false).isErr()
 
   test "--circuit-relay-client replaces --relay-client":
-    ## Given / When
-    var conf =
-      NodeCliConf.load(version = "", cmdLine = @["--circuit-relay-client=true"])
-    applyModeFlags(conf, DefaultKernelModeFlags)
-    let wakuConf = conf.resolveAll().valueOr:
-      raiseAssert error
-
-    ## Then
+    let wakuConf =
+      loadKernel(@["--circuit-relay-client=true"]).resolveAll().expect("valid")
     check wakuConf.nodeConf.transport.circuitRelayClient
 
   test "on-chain RLN no longer needs --rln-relay-dynamic":
-    ## Given
-    var conf = defaultKernelConf().get()
-    conf.rlnRelay = Opt.some(true)
-    conf.rlnRelayChainId = 1
-    conf.rlnRelayEthContractAddress = "0x0000000000000000000000000000000000000001"
-
-    ## When
-    let wakuConf = conf.resolveAll().valueOr:
-      raiseAssert error
-
-    ## Then
-    check:
-      wakuConf.rlnEvmConf().get().isSome()
-      wakuConf.rlnEvmConf().get().get().dynamic
+    let wakuConf = loadKernel(
+        @[
+          "--rln-relay=true", "--rln-relay-chain-id=1",
+          "--rln-relay-eth-contract-address=0x0000000000000000000000000000000000000001",
+        ]
+      )
+      .resolveAll()
+      .expect("valid")
+    require wakuConf.rlnEvmConf().get().isSome()
+    check wakuConf.rlnEvmConf().get().get().dynamic
 
 suite "Waku external config - ignored dependent flags":
-  proc warningsOf(conf: NodeCliConf): seq[string] =
-    let defaults = defaultKernelConf(ModeProtocolFlags()).get()
-    let kernelConf = KernelConf.init(conf).valueOr:
-      raiseAssert error
-    return ignoredFlagWarnings(conf, defaults, kernelConf)
+  proc warningsOf(args: openArray[string]): seq[string] =
+    let loaded =
+      loadNodeConf(args, readEnv = false, logWarnings = false).expect("loaded")
+    return loaded.warnings
 
   test "default config reports nothing":
-    check warningsOf(defaultKernelConf().get()).len == 0
+    check warningsOf(@[]).len == 0
 
   test "flags set while their feature is disabled are reported":
-    ## Given
-    var conf = defaultKernelConf().get()
-    conf.storeMessageDbVacuum = true
-    conf.restPort = 9000
-    conf.metricsServerPort = 9001
-    conf.quicSupport = false
-    conf.quicPort = Opt.some(Port(9002))
-    conf.websocketSecureKeyPath = "/key.pem"
-    conf.rlnRelayCredIndex = Opt.some(1'u)
-    conf.mixAllowAllAddresses = true
-    conf.mixKeyRotation = Opt.some(true)
-
-    ## When / Then
-    check warningsOf(conf) ==
+    check warningsOf(
+      @[
+        "--store-message-db-vacuum=true", "--rest-port=9000",
+        "--metrics-server-port=9001", "--quic-support=false", "--quic-port=9002",
+        "--websocket-secure-key-path=/key.pem", "--rln-relay-membership-index=1",
+        "--mix-allow-all-addresses=true", "--mix-key-rotation=true",
+      ]
+    ) ==
       @[
         "--store-message-db-vacuum is ignored: --store is not enabled",
         "--rest-port is ignored: --rest is not enabled",
@@ -737,43 +547,29 @@ suite "Waku external config - ignored dependent flags":
       ]
 
   test "flags of an enabled feature are not reported":
-    ## Given
-    var conf = defaultKernelConf().get()
-    conf.store = Opt.some(true)
-    conf.storeMessageDbVacuum = true
-    conf.rest = true
-    conf.restPort = 9000
-    conf.discv5UdpPort = Port(9003)
-
-    ## When / Then
-    check warningsOf(conf).len == 0
+    check warningsOf(
+      @[
+        "--store=true", "--store-message-db-vacuum=true", "--rest=true",
+        "--rest-port=9000", "--discv5-udp-port=9003",
+      ]
+    ).len == 0
 
   test "a mix node is reported as ignored when mix key rotation is enabled":
-    let conf = NodeCliConf.load(
-      version = "",
-      cmdLine = @[
-        "--preset=logos.dev", "--mix=true",
-        "--mixnode=/ip4/203.0.113.9/tcp/30303/p2p/16Uiu2HAmTUbnxLGT9JvV6mu9oPyDjqHK4Phs1VDJNUgESgNSkuby:c288a425a6209c74ec07e2e8b6816e9b6995d1cd59b1ab482317c3dfb3ba200f",
-      ],
-    )
     check "--mixnode is ignored: with mix key rotation, mix keys come from discovery only" in
-      warningsOf(conf)
+      warningsOf(
+        @[
+          "--preset=logos.dev", "--mix=true",
+          "--mixnode=/ip4/203.0.113.9/tcp/30303/p2p/16Uiu2HAmTUbnxLGT9JvV6mu9oPyDjqHK4Phs1VDJNUgESgNSkuby:c288a425a6209c74ec07e2e8b6816e9b6995d1cd59b1ab482317c3dfb3ba200f",
+        ]
+      )
 
   test "a mix node is not reported as ignored without mix key rotation":
-    let conf = NodeCliConf.load(
-      version = "",
-      cmdLine = @[
+    check warningsOf(
+      @[
         "--preset=logos.dev", "--mix=true", "--mix-key-rotation=false",
         "--mixnode=/ip4/203.0.113.9/tcp/30303/p2p/16Uiu2HAmTUbnxLGT9JvV6mu9oPyDjqHK4Phs1VDJNUgESgNSkuby:c288a425a6209c74ec07e2e8b6816e9b6995d1cd59b1ab482317c3dfb3ba200f",
-      ],
-    )
-    check warningsOf(conf).len == 0
+      ]
+    ).len == 0
 
   test "a feature enabled by the preset does not report its flags":
-    ## Given: the TWN preset enables RLN
-    var conf = defaultKernelConf().get()
-    conf.preset = "twn"
-    conf.rlnRelayCredIndex = Opt.some(1'u)
-
-    ## When / Then
-    check warningsOf(conf).len == 0
+    check warningsOf(@["--preset=twn", "--rln-relay-membership-index=1"]).len == 0

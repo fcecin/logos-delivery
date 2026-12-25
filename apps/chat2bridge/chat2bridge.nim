@@ -2,9 +2,8 @@
 
 import
   results,
-  std/[tables, times, strutils, hashes, sequtils, json],
+  std/[tables, times, hashes, sequtils, json],
   chronos,
-  confutils,
   chronicles,
   chronicles/topics_registry,
   chronos/streams/tlsstream,
@@ -239,7 +238,6 @@ proc stop*(cmb: Chat2MatterBridge) {.async: (raises: [CancelledError]).} =
     error "failed to stop the Waku node", error = e.msg
 
 {.pop.}
-  # @TODO confutils.nim(775, 17) Error: can raise an unlisted exception: ref IOError
 when isMainModule:
   let
     rng = newRng()
@@ -264,7 +262,7 @@ when isMainModule:
 
   let nodev2Key =
     if conf.nodekey.isSome():
-      conf.nodekey.get()
+      conf.nodekey.get().reveal()
     else:
       crypto.PrivateKey.random(Secp256k1, rng).tryGet()
 

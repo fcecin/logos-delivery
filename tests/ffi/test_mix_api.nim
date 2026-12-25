@@ -20,14 +20,14 @@ suite "waku_mix_add_peer":
       allowAllAddresses = false, keyRotation = false
   ): Future[LogosDelivery] {.async.} =
     var conf = defaultTestWakuNodeConf()
-    conf.mix = Opt.some(true)
-    conf.mixAllowAllAddresses = allowAllAddresses
-    conf.mixKeyRotation = Opt.some(keyRotation)
+    conf.protocolsConf.mix.enabled = true
+    conf.protocolsConf.mix.allowAllAddresses = allowAllAddresses
+    conf.networkConf.mix.keyRotation = keyRotation
     var delivery: LogosDelivery
     lockNewGlobalBrokerContext:
-      delivery = (
-        await LogosDelivery.new(LogosDeliveryConf.init(conf).expect("kernel conf"))
-      ).expect("LogosDelivery.new")
+      delivery = (await LogosDelivery.new(LogosDeliveryConf(kernelConf: conf))).expect(
+        "LogosDelivery.new"
+      )
     return delivery
 
   proc newMixKey(): FieldElement =

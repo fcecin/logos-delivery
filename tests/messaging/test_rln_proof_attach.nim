@@ -19,12 +19,10 @@ import
   ../testlib/[testasync, wakunodeconf],
   ../waku_rln_relay/utils_onchain,
   ../waku_rln_relay/rln/waku_rln_relay_utils
-import tools/confutils/kernel_conf_from_cli
 import ../testlib/resolved_conf
 
 proc testConf(): KernelConf =
-  KernelConf.init(defaultTestWakuNodeConf()).valueOr:
-    raiseAssert error
+  return defaultTestWakuNodeConf()
 
 const TestEpochSizeSec = 1'u64
   ## One-second epochs keep epoch-crossing cases inside the generator's

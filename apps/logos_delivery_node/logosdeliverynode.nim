@@ -1,14 +1,8 @@
 {.push raises: [].}
 
+import std/[atomics, os], chronicles, chronos, system/ansi_c
 import
-  std/[atomics, options, strutils, sequtils, net],
-  chronicles,
-  chronos,
-  metrics,
-  system/ansi_c,
-  libp2p/crypto/crypto
-import
-  tools/confutils/[node_app_conf, logos_delivery_from_cli],
+  ./conf/node_cli_conf,
   logos_delivery/logos_delivery,
   logos_delivery/waku/common/logging,
   rest/rest_service
@@ -26,7 +20,7 @@ proc requestShutdown(signal: cint) {.noconv.} =
   shutdownSignal.store(int(signal))
 
 {.pop.}
-  # @TODO confutils.nim(775, 17) Error: can raise an unlisted exception: ref IOError
+
 when isMainModule:
   ## Node setup happens in 6 phases:
   ## 1. Set up storage
@@ -38,23 +32,33 @@ when isMainModule:
 
   const versionString = "version / git commit hash: " & git_version
 
-  var nodeConf = NodeAppConf.load(version = versionString).valueOr:
+  let loaded = loadNodeConf(
+    commandLineParams(), readEnv = true, version = versionString, logWarnings = false
+  ).valueOr:
     error "failure while loading the configuration", error = error
     quit(QuitFailure)
 
+  case loaded.kind
+  of KnobLoadKind.klHelp, KnobLoadKind.klVersion:
+    echo loaded.text
+    quit(QuitSuccess)
+  of KnobLoadKind.klLoaded:
+    discard
+
+  let conf = loaded.conf
+
   ## Also called within LogosDelivery.new. The REST service needs the following
   ## line
-  logging.setupLog(
-    nodeConf.kernel.logLevel, nodeConf.kernel.logFormat, nodeConf.kernel.logOutput
-  ).isOkOr:
+  let logConf = conf.kernelConf.nodeConf.log
+  logging.setupLog(logConf.level, logConf.format, logConf.output).isOkOr:
     error "failure while setting up logging", error = error
     quit(QuitFailure)
+  logConfEntries(loaded.logs)
 
-  # `LogosDelivery` derives the per-layer config from `NodeAppConf` itself
-  # (as a `KernelConf`), then builds the layers bottom-up:
+  # Build the layers bottom-up from the resolved per-layer config:
   #   Waku <- MessagingClient
   # `--messaging-api` mounts MessagingClient (default off: Waku only).
-  var node = (waitFor LogosDelivery.new(nodeConf)).valueOr:
+  var node = (waitFor LogosDelivery.new(conf)).valueOr:
     error "LogosDelivery initialization failed", error = error
     quit(QuitFailure)
 

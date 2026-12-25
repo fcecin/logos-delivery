@@ -1,4 +1,4 @@
-import std/[json, tables]
+import std/json
 import chronos, chronicles, results, ffi
 import brokers/broker_context
 import libp2p/peerid # pull PeerId pretty string formatting
@@ -10,10 +10,9 @@ import
   logos_delivery/waku/api/events/health_events,
   logos_delivery/waku/api/events/peer_events,
   logos_delivery/waku/api/events/node_events,
-  logos_delivery/api/conf/logos_delivery_conf_json,
+  library/conf/json_conf,
   logos_delivery/waku/factory/preset_registry,
   logos_delivery/waku/rln/rln_lez/transport,
-  rest/rest_service,
   ../declare_lib,
   ../json_event
 
@@ -131,21 +130,10 @@ proc teardownFFIEventScope(self: LogosDelivery) {.async.} =
   await WakuPeerEvent.dropAllListeners(self.waku.brokerCtx)
   await EventNodeError.dropAllListeners(self.waku.brokerCtx)
 
-# The REST service is an adapter above the node: the library keeps it beside the
-# node it wraps. Each node lives on its own FFI thread, so this table is only
-# touched from that thread and keyed by the node's broker scope.
-var restServices {.threadvar.}: Table[string, RestService]
-
-proc restOf(self: LogosDelivery): RestService =
-  let key = $self.waku.brokerCtx
-  if key notin restServices:
-    restServices[key] = RestService.new()
-  return restServices[key]
-
 proc logosdelivery_create_node(
     configJson: string
 ): Future[Result[LogosDelivery, string]] {.ffiCtor.} =
-  let conf = parseLogosDeliveryConf(configJson).valueOr:
+  let parsed = parseLogosDeliveryConfWithWarnings(configJson, logWarnings = false).valueOr:
     # Do not log configJson: it can hold private keys and RLN passwords.
     error "Failed to parse Logos Delivery configuration JSON", error = error
     return err("failed parseLogosDeliveryConf " & error)
@@ -162,7 +150,9 @@ proc logosdelivery_create_node(
     discard initThreadBrokerContext()
   setThreadBrokerContext(newInstanceCtx(threadGlobalBrokerContext()))
 
-  let lib = (await LogosDelivery.new(conf)).valueOr:
+  let libRes = await LogosDelivery.new(parsed.conf)
+  logConfEntries(parsed.logs)
+  let lib = libRes.valueOr:
     let errMsg = $error
     chronicles.error "CreateNodeRequest failed", err = errMsg
     return err(errMsg)
@@ -184,44 +174,15 @@ proc logosdelivery_add_preset(
   return ok("")
 
 proc stopNode(self: LogosDelivery): Future[Result[void, string]] {.async.} =
-  # The REST stop runs inside `stop`, after the state is `Stopping`, so that a
-  # start during the REST stop returns an error.
-  let rest = self.restOf()
-  return await self.stop(
-    proc() {.async: (raises: []).} =
-      await rest.stop(self)
-  )
+  return await self.stop()
 
 proc logosdelivery_start_node(
     self: LogosDelivery
 ): Future[Result[string, string]] {.ffi.} =
-  # REST belongs to the call that starts a stopped node. A second `mount`
-  # replaces the messaging REST events without stopping their listeners.
-  let startsStoppedNode = self.lifecycleState == LifecycleState.Stopped
-
-  # REST answers health probes while the node boots, and gets its protocol
-  # routes once the node runs.
-  let rest = self.restOf()
-  if startsStoppedNode:
-    rest.start(self).isOkOr:
-      chronicles.error "START_NODE failed to start REST", err = error
-      return err("failed to start REST: " & error)
-
   (await self.start()).isOkOr:
     let errMsg = $error
     chronicles.error "START_NODE failed", err = errMsg
-    if startsStoppedNode:
-      await rest.stop(self)
     return err("failed to start: " & errMsg)
-
-  if startsStoppedNode:
-    rest.mount(self).isOkOr:
-      let mountErr = error
-      chronicles.error "START_NODE failed to mount REST", err = mountErr
-      (await self.stopNode()).isOkOr:
-        chronicles.error "START_NODE failed to stop after a failed REST mount",
-          err = error
-      return err("failed to mount REST: " & mountErr)
 
   return ok("")
 
@@ -251,5 +212,4 @@ proc logosdelivery_destroy(self: LogosDelivery) {.ffiDtor.} =
   ## broker scope; `teardownFFIEventScope` is the other end of create.
   (await self.stopNode()).isOkOr:
     chronicles.error "DESTROY failed", err = error
-  restServices.del($self.waku.brokerCtx)
   await self.teardownFFIEventScope()

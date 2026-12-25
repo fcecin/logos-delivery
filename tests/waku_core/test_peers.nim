@@ -1,13 +1,12 @@
 {.used.}
 
 import
-  std/strutils,
+  std/[net, strutils],
   results,
   testutils/unittests,
   libp2p/multiaddress,
   libp2p/peerid,
-  libp2p/errors,
-  toml_serialization/std/net
+  libp2p/errors
 import logos_delivery/waku/[waku_core, waku_enr], ../testlib/wakucore
 
 procSuite "Waku Core - Peers":

@@ -14,7 +14,6 @@ import
   logos_delivery/messaging/delivery_service/send_service/
     [send_service {.all.}, send_processor, delivery_task]
 import ../testlib/[futures, testasync, wakunodeconf]
-import tools/confutils/kernel_conf_from_cli
 import ../testlib/resolved_conf
 
 ## Tests of the `deliver` of each task. A scripted processor stalls, fails or
@@ -322,8 +321,7 @@ type SendOnErrorHook = ref object
   done: Future[void]
 
 proc testConf(): KernelConf =
-  KernelConf.init(defaultTestWakuNodeConf()).valueOr:
-    raiseAssert error
+  return defaultTestWakuNodeConf()
 
 proc fixedEpochQuota(epoch: ref uint64, userMessageLimit: uint64): QuotaProvider =
   ## `epoch` is a ref so the test can roll the epoch without taking the

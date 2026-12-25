@@ -35,6 +35,19 @@
         "sha1": "a9c011f74bc9ed5c91103917b9f382b12e82a9e7"
       }
     },
+    "knobs": {
+      "version": "#a7b8a1433cb258a96ea1058be9b624f7a4b6be22",
+      "vcsRevision": "a7b8a1433cb258a96ea1058be9b624f7a4b6be22",
+      "url": "https://github.com/fcecin/nim-knobs",
+      "downloadMethod": "git",
+      "dependencies": [
+        "nim",
+        "results"
+      ],
+      "checksums": {
+        "sha1": "31d9e7e25ff8c6d085a834ed3e3d27952ff09cdb"
+      }
+    },
     "zlib": {
       "version": "0.3.1",
       "vcsRevision": "a355be4e549a99b08220b1bb85cd797892868b6b",
@@ -286,21 +299,6 @@
       ],
       "checksums": {
         "sha1": "6b4e372946039599559ed1efe14c53bc47c32d02"
-      }
-    },
-    "toml_serialization": {
-      "version": "0.2.20",
-      "vcsRevision": "9dbd2ccc5a3ac28b6ce332bdbd9a118b38991c2e",
-      "url": "https://github.com/status-im/nim-toml-serialization",
-      "downloadMethod": "git",
-      "dependencies": [
-        "nim",
-        "faststreams",
-        "serialization",
-        "stew"
-      ],
-      "checksums": {
-        "sha1": "eaf2070a83f6c86b8912819fa68cc27b8fd19053"
       }
     },
     "confutils": {

@@ -46,8 +46,6 @@ import logos_delivery/api/logos_delivery_api
 export logos_delivery_api
 import logos_delivery/waku/api/capabilities
 import logos_delivery/waku/factory/app_callbacks
-import tools/confutils/cli_args
-export cli_args
 import logos_delivery/waku/node/health_monitor/online_monitor
 import logos_delivery/api/conf/logos_delivery_conf
 export logos_delivery_conf
@@ -105,21 +103,6 @@ proc new*(
   ## mounted iff its config is present.
   return
     await buildLogosDeliveryStack(conf.kernelConf, conf.messagingConf, appCallbacks)
-
-proc new*(
-    T: type LogosDelivery,
-    conf: NodeCliConf,
-    mode: LogosDeliveryMode,
-    messaging = Opt.none(MessagingConf),
-    appCallbacks: AppCallbacks = nil,
-): Future[Result[LogosDelivery, string]] {.async.} =
-  ## Messaging entry point (app dev). Start `conf` from `defaultApiNodeCliConf`;
-  ## `mode` and `conf.preset` shape it. Without `messaging` the node takes
-  ## `MessagingConf()`. Any other node: build a `LogosDeliveryConf`
-  ## (`LogosDeliveryConf.init`) and pass it to `new(conf)`.
-  let resolved = LogosDeliveryConf.init(conf, mode, messaging).valueOr:
-    return err("failed to synthesize configuration: " & error)
-  return await LogosDelivery.new(resolved, appCallbacks)
 
 func lifecycleState*(self: LogosDelivery): LifecycleState =
   self.state

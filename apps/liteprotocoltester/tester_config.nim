@@ -1,22 +1,11 @@
-import
-  results,
-  chronos,
-  confutils,
-  confutils/defs,
-  confutils/std/net,
-  confutils/toml/defs as confTomlDefs,
-  toml_serialization/std/net as confTomlNet,
-  libp2p/crypto/crypto,
-  libp2p/crypto/secp,
-  libp2p/multiaddress,
-  secp256k1
+{.push raises: [].}
 
+import std/os, knobs, results
 import
-  ../../tools/confutils/
-    [node_app_conf, envvar as confEnvvarDefs, envvar_net as confEnvvarNet],
+  logos_delivery/conf/value_parsers,
   logos_delivery/waku/[common/logging, waku_core, waku_core/topics/pubsub_topic]
 
-export confTomlDefs, confTomlNet, confEnvvarDefs, confEnvvarNet
+export IpAddress, KnobLoadKind
 
 const
   LitePubsubTopic* = PubsubTopic("/waku/2/rs/66/0")
@@ -24,185 +13,92 @@ const
   DefaultMinTestMessageSizeStr* = "1KiB"
   DefaultMaxTestMessageSizeStr* = "150KiB"
 
-type TesterFunctionality* = enum
-  SENDER # pumps messages to the network
-  RECEIVER # gather and analyze messages from the network
+type
+  TesterLoadKind* = KnobLoadKind
 
-type LightpushVersion* = enum
-  LEGACY # legacy lightpush protocol
-  V3 # lightpush v3 protocol
+  TesterFunctionality* = enum
+    SENDER # pumps messages to the network
+    RECEIVER # gather and analyze messages from the network
 
-type LiteProtocolTesterConf* = object
-  configFile* {.
-    desc:
-      "Loads configuration from a TOML file (cmd-line parameters take precedence) for the light waku node",
-    name: "config-file"
-  .}: Opt[InputFile]
+  LightpushVersion* = enum
+    LEGACY # legacy lightpush protocol
+    V3 # lightpush v3 protocol
 
-  ## Log configuration
-  logLevel* {.
-    desc:
-      "Sets the log level for process. Supported levels: TRACE, DEBUG, INFO, NOTICE, WARN, ERROR or FATAL",
-    defaultValue: logging.LogLevel.DEBUG,
-    name: "log-level"
-  .}: logging.LogLevel
+knobs LiteProtocolTesterConf:
+  prog "liteprotocoltester"
+  version "n/a"
+  env "liteprotocoltester"
+  configFile Opt[string], "Load TOML config for the light waku node."
+  logLevel logging.LogLevel,
+    "Log level: TRACE, DEBUG, INFO, NOTICE, WARN, ERROR or FATAL.",
+    default = logging.LogLevel.DEBUG
+  logFormat logging.LogFormat,
+    "Log format: TEXT or JSON.", default = logging.LogFormat.TEXT
+  serviceNode string, "Peer multiaddr of the service node."
+  bootstrapNode string, "Peer multiaddr of the bootstrap node."
+  nat string, "NAT method: any, none, upnp, pmp or extip:<IP>.", default = "any"
+  testFunc TesterFunctionality,
+    "Tester side: sender or receiver.", default = TesterFunctionality.RECEIVER
+  lightpushVersion LightpushVersion,
+    "Lightpush sender version: legacy or v3.", default = LightpushVersion.LEGACY
+  numMessages uint32, "Number of messages to send.", default = 120'u32
+  startPublishingAfter uint32, "Seconds to wait before publishing.", default = 5'u32
+  messageInterval uint32, "Delay between messages in milliseconds.", default = 1000'u32
+  shard uint16, "Shard index to subscribe to.", default = 0'u16
+  contentTopics seq[ContentTopic],
+    "Content topics to subscribe to.",
+    name = "content-topic",
+    alias = "contentTopics",
+    default = @[LiteContentTopic]
+  clusterId uint16, "Cluster id that the node is running in.", default = 0'u16
+  minTestMessageSize string,
+    "Minimum message size (e.g. 1KiB).",
+    name = "min-test-msg-size",
+    alias = "minTestMessageSize",
+    default = DefaultMinTestMessageSizeStr
+  maxTestMessageSize string,
+    "Maximum message size (e.g. 150KiB).",
+    name = "max-test-msg-size",
+    alias = "maxTestMessageSize",
+    default = DefaultMaxTestMessageSizeStr
+  restAddress IpAddress,
+    "REST HTTP server listening address.", default = static parseIpAddress("127.0.0.1")
+  testPeers bool, "Run dial test on gathered PeerExchange peers."
+  reqPxPeers uint16, "Number of peers to request on PeerExchange.", default = 100'u16
+  restPort uint16, "REST HTTP server listening port.", default = 8654'u16
+  fixedServicePeer bool, "Stick to the first service peer in use."
+  restAllowOrigin seq[string], "Allowed CORS origins for REST.", default = @["*"]
+  metricsPort uint16, "Metrics HTTP server listening port.", default = 8003'u16
 
-  logFormat* {.
-    desc:
-      "Specifies what kind of logs should be written to stdout. Supported formats: TEXT, JSON",
-    defaultValue: logging.LogFormat.TEXT,
-    name: "log-format"
-  .}: logging.LogFormat
+proc loadTesterConf*(
+    cmdLine: openArray[string] = commandLineParams(), readEnv = true, version = "n/a"
+): Result[KnobLoad[LiteProtocolTesterConf], string] =
+  LiteProtocolTesterConf.parse(args = cmdLine, readEnv = readEnv, version = version)
 
-  ## Test configuration
-  serviceNode* {.
-    desc: "Peer multiaddr of the service node.", defaultValue: "", name: "service-node"
-  .}: string
+proc loadConf*(
+    T: type LiteProtocolTesterConf,
+    version = "n/a",
+    cmdLine: openArray[string] = commandLineParams(),
+    readEnv = true,
+): Result[T, string] =
+  let loaded = ?loadTesterConf(cmdLine = cmdLine, readEnv = readEnv, version = version)
+  case loaded.kind
+  of KnobLoadKind.klLoaded:
+    ok(loaded.session.state)
+  of KnobLoadKind.klHelp:
+    err("help requested")
+  of KnobLoadKind.klVersion:
+    err("version requested")
 
-  bootstrapNode* {.
-    desc:
-      "Peer multiaddr of the bootstrap node. If `service-node` not set, it is used to retrieve potential service nodes of the network.",
-    defaultValue: "",
-    name: "bootstrap-node"
-  .}: string
+func getPubsubTopic*(conf: LiteProtocolTesterConf): PubsubTopic =
+  $RelayShard(clusterId: conf.clusterId, shardId: conf.shard)
 
-  nat* {.
-    desc:
-      "Specify method to use for determining public address. " &
-      "Must be one of: any, none, upnp, pmp, extip:<IP>.",
-    defaultValue: "any"
-  .}: string
-
-  testFunc* {.
-    desc: "Specifies the lite protocol tester side. Supported values: sender, receiver.",
-    defaultValue: TesterFunctionality.RECEIVER,
-    name: "test-func"
-  .}: TesterFunctionality
-
-  lightpushVersion* {.
-    desc: "Version of the sender to use. Supported values: legacy, v3.",
-    defaultValue: LightpushVersion.LEGACY,
-    name: "lightpush-version"
-  .}: LightpushVersion
-
-  numMessages* {.
-    desc: "Number of messages to send.", defaultValue: 120, name: "num-messages"
-  .}: uint32
-
-  startPublishingAfter* {.
-    desc: "Wait number of seconds before start publishing messages.",
-    defaultValue: 5,
-    name: "start-publishing-after"
-  .}: uint32
-
-  messageInterval* {.
-    desc: "Delay between messages in milliseconds.",
-    defaultValue: 1000,
-    name: "message-interval"
-  .}: uint32
-
-  shard* {.desc: "Shards index to subscribe to. ", defaultValue: 0, name: "shard".}:
-    uint16
-
-  contentTopics* {.
-    desc: "Default content topic to subscribe to. Argument may be repeated.",
-    defaultValue: @[LiteContentTopic],
-    name: "content-topic"
-  .}: seq[ContentTopic]
-
-  clusterId* {.
-    desc:
-      "Cluster id that the node is running in. Node in a different cluster id is disconnected.",
-    defaultValue: 0,
-    name: "cluster-id"
-  .}: uint16
-
-  minTestMessageSize* {.
-    desc:
-      "Minimum message size. Accepted units: KiB, KB, and B. e.g. 1024KiB; 1500 B; etc.",
-    defaultValue: DefaultMinTestMessageSizeStr,
-    name: "min-test-msg-size"
-  .}: string
-
-  maxTestMessageSize* {.
-    desc:
-      "Maximum message size. Accepted units: KiB, KB, and B. e.g. 1024KiB; 1500 B; etc.",
-    defaultValue: DefaultMaxTestMessageSizeStr,
-    name: "max-test-msg-size"
-  .}: string
-  ## Tester REST service configuration
-  restAddress* {.
-    desc: "Listening address of the REST HTTP server.",
-    defaultValue: IpAddress(family: IpAddressFamily.IPv4, address_v4: [127'u8, 0, 0, 1]),
-    name: "rest-address"
-  .}: IpAddress
-
-  testPeers* {.
-    desc: "Run dial test on gathered PeerExchange peers.",
-    defaultValue: false,
-    name: "test-peers"
-  .}: bool
-
-  reqPxPeers* {.
-    desc: "Number of peers to request on PeerExchange.",
-    defaultValue: 100,
-    name: "req-px-peers"
-  .}: uint16
-
-  restPort* {.
-    desc: "Listening port of the REST HTTP server.",
-    defaultValue: 8654,
-    name: "rest-port"
-  .}: uint16
-
-  fixedServicePeer* {.
-    desc:
-      "Prevent changing the service peer in case of failures, the full test will stict to the first service peer in use.",
-    defaultValue: false,
-    name: "fixed-service-peer"
-  .}: bool
-
-  restAllowOrigin* {.
-    desc:
-      "Allow cross-origin requests from the specified origin." &
-      "Argument may be repeated." & "Wildcards: * or ? allowed." &
-      "Ex.: \"localhost:*\" or \"127.0.0.1:8080\"",
-    defaultValue: @["*"],
-    name: "rest-allow-origin"
-  .}: seq[string]
-
-  metricsPort* {.
-    desc: "Listening port of the Metrics HTTP server.",
-    defaultValue: 8003,
-    name: "metrics-port"
-  .}: uint16
-
-{.push warning[ProveInit]: off.}
-
-proc load*(T: type LiteProtocolTesterConf, version = ""): ConfResult[T] =
-  try:
-    let conf = LiteProtocolTesterConf.load(
-      version = version,
-      secondarySources = proc(
-          conf: LiteProtocolTesterConf, sources: auto
-      ) {.gcsafe, raises: [ConfigurationError].} =
-        sources.addConfigFile(Envvar, InputFile("liteprotocoltester")),
-    )
-    ok(conf)
-  except CatchableError:
-    err(getCurrentExceptionMsg())
-
-proc getPubsubTopic*(conf: LiteProtocolTesterConf): PubsubTopic =
-  return $RelayShard(clusterId: conf.clusterId, shardId: conf.shard)
-
-proc getCodec*(conf: LiteProtocolTesterConf): string =
-  return
-    if conf.testFunc == TesterFunctionality.RECEIVER:
-      WakuFilterSubscribeCodec
-    else:
-      if conf.lightpushVersion == LightpushVersion.LEGACY:
-        WakuLegacyLightPushCodec
-      else:
-        WakuLightPushCodec
+func getCodec*(conf: LiteProtocolTesterConf): string =
+  if conf.testFunc == TesterFunctionality.RECEIVER:
+    WakuFilterSubscribeCodec
+  elif conf.lightpushVersion == LightpushVersion.LEGACY:
+    WakuLegacyLightPushCodec
+  else:
+    WakuLightPushCodec
 
 {.pop.}
