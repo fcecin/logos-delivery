@@ -2,7 +2,7 @@
 
 import std/[sequtils, strutils, typedthreads]
 import results, stint, testutils/unittests
-import logos_delivery/waku/factory/preset_registry, tools/confutils/node_app_conf
+import logos_delivery/waku/factory/preset_registry
 import ../testlib/resolved_conf
 
 const
@@ -59,9 +59,7 @@ suite "Preset registry - registered presets":
   test "the node conf of a registered preset reaches only its own nodes":
     ## Given
     require registerPreset("test.local-conf", LocalPreset).isOk()
-    var conf = defaultKernelConf().valueOr:
-      raiseAssert error
-    conf.preset = "test.local-conf"
+    var conf = NodeCliOptions(preset: "test.local-conf")
 
     ## When
     var wakuConf = conf.resolveAll().valueOr:
@@ -166,13 +164,12 @@ suite "Preset registry - registered presets":
       "test.typo",
       """{"clusterId": 1, "maxMessageSize": "1KiB", "shardingConf": [0], "entryNode": []}""",
     )
-    check:
-      res.isErr()
-      "entryNode" in res.error
+    check "entryNode" in res.errorOr("")
 
 proc registerFromThread(name: string) {.thread.} =
   {.cast(gcsafe).}:
-    discard registerPreset(name, LocalPreset)
+    let res = registerPreset(name, LocalPreset)
+    doAssert res.isOk(), res.error
 
 suite "Preset registry - threads":
   test "a preset registered on another thread is visible here":

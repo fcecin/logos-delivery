@@ -1,10 +1,9 @@
 import
-  std/times,
+  std/[net, times],
   stew/byteutils,
   chronicles,
   results,
   chronos,
-  confutils,
   libp2p/crypto/crypto,
   eth/common/keys,
   eth/p2p/discoveryv5/enr

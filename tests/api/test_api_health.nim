@@ -14,7 +14,6 @@ import
   logos_delivery/waku/requests/node_requests,
   logos_delivery/waku/api/events/health_events,
   logos_delivery/waku/common/waku_protocol
-import tools/confutils/node_app_conf
 
 const TestTimeout = chronos.seconds(10)
 const DefaultShard = PubsubTopic("/waku/2/rs/3/0")
@@ -378,7 +377,7 @@ suite "LM API health checking":
 
     lockNewGlobalBrokerContext:
       var edgeConf = defaultTestWakuNodeConf(mode = Edge)
-      edgeConf.maxMessageSize = "150 KiB"
+      edgeConf.networkConf.maxMessageSizeBytes = 150'u64 * 1024
 
       edgeWaku = (await LogosDelivery.new(testNodeConf(edgeConf))).valueOr:
         raiseAssert "Failed to create edge node: " & error

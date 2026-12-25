@@ -46,8 +46,9 @@ for image in "$NODE" "$LIB"; do
   fi
 done
 
-# 3. The node PE starts on Windows: `--version` is confutils' early exit, so
-# this is the load test -- imports resolve, static rln/C init, Nim main runs.
+# 3. The node PE starts on Windows: `--version` is an early exit in the CLI
+# frontend, so this is the load test -- imports resolve, static rln/C init,
+# Nim main runs.
 run "$NODE" --version | tee version.txt
 grep -qi 'git commit hash' version.txt
 

@@ -1,6 +1,6 @@
-# Configure a nwaku node
+# Configure a Logos Delivery node
 
-Nwaku can be configured to serve the adaptive needs of different operators.
+`logosdeliverynode` can be configured to serve the adaptive needs of different operators.
 
 > :bulb: **Tip:** The recommended configuration method is through environment variables.
 
@@ -19,7 +19,7 @@ Note the precedence order, each configuration mechanism overrides the configurat
 
 The main mechanism to configure the node is via command line options. Any configuration option provided via the command line will override any other configuration mechanism.
 
-> :warning: nwaku is under heavy development. It is likely that configuration will change from one version to another.
+> :warning: `logosdeliverynode` is under heavy development. It is likely that configuration will change from one version to another.
 >
 > If after an upgrade, the node refuses to start, check if any of the command line configuration options provided to the node have been changed or removed.
 > 
@@ -31,6 +31,8 @@ The configuration options should be provided after the binary name as follows:
 logosdeliverynode --tcp-port=65000
 ```
 
+Boolean flags take `true` when passed bare (e.g. `--rest`), and are disabled with `--<flag>=false` (e.g. `--relay=false`).
+
 In the case of using docker to run you node you should provide the commandline options after the image name as follows:
 
 ```shell
@@ -41,16 +43,18 @@ Run `logosdeliverynode --help` to get a comprehensive list of configuration opti
 
 ```shell
 $ logosdeliverynode --help
-Usage: 
+Usage: logosdeliverynode [OPTIONS]
 
-logosdeliverynode [OPTIONS]...
+Precedence: CLI flags > LOGOS_DELIVERY_NODE_* env vars > LOGOSDELIVERYNODE_* env vars > --config-file TOML > preset > defaults.
+Flags:
+  -h, --help                        Show this help message and exit.
+  -v, --version                     Show version information and exit.
 
-The following options are available:
+Boolean flags take true when bare; pass --<flag>=false to disable.
 
- --config-file             Loads configuration from a TOML file (cmd-line parameters take precedence).
- --log-level               Sets the log level. [=LogLevel.INFO].
- --version                 prints the version [=false].
-
+Options:
+  --config-file                     Load config from TOML (CLI > env > TOML > preset > defaults).
+  --log-level                       Sets the log level: TRACE, DEBUG, INFO, NOTICE, WARN, ERROR or FATAL. [default: INFO]
 <...>
 ```
 
@@ -76,8 +80,7 @@ In the case of using docker to run you node you should start the node using the 
 docker run -e "LOGOS_DELIVERY_NODE_TCP_PORT=65000" wakuorg/nwaku
 ```
 
-This is the second configuration method in order of precedence. Any command line configuration option will override the configuration
-provided via environment variables.
+This is the second configuration method in order of precedence. Any command line configuration option will override the configuration provided via environment variables (`LOGOS_DELIVERY_NODE_*` takes precedence over the legacy `LOGOSDELIVERYNODE_*` fallback prefix). Repeatable options accept either a JSON array (for example `'["a", "b"]'`) or whitespace-separated values. Integer variables use decimal digits. Unrecognized `LOGOS_DELIVERY_NODE_*` and `LOGOSDELIVERYNODE_*` variables log a warning on startup (Kubernetes service discovery variables such as `*_SERVICE_HOST`, `*_SERVICE_PORT*`, and `*_PORT_<port>_(TCP|UDP|SCTP)*` are ignored silently).
 
 ### Configuration file
 
@@ -109,16 +112,13 @@ The default configuration value is listed in the `logosdeliverynode --help` outp
 
 ```shell
 $ logosdeliverynode --help
-Usage: 
+Usage: logosdeliverynode [OPTIONS]
 
-logosdeliverynode [OPTIONS]...
-
-The following options are available:
-
- --config-file             Loads configuration from a TOML file (cmd-line parameters take precedence).
- --log-level               Sets the log level. [=LogLevel.INFO].
- --version                 prints the version [=false].--tcp-port                TCP listening port. [=60000].
- --websocket-port          WebSocket listening port. [=8000].
+Options:
+  --config-file                     Load config from TOML (CLI > env > TOML > preset > defaults).
+  --log-level                       Sets the log level: TRACE, DEBUG, INFO, NOTICE, WARN, ERROR or FATAL. [default: INFO]
+  --tcp-port                        TCP listening port (0 auto-assigns). [default: 60000]
+  --websocket-port                  WebSocket listening port. (requires --websocket-support) [default: 8000]
 <...>
 ```
 
@@ -129,20 +129,20 @@ Many flags only configure a feature that another flag enables. If such a flag is
 | Enabling flag | Dependent flags |
 | --- | --- |
 | `--store` | `--store-message-retention-policy`, `--store-message-db-url`, `--store-message-db-vacuum`, `--store-max-num-db-connections`, `--store-sync` |
-| `--store-sync` | `--store-sync-interval`, `--store-sync-range`, `--store-sync-relay-jitter` |
+| `--store-sync` | `--store-sync-interval`, `--store-sync-range` (plus hidden `--store-sync-relay-jitter`) |
 | `--rest` | `--rest-address`, `--rest-port`, `--rest-relay-cache-capacity`, `--rest-messaging-cache-capacity`, `--rest-admin`, `--rest-allow-origin` |
 | `--metrics-server` | `--metrics-server-address`, `--metrics-server-port` |
 | `--discv5-discovery` | `--discv5-udp-port`, `--discv5-enr-auto-update` |
-| `--websocket-support` | `--websocket-port`, `--websocket-secure-support` |
+| `--websocket-support` | `--websocket-port` (`--websocket-secure-support` implies `--websocket-support`) |
 | `--websocket-secure-support` | `--websocket-secure-key-path`, `--websocket-secure-cert-path` |
 | `--quic-support` | `--quic-port` |
 | `--mix` | `--mixkey`, `--mixnode`, `--mix-allow-all-addresses`, `--mix-key-rotation` |
-| `--enable-kad-discovery` | `--kad-bootstrap-node`, `--kad-random-lookup-interval`, `--kad-service-lookup-interval` |
+| `--enable-kad-discovery` | `--kad-bootstrap-node` (enables Kademlia without a preset), `--kad-random-lookup-interval`, `--kad-service-lookup-interval` |
 | `--rln-relay` | `--rln-relay-cred-path`, `--rln-relay-cred-password`, `--rln-relay-eth-client-address`, `--rln-relay-eth-contract-address`, `--rln-relay-chain-id`, `--rln-relay-user-message-limit`, `--rln-relay-epoch-sec`, `--rln-relay-membership-index` |
 
 ## Configuration use cases
 
-This is an index of tutorials explaining how to configure your nwaku node for different use cases.
+This is an index of tutorials explaining how to configure your `logosdeliverynode` node for different use cases.
 
 1. [Connect to other peers](./connect.md)
 2. [Configure a domain name](./configure-domain.md)

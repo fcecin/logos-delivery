@@ -8,10 +8,10 @@ version = "0.42.0"
 author = "Status Research & Development GmbH"
 description = "Logos-delivery, Private P2P Messaging for Resource-Restricted Devices"
 license = "MIT or Apache License 2.0"
-skipDirs = @["tests", "examples", "apps", "simulations", "metrics"]
+skipDirs = @["tests", "examples", "tools", "apps", "simulations", "metrics"]
 
 # Nimble installs only the namesake directory; dependents need these too.
-installDirs = @["library", "migrations", "rest", "tools"]
+installDirs = @["library", "migrations", "rest"]
 
 const RequiredNimblePin = "0.26.0"
   ## The Nimble release the build installs.
@@ -28,11 +28,10 @@ requires "nim >= 2.2.12",
   "taskpools",
   # Logging & Configuration
   "chronicles",
-  "confutils",
+  "https://github.com/fcecin/nim-knobs#a7b8a1433cb258a96ea1058be9b624f7a4b6be22",
   # Serialization
   "serialization",
   "json_serialization",
-  "toml_serialization",
   "protobuf_serialization",
   "faststreams",
   # Networking & P2P

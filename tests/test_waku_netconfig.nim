@@ -1,8 +1,8 @@
 import results
 {.used.}
 
-import std/strutils
-import chronos, toml_serialization/std/net, libp2p/multiaddress, testutils/unittests
+import std/[net, strutils]
+import chronos, libp2p/multiaddress, testutils/unittests
 
 import ./testlib/wakunode, logos_delivery/waku/waku_enr/capabilities
 import logos_delivery/conf/kernel_conf

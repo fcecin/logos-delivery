@@ -11,8 +11,6 @@ import
   libp2p/[crypto/crypto, multiaddress, protocols/connectivity/relay/relay],
   eth/p2p/discoveryv5/enr
 
-import tools/confutils/node_app_conf
-
 import
   tests/testlib/[wakunode, wakucore, testasync, futures],
   tests/waku_archive/archive_utils,
@@ -133,7 +131,7 @@ suite "Node Factory":
 
   asynctest "The command line default rate limits reach the mounted protocols":
     # Given the configuration of a binary started without --rate-limit
-    let conf = defaultKernelConf().get().resolveAll().valueOr:
+    let conf = NodeCliOptions().resolveAll().valueOr:
         raiseAssert error
 
     # When the node is set up
@@ -153,7 +151,7 @@ suite "Node Factory":
 
   asynctest "A command line lightpush rate limit keeps the filter and peer exchange defaults":
     # Given the configuration of a binary started with --rate-limit=lightpush:100/1s
-    var cliConf = defaultKernelConf().get()
+    var cliConf = NodeCliOptions()
     cliConf.rateLimits = @["lightpush:100/1s"]
     let conf = cliConf.resolveAll().valueOr:
       raiseAssert error
@@ -175,7 +173,7 @@ suite "Node Factory":
 
   asynctest "A command line rate limit without a protocol applies to every protocol":
     # Given the configuration of a binary started with --rate-limit=100/1s
-    var cliConf = defaultKernelConf().get()
+    var cliConf = NodeCliOptions()
     cliConf.rateLimits = @["100/1s"]
     let conf = cliConf.resolveAll().valueOr:
       raiseAssert error
@@ -197,7 +195,7 @@ suite "Node Factory":
 
   asynctest "A command line store rate limit keeps the service defaults":
     # Given the configuration of a binary started with --rate-limit=store:10/1s
-    var cliConf = defaultKernelConf().get()
+    var cliConf = NodeCliOptions()
     cliConf.rateLimits = @["store:10/1s"]
     let conf = cliConf.resolveAll().valueOr:
       raiseAssert error
@@ -219,7 +217,7 @@ suite "Node Factory":
 
   asynctest "The command line default rate limits let the filter service accept 31 subscribes in a row":
     # Given a node set up from the configuration of a binary started without --rate-limit
-    var cliConf = defaultKernelConf().get()
+    var cliConf = NodeCliOptions()
     cliConf.tcpPort = Port(0)
     let conf = cliConf.resolveAll().valueOr:
       raiseAssert error
@@ -251,7 +249,7 @@ suite "Node Factory":
 
   asynctest "A command line lightpush rate limit keeps the filter service accepting 31 subscribes in a row":
     # Given a node set up from the configuration of a binary started with --rate-limit=lightpush:100/1s
-    var cliConf = defaultKernelConf().get()
+    var cliConf = NodeCliOptions()
     cliConf.tcpPort = Port(0)
     cliConf.rateLimits = @["lightpush:100/1s"]
     let conf = cliConf.resolveAll().valueOr:
@@ -285,9 +283,9 @@ suite "Node Factory":
   asynctest "The relay-service-ratio command line option sets the relay and service peer limits of the peer manager":
     # Given the configuration of a binary started with
     # --max-connections=100 --relay-service-ratio=75:25
-    var cliConf = defaultKernelConf().get()
-    cliConf.maxConnections = 100
-    cliConf.relayServiceRatio = "75:25"
+    var cliConf = NodeCliOptions()
+    cliConf.peerManager.maxConnections = 100
+    cliConf.peerManager.relayServiceRatio = "75:25"
     let conf = cliConf.resolveAll().valueOr:
       raiseAssert error
 
@@ -303,9 +301,9 @@ suite "Node Factory":
   asynctest "A relay-service-ratio that leaves fewer than 8 relay peers makes the node setup return an error":
     # Given the configuration of a binary started with
     # --max-connections=50 --relay-service-ratio=10:90, which leaves 5 relay peers
-    var cliConf = defaultKernelConf().get()
-    cliConf.maxConnections = 50
-    cliConf.relayServiceRatio = "10:90"
+    var cliConf = NodeCliOptions()
+    cliConf.peerManager.maxConnections = 50
+    cliConf.peerManager.relayServiceRatio = "10:90"
     let conf = cliConf.resolveAll().valueOr:
       raiseAssert error
 
@@ -322,8 +320,8 @@ suite "Node Factory":
     let
       storePeerId = PeerId.init(generateSecp256k1Key()).tryGet()
       storeAddress = "/ip4/127.0.0.1/tcp/60000"
-    var cliConf = defaultKernelConf().get()
-    cliConf.storenode = storeAddress & "/p2p/" & $storePeerId
+    var cliConf = NodeCliOptions()
+    cliConf.storeNode = storeAddress & "/p2p/" & $storePeerId
     let conf = cliConf.resolveAll().valueOr:
       raiseAssert error
 
@@ -341,12 +339,12 @@ suite "Node Factory":
     let
       storePeerId = PeerId.init(generateSecp256k1Key()).tryGet()
       storeAddress = "/ip4/127.0.0.1/tcp/60000"
-    var cliConf = defaultKernelConf().get()
-    cliConf.store = Opt.some(true)
-    cliConf.storeMessageDbUrl = "sqlite://store.sqlite3"
-    cliConf.storeSync = true
-    cliConf.shards = @[0'u16]
-    cliConf.storenode = storeAddress & "/p2p/" & $storePeerId
+    var cliConf = NodeCliOptions()
+    cliConf.store = true
+    cliConf.archive.messageDbUrl = "sqlite://store.sqlite3"
+    cliConf.storeSyncEnabled = true
+    cliConf.subscriptions.shards = @[0'u16]
+    cliConf.storeNode = storeAddress & "/p2p/" & $storePeerId
     let conf = cliConf.resolveAll().valueOr:
       raiseAssert error
 
@@ -364,8 +362,8 @@ suite "Node Factory":
     let
       filterPeerId = PeerId.init(generateSecp256k1Key()).tryGet()
       filterAddress = "/ip4/127.0.0.1/tcp/60000"
-    var cliConf = defaultKernelConf().get()
-    cliConf.filternode = filterAddress & "/p2p/" & $filterPeerId
+    var cliConf = NodeCliOptions()
+    cliConf.filterNode = filterAddress & "/p2p/" & $filterPeerId
     let conf = cliConf.resolveAll().valueOr:
       raiseAssert error
 
@@ -383,8 +381,8 @@ suite "Node Factory":
     let
       lightPushPeerId = PeerId.init(generateSecp256k1Key()).tryGet()
       lightPushAddress = "/ip4/127.0.0.1/tcp/60000"
-    var cliConf = defaultKernelConf().get()
-    cliConf.lightpushnode = lightPushAddress & "/p2p/" & $lightPushPeerId
+    var cliConf = NodeCliOptions()
+    cliConf.lightpushNode = lightPushAddress & "/p2p/" & $lightPushPeerId
     let conf = cliConf.resolveAll().valueOr:
       raiseAssert error
 
@@ -414,7 +412,7 @@ suite "Node Factory":
     responder.wakuPeerExchange.addToCache(@[discoveredNode.enr])
 
     # And the configuration of a binary started with --peer-exchange-node naming the responder
-    var cliConf = defaultKernelConf().get()
+    var cliConf = NodeCliOptions()
     cliConf.tcpPort = Port(0)
     cliConf.peerExchangeNode =
       "/ip4/127.0.0.1/tcp/" & $responder.boundTcpPort() & "/p2p/" &
@@ -454,9 +452,9 @@ suite "Node Factory":
       discard logosdelivery_rln_set_plugin(nil, nil)
 
     # And a configuration with --entry-node naming the static peer
-    var cliConf = defaultKernelConf().get()
+    var cliConf = NodeCliOptions()
     cliConf.tcpPort = Port(0)
-    cliConf.entryNodes = @[
+    cliConf.userEntryNodes = @[
       "/ip4/127.0.0.1/tcp/" & $staticPeer.boundTcpPort() & "/p2p/" &
         $staticPeer.peerInfo.peerId
     ]

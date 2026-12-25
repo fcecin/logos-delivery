@@ -1,5 +1,5 @@
-import
-  results, std/[strutils, tables], confutils, chronos, chronicles/topics_registry, os
+import results, std/[strutils, tables], chronos, chronicles/topics_registry, os
+import ./wakucanary_config
 import
   libp2p/protocols/ping,
   libp2p/protocols/protocol,
@@ -34,85 +34,6 @@ const ProtocolsTable = {
 
 const WebSocketPortOffset = 1000
 const CertsDirectory = "./certs"
-
-# cli flags
-type WakuCanaryConf* = object
-  address* {.
-    desc: "Multiaddress of the peer node to attempt to dial",
-    defaultValue: "",
-    name: "address",
-    abbr: "a"
-  .}: string
-
-  timeout* {.
-    desc: "Timeout to consider that the connection failed",
-    defaultValue: chronos.seconds(20),
-    name: "timeout",
-    abbr: "t"
-  .}: chronos.Duration
-
-  protocols* {.
-    desc:
-      "Protocol required to be supported: store,relay,lightpush,filter,peer-exchange,store-sync,mix,... (can be used multiple times)",
-    name: "protocol",
-    abbr: "p"
-  .}: seq[string]
-
-  logLevel* {.
-    desc: "Sets the log level",
-    defaultValue: LogLevel.INFO,
-    name: "log-level",
-    abbr: "l"
-  .}: LogLevel
-
-  nodePort* {.
-    desc: "Listening port for waku node",
-    defaultValue: 60000,
-    name: "node-port",
-    abbr: "np"
-  .}: uint16
-
-  ## websocket secure config
-  websocketSecureKeyPath* {.
-    desc: "Secure websocket key path:   '/path/to/key.txt' ",
-    defaultValue: "",
-    name: "websocket-secure-key-path"
-  .}: string
-
-  websocketSecureCertPath* {.
-    desc: "Secure websocket Certificate path:   '/path/to/cert.txt' ",
-    defaultValue: "",
-    name: "websocket-secure-cert-path"
-  .}: string
-
-  ping* {.
-    desc: "Ping the peer node to measure latency", defaultValue: true, name: "ping"
-  .}: bool
-
-  shards* {.
-    desc:
-      "Shards index to subscribe to [0..NUM_SHARDS_IN_NETWORK-1]. Argument may be repeated.",
-    defaultValue: @[],
-    name: "shard",
-    abbr: "s"
-  .}: seq[uint16]
-
-  clusterId* {.
-    desc:
-      "Cluster id that the node is running in. Node in a different cluster id is disconnected.",
-    defaultValue: 1,
-    name: "cluster-id",
-    abbr: "c"
-  .}: uint16
-
-proc parseCmdArg*(T: type chronos.Duration, p: string): T =
-  try:
-    result = chronos.seconds(parseInt(p))
-  except CatchableError:
-    raise newException(ValueError, "Invalid timeout value")
-
-proc completeCmdArg*(T: type chronos.Duration, val: string): seq[string] =
-  return @[]
 
 proc areProtocolsSupported(
     toValidateProtocols: seq[string], nodeProtocols: seq[string]

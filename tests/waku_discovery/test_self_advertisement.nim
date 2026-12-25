@@ -15,14 +15,11 @@ import
   logos_delivery/waku/discovery/peer_discovery_conversion,
   logos_delivery/waku/node/peer_manager,
   logos_delivery/waku/waku_core
-import tools/confutils/node_app_conf
 import ../testlib/[fake_discovery, wakucore]
 import ../testlib/resolved_conf
 
 proc confWith(flags: CapabilitiesBitfield): KernelConf =
-  var conf = defaultKernelConf().valueOr:
-    raiseAssert error
-  conf.clusterId = Opt.some(16'u16)
+  let conf = KernelConf(networkConf: NetworkConf(clusterId: 16'u16))
   let wakuConf = conf.resolveAll().valueOr:
     raiseAssert error
   wakuConf.withCapabilities(flags)

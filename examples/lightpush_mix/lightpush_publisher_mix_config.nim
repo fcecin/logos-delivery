@@ -1,67 +1,21 @@
-import
-  confutils/defs,
-  libp2p/crypto/curve25519,
-  libp2p/multiaddress,
-  libp2p/multicodec,
-  nimcrypto/utils as ncrutils
+{.push raises: [].}
 
-import logos_delivery/waku/waku_mix
+import knobs, logos_delivery/conf/value_parsers
 
-type LightPushMixConf* = object
-  destPeerAddr* {.desc: "Destination peer address with peerId.", name: "dp-addr".}:
-    string
+knobs LightPushMixConf:
+  prog "lightpush_publisher_mix"
+  destPeerAddr string,
+    "Destination peer address with peerId.", name = "dp-addr", required
+  pxAddr string, "Peer exchange address with peerId.", name = "px-addr", required
+  port int, "Port to listen on.", default = 50000
+  numMsgs int, "Number of messages to send.", default = 1
+  msgIntervalMilliseconds int,
+    "Interval between messages in ms.", name = "msg-interval", default = 1000
+  minMixPoolSize int, "Mix nodes required before publishing.", default = 3
+  mixDisabled bool, "Do not use mix for publishing.", name = "without-mix"
+  mixnodes seq[MixNodePubInfo],
+    "Mix node to seed pool (multiaddr:mixPubKey).", name = "mixnode"
+  mixAllowAllAddresses bool,
+    "Allow mix hops at private, loopback, or circuit addresses."
 
-  pxAddr* {.desc: "Peer exchange address with peerId.", name: "px-addr".}: string
-
-  port* {.desc: "Port to listen on.", defaultValue: 50000, name: "port".}: int
-
-  numMsgs* {.desc: "Number of messages to send.", defaultValue: 1, name: "num-msgs".}:
-    int
-
-  msgIntervalMilliseconds* {.
-    desc: "Interval between messages in milliseconds.",
-    defaultValue: 1000,
-    name: "msg-interval"
-  .}: int
-
-  minMixPoolSize* {.
-    desc: "Number of mix nodes to be discovered before sending lightpush messages.",
-    defaultValue: 3,
-    name: "min-mix-pool-size"
-  .}: int
-
-  mixDisabled* {.
-    desc: "Do not use mix for publishing.", defaultValue: false, name: "without-mix"
-  .}: bool
-
-  mixnodes* {.
-    desc:
-      "Multiaddress and mix-key of mix node to be statically specified in format multiaddr:mixPubKey. Argument may be repeated.",
-    name: "mixnode"
-  .}: seq[MixNodePubInfo]
-
-  mixAllowAllAddresses* {.
-    desc:
-      "By default, mix uses a mix node only at a public address. " &
-      MixAllowAllAddressesHint &
-      ". Set it on a node of a local simulation, a test or a private network.",
-    defaultValue: false,
-    name: "mix-allow-all-addresses"
-  .}: bool
-
-proc parseCmdArg*(T: typedesc[MixNodePubInfo], p: string): T =
-  let elements = p.split(":")
-  if elements.len != 2:
-    raise newException(
-      ValueError, "Invalid format for mix node expected multiaddr:mixPublicKey"
-    )
-
-  let multiaddr = MultiAddress.init(elements[0]).valueOr:
-    raise newException(ValueError, "Invalid multiaddress format")
-  if not multiaddr.contains(multiCodec("ip4")).get():
-    raise newException(
-      ValueError, "Invalid format for ip address, expected a ipv4 multiaddress"
-    )
-  return MixNodePubInfo(
-    multiaddr: elements[0], pubKey: intoCurve25519Key(ncrutils.fromHex(elements[1]))
-  )
+{.pop.}

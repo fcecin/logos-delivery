@@ -1,19 +1,17 @@
 {.used.}
 
-## `KernelConf` as the kernel validates it, and the values it derives: from the CLI and
-## library flags (`NodeCliConf`), where a network preset is expanded, or from a `KernelConf`.
+## Validates `KernelConf` and derived values from `NodeCliOptions` and `KernelConf`.
 
 import
+  std/[random, sequtils, strutils],
+  chronos/timer,
   libp2p/crypto/[crypto, secp],
   libp2p/crypto/curve25519,
   libp2p/multiaddress,
   nimcrypto/utils,
-  chronos/timer,
-  std/[net, random, sequtils, strutils],
   results,
   testutils/unittests
 import
-  tools/confutils/node_app_conf,
   logos_delivery/waku/factory/[networks_config, preset_registry],
   logos_delivery/waku/waku_mix,
   logos_delivery/waku/waku_enr/capabilities,
@@ -21,20 +19,27 @@ import
   logos_delivery/waku/common/utils/parse_size_units,
   logos_delivery/waku/waku_core/message/default_values,
   logos_delivery/conf/kernel_conf,
-  logos_delivery/conf/network/network_conf,
-  tools/confutils/kernel_conf_from_cli
+  logos_delivery/conf/network/network_conf
 import ../testlib/resolved_conf
 
-const EthClientUrl = EthRpcUrl("https://my_eth_rpc_url/")
+const
+  EthClientUrl = "https://my_eth_rpc_url/"
+  EthClientRpcUrl = EthRpcUrl(EthClientUrl)
 
-proc cliConf(preset = ""): NodeCliConf =
-  ## The flags' defaults, with no protocol flag set, as a library caller gets.
-  var n = defaultKernelConf(ModeProtocolFlags()).expect("the default flags")
+func cliConf(preset = ""): NodeCliOptions =
+  ## Node CLI defaults on `preset`.
+  var n = NodeCliOptions()
   n.preset = preset
   return n
 
-proc build(n: NodeCliConf): KernelConf =
+proc build(n: NodeCliOptions): KernelConf =
   return n.resolveAll().valueOr:
+    raiseAssert "Conf build failed: " & error
+
+proc buildCli(args: openArray[string]): KernelConf =
+  let loaded = loadNodeConf(args, readEnv = false, logWarnings = false).valueOr:
+    raiseAssert "Conf build failed: " & error
+  return loaded.conf.kernelConf.resolveAll().valueOr:
     raiseAssert "Conf build failed: " & error
 
 proc build(k: KernelConf): KernelConf =
@@ -43,12 +48,12 @@ proc build(k: KernelConf): KernelConf =
 
 suite "Waku Conf - build with cluster conf":
   test "ext-multiaddr-only fails conf build without ext-multiaddrs":
-    var k = KernelConf.init(cliConf()).get()
+    var k = cliConf().resolveNodeCliOptions().get().conf
     k.nodeConf.transport.extMultiAddrsOnly = true
     check k.resolveAll().isErr()
 
   test "ext-multiaddr-only fails conf build on a zero port":
-    var k = KernelConf.init(cliConf()).get()
+    var k = cliConf().resolveNodeCliOptions().get().conf
     k.nodeConf.transport.extMultiAddrsOnly = true
     k.nodeConf.transport.extMultiAddrs = @["/ip4/203.0.113.9/tcp/0"]
     check k.resolveAll().isErr()
@@ -62,9 +67,9 @@ suite "Waku Conf - build with cluster conf":
     let userMessageLimit = rand(1 .. 1000).uint64
 
     ## Given
-    n.ethClientUrls = @[EthClientUrl]
-    n.relay = Opt.some(true)
-    n.rlnRelayUserMessageLimit = Opt.some(userMessageLimit)
+    n.rln.ethClientUrls = @[EthClientRpcUrl]
+    n.relay = true
+    n.rln.userMessageLimit = Opt.some(userMessageLimit)
 
     ## When
     let conf = build(n)
@@ -98,8 +103,8 @@ suite "Waku Conf - build with cluster conf":
     let expectedShards = toSeq[0.uint16 .. 7.uint16]
 
     ## Given
-    n.ethClientUrls = @[EthClientUrl]
-    n.relay = Opt.some(false)
+    n.rln.ethClientUrls = @[EthClientRpcUrl]
+    n.relay = false
 
     ## When
     let conf = build(n)
@@ -119,18 +124,18 @@ suite "Waku Conf - build with cluster conf":
   test "Cluster Conf is passed, but rln relay is disabled":
     ## Setup
     let networkPresetConf = NetworkPresetConf.TheWakuNetworkConf()
-    var n = cliConf("twn")
     let # Mount all shards in network
       expectedShards = toSeq[0.uint16 .. 7.uint16]
 
-    ## Given
-    n.ethClientUrls = @[EthClientUrl]
-    n.rlnRelay = Opt.some(false)
-    # Relay is on by default, and twn does not relay without RLN.
-    n.relay = Opt.some(false)
-
-    ## When
-    let conf = build(n)
+    ## When: relay is on by default, and twn does not relay without RLN.
+    let conf = buildCli(
+      @[
+        "--preset=twn",
+        "--rln-relay-eth-client-address=" & EthClientUrl,
+        "--rln-relay=false",
+        "--relay=false",
+      ]
+    )
 
     ## Then
     check conf.networkConf.clusterId == networkPresetConf.clusterId
@@ -150,8 +155,8 @@ suite "Waku Conf - build with cluster conf":
     let shards = @[2.uint16, 3.uint16]
 
     ## Given
-    n.ethClientUrls = @[EthClientUrl]
-    n.shards = shards
+    n.rln.ethClientUrls = @[EthClientRpcUrl]
+    n.subscriptions.shards = shards
 
     ## When
     let conf = build(n)
@@ -169,9 +174,9 @@ suite "Waku Conf - build with cluster conf":
   test "Content topics add their autoshards to the subscribed shards":
     ## Given shards 1 and 3, and content topics mapping to shards 3 and 4
     var n = cliConf("twn")
-    n.ethClientUrls = @[EthClientUrl]
-    n.shards = @[1.uint16, 3.uint16]
-    n.contentTopics = @["/toychat/2/huilong/proto", "/app/1/chat/proto"]
+    n.rln.ethClientUrls = @[EthClientRpcUrl]
+    n.subscriptions.shards = @[1.uint16, 3.uint16]
+    n.subscriptions.contentTopics = @["/toychat/2/huilong/proto", "/app/1/chat/proto"]
 
     ## When
     let conf = build(n)
@@ -182,34 +187,36 @@ suite "Waku Conf - build with cluster conf":
   test "Content topics do not add shards under static sharding":
     var n = cliConf()
     n.clusterId = Opt.some(99'u16)
-    n.shards = @[1.uint16]
-    n.contentTopics = @["/toychat/2/huilong/proto"]
+    n.subscriptions.shards = @[1.uint16]
+    n.subscriptions.contentTopics = @["/toychat/2/huilong/proto"]
 
     check build(n).subscribeShards().get() == @[1.uint16]
 
   test "Cluster Conf is passed and invalid shards are specified":
     var n = cliConf("twn")
-    n.ethClientUrls = @[EthClientUrl]
-    n.shards = @[2.uint16, 10.uint16]
+    n.rln.ethClientUrls = @[EthClientRpcUrl]
+    n.subscriptions.shards = @[2.uint16, 10.uint16]
 
     assert n.resolveAll().isErr(), "Invalid shard was accepted"
 
   test "Cluster Conf mandating RLN fails conf build if user disables rln relay":
     let networkPresetConf = NetworkPresetConf.TheWakuNetworkConf()
-    var n = cliConf("twn")
-    n.relay = Opt.some(true)
-    n.rlnRelay = Opt.some(false)
 
     assert networkPresetConf.rlnRelay, "precondition: preset must mandate RLN"
-    assert n.resolveAll().isErr(), "relay with rln relay disabled was accepted"
+    assert loadNodeConf(
+      @["--preset=twn", "--relay=true", "--rln-relay=false"],
+      readEnv = false,
+      logWarnings = false,
+    )
+      .isErr(), "relay with rln relay disabled was accepted"
 
   test "Cluster Conf mandating RLN fails conf build if user overrides the rln contract":
     let networkPresetConf = NetworkPresetConf.TheWakuNetworkConf()
     var n = cliConf("twn")
     # otherwise-valid RLN, so only the security gate can fail the build
-    n.ethClientUrls = @[EthClientUrl]
-    n.relay = Opt.some(true)
-    n.rlnRelayEthContractAddress = networkPresetConf.rlnRelayEthContractAddress & "0"
+    n.rln.ethClientUrls = @[EthClientRpcUrl]
+    n.relay = true
+    n.rlnEthContractAddress = networkPresetConf.rlnRelayEthContractAddress & "0"
 
     assert networkPresetConf.rlnRelay, "precondition: preset must mandate RLN"
     assert n.resolveAll().isErr(), "relay with an overridden rln contract was accepted"
@@ -217,9 +224,9 @@ suite "Waku Conf - build with cluster conf":
   test "Cluster Conf mandating RLN fails conf build if user overrides the rln chain id":
     let networkPresetConf = NetworkPresetConf.TheWakuNetworkConf()
     var n = cliConf("twn")
-    n.ethClientUrls = @[EthClientUrl]
-    n.relay = Opt.some(true)
-    n.rlnRelayChainId = 1 # chain id 1 differs from the preset's
+    n.rln.ethClientUrls = @[EthClientRpcUrl]
+    n.relay = true
+    n.rlnChainId = 1 # chain id 1 differs from the preset's
 
     assert networkPresetConf.rlnRelay, "precondition: preset must mandate RLN"
     assert n.resolveAll().isErr(), "relay with an overridden rln chain id was accepted"
@@ -227,8 +234,8 @@ suite "Waku Conf - build with cluster conf":
   test "Cluster Conf mandating RLN fails conf build if user overrides the rln epoch size":
     let networkPresetConf = NetworkPresetConf.TheWakuNetworkConf()
     var n = cliConf("twn")
-    n.ethClientUrls = @[EthClientUrl]
-    n.relay = Opt.some(true)
+    n.rln.ethClientUrls = @[EthClientRpcUrl]
+    n.relay = true
     n.rlnEpochSizeSec = Opt.some(networkPresetConf.rlnEpochSizeSec + 1'u64)
 
     assert networkPresetConf.rlnRelay, "precondition: preset must mandate RLN"
@@ -385,19 +392,16 @@ suite "Waku Conf - mix nodes from a network preset":
         preset.mixnodes.len == 0
 
   test "without key rotation a preset's mix nodes reach the built conf":
-    var n = cliConf("logos.dev")
-    n.mix = Opt.some(true)
     # logos.dev rotates the mix key unless the node says otherwise.
-    n.mixKeyRotation = Opt.some(false)
-
-    let conf = build(n)
+    let conf =
+      buildCli(@["--preset=logos.dev", "--mix=true", "--mix-key-rotation=false"])
 
     check conf.protocolsConf.mix.enabled
     check conf.mixNodes().len == NetworkPresetConf.LogosDevConf().mixnodes.len
 
   test "with mix key rotation a preset's mix nodes stay out of the built conf":
     var n = cliConf("logos.dev")
-    n.mix = Opt.some(true)
+    n.mix = true
     # logos.dev turns rotation on by itself.
 
     let conf = build(n)
@@ -406,29 +410,25 @@ suite "Waku Conf - mix nodes from a network preset":
     check conf.mixNodes().len == 0
 
   test "mix nodes given by the user are kept alongside the preset's":
-    let extra = MixNodePubInfo(
-      multiAddr:
-        "/ip4/203.0.113.9/tcp/30303/p2p/" &
-        "16Uiu2HAmTUbnxLGT9JvV6mu9oPyDjqHK4Phs1VDJNUgESgNSkuby",
-      pubKey: intoCurve25519Key(
-        utils.fromHex(
-          "c288a425a6209c74ec07e2e8b6816e9b6995d1cd59b1ab482317c3dfb3ba200f"
-        )
-      ),
+    const extraMixNode =
+      "/ip4/203.0.113.9/tcp/30303/p2p/" &
+      "16Uiu2HAmTUbnxLGT9JvV6mu9oPyDjqHK4Phs1VDJNUgESgNSkuby:" &
+      "c288a425a6209c74ec07e2e8b6816e9b6995d1cd59b1ab482317c3dfb3ba200f"
+    let conf = buildCli(
+      @[
+        "--preset=logos.dev",
+        "--mix=true",
+        "--mix-key-rotation=false",
+        "--mixnode=" & extraMixNode,
+      ]
     )
-    var n = cliConf("logos.dev")
-    n.mix = Opt.some(true)
-    n.mixKeyRotation = Opt.some(false)
-    n.mixnodes = @[extra]
-
-    let conf = build(n)
 
     check conf.mixNodes().len == NetworkPresetConf.LogosDevConf().mixnodes.len + 1
 
   test "with mix key rotation the user's mix nodes are ignored too":
     var n = cliConf("logos.dev")
-    n.mix = Opt.some(true)
-    n.mixnodes = @[
+    n.mix = true
+    n.userMixNodes = @[
       MixNodePubInfo(
         multiAddr:
           "/ip4/203.0.113.9/tcp/30303/p2p/" &
@@ -533,8 +533,8 @@ suite "Waku Conf - the Mix capability follows the mount":
 
   test "a node that mounts mix without a preset advertises Mix":
     var n = cliConf("")
-    n.relay = Opt.some(true)
-    n.mix = Opt.some(true)
+    n.relay = true
+    n.mix = true
 
     let conf = build(n)
 
@@ -543,10 +543,7 @@ suite "Waku Conf - the Mix capability follows the mount":
       conf.wakuFlags().supportsCapability(Capabilities.Mix)
 
   test "the user turning mix off on a preset that enables it keeps the bit off":
-    var n = cliConf("logos.dev")
-    n.mix = Opt.some(false)
-
-    let conf = build(n)
+    let conf = buildCli(@["--preset=logos.dev", "--mix=false"])
 
     check:
       not conf.protocolsConf.mix.enabled
@@ -569,10 +566,10 @@ suite "Waku Conf - shard count limit":
 suite "Waku Conf - all the shard ids":
   test "a node subscribes to some of all the shard ids":
     var n = cliConf()
-    n.relay = Opt.some(true)
+    n.relay = true
     n.clusterId = Opt.some(42'u16)
     n.numShardsInNetwork = uint16.high
-    n.shards = @[5'u16, 65534]
+    n.subscriptions.shards = @[5'u16, 65534]
 
     let conf = build(n)
 
@@ -590,7 +587,7 @@ suite "Waku Conf - all the shard ids":
     )
       .isOk()
     var n = cliConf("test.all-shards")
-    n.relay = Opt.some(true)
+    n.relay = true
     n.numShardsInNetwork = 1
 
     let conf = build(n)
@@ -646,7 +643,7 @@ suite "Network presets":
 suite "Waku Conf - Rendezvous and the Mix capability":
   test "unset, Rendezvous runs on a relay node without service discovery":
     var n = cliConf()
-    n.relay = Opt.some(true)
+    n.relay = true
 
     let conf = build(n)
 
@@ -658,7 +655,7 @@ suite "Waku Conf - Rendezvous and the Mix capability":
     ## `mountRendezvous` also mounts the server, and a node without relay
     ## (Edge) stores no other peers' registrations.
     var n = cliConf()
-    n.relay = Opt.some(false)
+    n.relay = false
 
     let conf = build(n)
 
@@ -675,7 +672,7 @@ suite "Waku Conf - Rendezvous and the Mix capability":
 
   test "an explicit Rendezvous runs with service discovery":
     var n = cliConf("logos.dev")
-    n.rendezvous = Opt.some(true)
+    n.rendezvous = true
 
     let conf = build(n)
 
@@ -685,16 +682,16 @@ suite "Waku Conf - Rendezvous and the Mix capability":
 
   test "a node with mix and relay claims the Mix capability":
     var n = cliConf()
-    n.relay = Opt.some(true)
-    n.mix = Opt.some(true)
+    n.relay = true
+    n.mix = true
 
     check build(n).wakuFlags().supportsCapability(Capabilities.Mix)
 
   test "a node with mix and without relay does not claim the Mix capability":
     ## A node without relay (Edge) mounts mix to send through it and is no hop.
     var n = cliConf()
-    n.relay = Opt.some(false)
-    n.mix = Opt.some(true)
+    n.relay = false
+    n.mix = true
 
     let conf = build(n)
 
@@ -703,9 +700,9 @@ suite "Waku Conf - Rendezvous and the Mix capability":
       not conf.wakuFlags().supportsCapability(Capabilities.Mix)
 
 suite "Waku Conf - logos.dev preset":
-  proc devConf(relay: bool): NodeCliConf =
+  proc devConf(relay: bool): NodeCliOptions =
     var n = cliConf("logos.dev")
-    n.relay = Opt.some(relay)
+    n.relay = relay
     return n
 
   test "relay RLN is left unset, for a relay node and an Edge node":
@@ -716,20 +713,20 @@ suite "Waku Conf - logos.dev preset":
     check build(devConf(relay = false)).rlnEnabled().isNone()
 
   test "a relay node without a plugin may turn relay RLN off":
-    var n = devConf(relay = true)
-    n.rlnRelay = Opt.some(false)
-    check build(n).rlnEnabled() == Opt.some(false)
+    let conf = buildCli(@["--preset=logos.dev", "--relay=true", "--rln-relay=false"])
+    check conf.rlnEnabled() == Opt.some(false)
 
   test "RLN validation is off unless the node turns it on":
     check not build(devConf(relay = true)).networkConf.rln.validation
 
-    var n = devConf(relay = true)
-    n.rlnDisableValidation = Opt.some(false)
-    check build(n).networkConf.rln.validation
+    let conf = buildCli(
+      @["--preset=logos.dev", "--relay=true", "--rln-disable-validation=false"]
+    )
+    check conf.networkConf.rln.validation
 
   test "discv5 and Rendezvous are off, mix key rotation on":
     var n = devConf(relay = true)
-    n.mix = Opt.some(true)
+    n.mix = true
     let conf = build(n)
     check:
       conf.discv5Conf().get().isNone()
@@ -737,28 +734,26 @@ suite "Waku Conf - logos.dev preset":
       conf.networkConf.mix.keyRotation
 
   test "Rendezvous stays off without service discovery":
-    var n = devConf(relay = true)
-    n.enableKadDiscovery = Opt.some(false)
-    let conf = build(n)
+    let conf =
+      buildCli(@["--preset=logos.dev", "--relay=true", "--enable-kad-discovery=false"])
     check:
       conf.kademliaConf().get().isNone()
       not conf.rendezvousEnabled()
 
   test "a node's own Rendezvous and key rotation settings win":
-    var n = devConf(relay = true)
-    n.rendezvous = Opt.some(true)
-    n.mix = Opt.some(true)
-    n.mixKeyRotation = Opt.some(false)
-    let conf = build(n)
+    let conf = buildCli(
+      @[
+        "--preset=logos.dev", "--relay=true", "--rendezvous=true", "--mix=true",
+        "--mix-key-rotation=false",
+      ]
+    )
     check:
       conf.rendezvousEnabled()
       not conf.networkConf.mix.keyRotation
 
   test "the other presets keep validation on and the Rendezvous rule":
-    var n = cliConf("logos.test")
-    n.relay = Opt.some(true)
-    n.enableKadDiscovery = Opt.some(false)
-    let conf = build(n)
+    let conf =
+      buildCli(@["--preset=logos.test", "--relay=true", "--enable-kad-discovery=false"])
     check:
       conf.networkConf.rln.validation
       conf.rendezvousEnabled()
@@ -768,22 +763,22 @@ suite "Waku Conf - logos.dev preset":
 suite "Waku Conf - static nodes and the DNS discovery URL":
   test "a DNS discovery URL that is no enrtree is kept for DNS discovery":
     var n = cliConf()
-    n.dnsDiscoveryUrl = "/dns4/example.org/tcp/30303"
+    n.enrTreeUrl = "/dns4/example.org/tcp/30303"
     let conf = build(n)
     check:
-      conf.dnsDiscoveryConf().get().get().enrTreeUrl == n.dnsDiscoveryUrl
+      conf.dnsDiscoveryConf().get().get().enrTreeUrl == n.enrTreeUrl
       conf.staticNodes().get().len == 0
 
   test "the node's DNS discovery URL wins over the preset's":
     var n = cliConf("twn")
-    n.dnsDiscoveryUrl =
+    n.enrTreeUrl =
       "enrtree://AOGYWMBYOUIMOENHXCHILPKY3ZRFEULMFI4DOM442QSZ73TT2A7VI@custom.example.org"
     let conf = build(n)
-    check conf.dnsDiscoveryConf().get().get().enrTreeUrl == n.dnsDiscoveryUrl
+    check conf.dnsDiscoveryConf().get().get().enrTreeUrl == n.enrTreeUrl
 
   test "a blank DNS discovery URL fails":
     var n = cliConf()
-    n.dnsDiscoveryUrl = "   "
+    n.enrTreeUrl = "   "
     check n.resolveAll().isErr()
 
 suite "Waku Conf - a NetworkConf preset built directly":
@@ -816,7 +811,7 @@ suite "Waku Conf - a NetworkConf preset built directly":
 
     var k = KernelConf(networkConf: NetworkConf.init(preset = "twn").get())
     k.protocolsConf.relay = true
-    k.nodeConf.rln.ethClientUrls = @[string(EthClientUrl)]
+    k.nodeConf.rln.ethClientUrls = @[EthClientUrl]
     let conf = build(k)
     check:
       conf.rlnEnabled() == Opt.some(true)
@@ -836,13 +831,13 @@ suite "Waku Conf - a NetworkConf preset built directly":
     for preset in ["twn", "logos.dev", "logos.test", "status.prod", "status.staging"]:
       for relay in [false, true]:
         var n = cliConf(preset)
-        n.relay = Opt.some(relay)
-        n.ethClientUrls = @[EthClientUrl]
+        n.relay = relay
+        n.rln.ethClientUrls = @[EthClientRpcUrl]
         let cli = build(n)
 
         var k = KernelConf(networkConf: NetworkConf.init(preset = preset).get())
         k.protocolsConf.relay = relay
-        k.nodeConf.rln.ethClientUrls = @[string(EthClientUrl)]
+        k.nodeConf.rln.ethClientUrls = @[EthClientUrl]
         let direct = build(k)
 
         check:

@@ -94,9 +94,7 @@ releases it.
 }
 ```
 
-The configuration is one flat object. Kernel keys, `messaging-api`,
-`reliability` and `anonymity-level` match `logosdeliverynode` flag names; the
-remaining keys (`mode`, `rate-limit-*`, `backfill-*`) exist only in this JSON:
+The configuration is one flat object. Shared kernel keys, `messaging-api`, `reliability` and `anonymity-level` match `logosdeliverynode` flag names; library-only keys (`mode`, `rate-limit-*`, `backfill-*`, `plugin-kad-discovery`, `mix-rln-*`, `extra-listen-shard`) exist only in this JSON:
 
 - `mode`: `"Core"` or `"Edge"`. Required, except on a kernel-only node.
 - `messaging-api`: `true` by default. `false` runs a kernel-only node, which
@@ -116,14 +114,9 @@ remaining keys (`mode`, `rate-limit-*`, `backfill-*`) exist only in this JSON:
   - On a relay node, a preset that mandates RLN rejects `rln-relay: false` and a
     different contract, chain id or epoch.
   - `cluster-id: 1` selects `twn`.
-  - `config-file` is rejected in JSON.
+  - `config-file`, `rest*` and `metrics-server*` are node-app options and are not accepted in library JSON.
 
-With the Messaging API, the TCP, discv5 and websocket ports are ephemeral unless
-set. A key can also be the config field name (`"clusterId"` for `"cluster-id"`).
-Unknown keys are rejected.
-Use `"preset"` to select a network preset (e.g., `"twn"`, `"logos.dev"`,
-`"status.prod"`) which auto-configures entry nodes, cluster ID, sharding, and
-other network-specific settings.
+With the Messaging API, the TCP, discv5 and websocket ports are ephemeral unless set. JSON values are strictly typed: booleans must be JSON booleans, integer fields must be JSON integers (decimal, including 64-bit unsigned values), and string fields must be JSON strings. A key can be canonical kebab-case (`"tcp-port"`, `"max-msg-size"`), mechanical camelCase (`"tcpPort"`, `"maxMsgSize"`), or a legacy field alias (`"maxMessageSize"`, `"entryNodes"`). Unknown keys and duplicate keys (exact or case-insensitive) are rejected. `logosdelivery_ctx_get_available_configs` returns every public library option under its canonical kebab-case key. Use `"preset"` to select a network preset (e.g., `"twn"`, `"logos.dev"`, `"status.prod"`) which auto-configures entry nodes, cluster ID, sharding, and other network-specific settings.
 
 Available presets:
 
@@ -474,6 +467,6 @@ The library uses the nim-ffi framework for FFI infrastructure, which handles:
 
 ## See Also
 
-- Main API documentation: `waku/api/api.nim`
-- Original libwaku library: `library/libwaku.nim`
-- nim-ffi framework: `vendor/nim-ffi/`
+- Main Nim API entry point: `logos_delivery.nim`
+- C FFI library entry point: `library/liblogosdelivery.nim`
+- Node configuration guide: `docs/operators/how-to/configure.md`

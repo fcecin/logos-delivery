@@ -7,11 +7,10 @@ import
   chronos,
   metrics,
   system/ansi_c,
-  libp2p/crypto/crypto,
-  confutils
+  libp2p/crypto/crypto
 
 import
-  tools/confutils/node_app_conf,
+  apps/logos_delivery_node/conf/node_cli_conf,
   logos_delivery/waku/[
     common/enr,
     common/logging,
@@ -30,8 +29,6 @@ import
   ./receiver,
   ./diagnose_connections,
   ./service_peer_management
-import logos_delivery/conf/kernel_conf
-import tools/confutils/kernel_conf_from_cli
 
 logScope:
   topics = "liteprotocoltester main"
@@ -51,12 +48,22 @@ when isMainModule:
 
   const versionString = "version / git commit hash: " & waku_factory.git_version
 
-  let conf = LiteProtocolTesterConf.load(version = versionString).valueOr:
+  let loaded = loadTesterConf(version = versionString).valueOr:
     error "failure while loading the configuration", error = error
     quit(QuitFailure)
+  case loaded.kind
+  of KnobLoadKind.klHelp, KnobLoadKind.klVersion:
+    echo loaded.text
+    quit(QuitSuccess)
+  of KnobLoadKind.klLoaded:
+    discard
+  let conf = loaded.session.state
 
   ## Logging setup
   logging.setupLog(conf.logLevel, conf.logFormat)
+  for notice in loaded.session.notices:
+    if notice.kind == KnobNoticeKind.nkUnknownEnv:
+      warn "Unknown environment variable ignored", envVar = notice.key
 
   info "Running Lite Protocol Tester node", version = waku_factory.git_version
   logConfig(conf)
@@ -66,64 +73,49 @@ when isMainModule:
   ## - override according to tester functionality
   ##
 
-  var wakuNodeConf: NodeCliConf
+  var draft =
+    if conf.configFile.isSome():
+      loadNodeCliToml(conf.configFile.get()).valueOr:
+        error "Loading Waku configuration failed", error = error
+        quit(QuitFailure)
+    else:
+      var d = NodeCliOptions(tcpPort: Port(0))
+      d.quic = false
+      d.peerManager.colocationLimit = 0
+      d
 
-  if conf.configFile.isSome():
-    try:
-      var configFile {.threadvar.}: InputFile
-      configFile = conf.configFile.get()
-      wakuNodeConf = NodeCliConf.load(
-        version = versionString,
-        printUsage = false,
-        secondarySources = proc(
-            wnconf: NodeCliConf, sources: auto
-        ) {.gcsafe, raises: [ConfigurationError].} =
-          echo "Loading secondary configuration file into NodeCliConf"
-          sources.addConfigFile(Toml, configFile),
-      )
-    except CatchableError:
-      error "Loading Waku configuration failed", error = getCurrentExceptionMsg()
+  draft.log.level = conf.logLevel
+  draft.log.format = conf.logFormat
+  if conf.nat.strip() != "":
+    draft.nat = parseNatStrategy(conf.nat).valueOr:
+      error "Invalid NAT strategy", error = error
       quit(QuitFailure)
+  else:
+    draft.nat = NatStrategy(kind: NatNone)
+  draft.peerManager.maxConnections = 500
+  draft.peerManager.relayServiceRatio = "40:60"
+  draft.subscriptions.shards = @[conf.shard]
+  draft.subscriptions.contentTopics = conf.contentTopics
+  draft.clusterId = Opt.some(conf.clusterId)
+  draft.restEnabled = false
+  draft.metricsEnabled = true
+  draft.metricsConf.httpAddress = parseIpAddress("0.0.0.0")
+  draft.metricsConf.httpPort = Port(conf.metricsPort)
+  draft.peerExchange = false
+  draft.relay = false
+  draft.filter = false
+  draft.lightpush = false
+  draft.store = false
+  if draft.preset.strip().len == 0 and conf.clusterId != 1'u16:
+    draft.discv5Discovery = false
+  if conf.configFile.isNone() and draft.discv5Discovery:
+    draft.discv5UdpPort = Port(0)
 
-  wakuNodeConf.logLevel = conf.logLevel
-  wakuNodeConf.logFormat = conf.logFormat
-  wakuNodeConf.nat = conf.nat
-  wakuNodeConf.maxConnections = 500
-  wakuNodeConf.restAddress = conf.restAddress
-  wakuNodeConf.restPort = conf.restPort
-  wakuNodeConf.restAllowOrigin = conf.restAllowOrigin
-
-  wakuNodeConf.shards = @[conf.shard]
-  wakuNodeConf.contentTopics = conf.contentTopics
-  wakuNodeConf.clusterId = Opt.some(conf.clusterId)
-  ## TODO: Depending on the tester needs we might extend here with shards, clusterId, etc...
-
-  wakuNodeConf.metricsServer = true
-  wakuNodeConf.metricsServerAddress = parseIpAddress("0.0.0.0")
-  wakuNodeConf.metricsServerPort = conf.metricsPort
-
-  # If bootstrap option is chosen we expect our clients will not mounted
-  # so we will mount PeerExchange manually to gather possible service peers,
-  # if got some we will mount the client protocols afterward.
-  wakuNodeConf.peerExchange = Opt.some(false)
-  wakuNodeConf.relay = Opt.some(false)
-  wakuNodeConf.filter = Opt.some(false)
-  wakuNodeConf.lightpush = Opt.some(false)
-  wakuNodeConf.store = Opt.some(false)
-  # `KernelConf.init` fills unset protocol flags with `DefaultKernelModeFlags`.
-  # Keep discv5 off unless the TOML file, a network preset, or cluster 1 enables it.
-  if wakuNodeConf.discv5Discovery.isNone() and wakuNodeConf.preset == "" and
-      conf.clusterId != 1:
-    wakuNodeConf.discv5Discovery = Opt.some(false)
-
-  wakuNodeConf.rest = false
-  wakuNodeConf.relayServiceRatio = "40:60"
-
-  let resolvedConf = KernelConf.init(wakuNodeConf).valueOr:
-    error "Issue converting the configuration", error = $error
+  let resolved = draft.resolveNodeCliOptions(logWarnings = true).valueOr:
+    error "Issue converting the configuration", error = error
     quit(QuitFailure)
 
-  var waku = (waitFor Waku.new(resolvedConf)).valueOr:
+  var waku = (waitFor Waku.new(resolved.conf)).valueOr:
     error "Waku initialization failed", error = error
     quit(QuitFailure)
 

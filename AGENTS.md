@@ -524,7 +524,7 @@ Language: Nim 2.x | License: MIT or Apache 2.0
 - `nim-results` - Result type for error handling
 - `chronicles` - Logging
 - `libp2p` - P2P networking
-- `confutils` - CLI argument parsing
+- `nim-knobs` + independent `apps/logos_delivery_node/conf/node_cli_conf.nim` and `library/conf/json_conf.nim` frontends (sharing pure `logos_delivery/conf/preset_resolve.nim`) - declarative configuration panels replacing `confutils` across all apps, examples, and `liblogosdelivery`
 - `presto` - REST server
 - `nimcrypto` - Cryptographic primitives
 

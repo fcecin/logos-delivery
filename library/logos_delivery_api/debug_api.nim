@@ -1,6 +1,5 @@
 import std/[json, strutils]
-import logos_delivery/waku/factory/waku_state_info
-import tools/confutils/[cli_args, config_option_meta]
+import logos_delivery/waku/factory/waku_state_info, library/conf/json_conf
 
 proc logosdelivery_get_available_node_info_ids(
     self: LogosDelivery
@@ -27,17 +26,42 @@ proc logosdelivery_get_node_info(
 
   return ok(self.waku.stateInfo.getNodeInfoItem(infoItemIdEnum))
 
+func publicTypeName(typeName: string): string =
+  ## Strips internal `Secret[...]` wrapper from public config metadata.
+  var cur = typeName
+  while true:
+    var idx = cur.find("Secret[")
+    while idx > 0 and cur[idx - 1] in IdentChars:
+      idx = cur.find("Secret[", idx + 7)
+    if idx < 0:
+      return cur
+    var depth = 0
+    var closeIdx = -1
+    for i in idx + 6 ..< cur.len:
+      if cur[i] == '[':
+        depth.inc()
+      elif cur[i] == ']':
+        depth.dec()
+        if depth == 0:
+          closeIdx = i
+          break
+    if closeIdx < 0:
+      return cur
+    cur = cur[0 ..< idx] & cur[idx + 7 ..< closeIdx] & cur[closeIdx + 1 .. ^1]
+
 proc logosdelivery_get_available_configs(
     self: LogosDelivery
 ): Future[Result[string, string]] {.ffi.} =
-  ## Returns information about the accepted config items.
-  let optionMetas: seq[ConfigOptionMeta] = extractConfigOptionMeta(NodeCliConf)
+  ## Returns information about the accepted `create_node` JSON config items.
   var configOptionDetails = newJArray()
 
-  for meta in optionMetas:
+  for opt in availableConfigOptions():
+    if opt.hidden:
+      continue
     configOptionDetails.add(
       %*{
-        meta.fieldName: meta.typeName & "(" & meta.defaultValue & ")", "desc": meta.desc
+        opt.name: publicTypeName(opt.typeName) & "(" & opt.defaultValue & ")",
+        "desc": opt.desc,
       }
     )
 

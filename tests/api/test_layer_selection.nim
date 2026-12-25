@@ -5,7 +5,7 @@ import chronos, metrics, testutils/unittests, presto, presto/client as presto_cl
 import brokers/broker_context
 import logos_delivery
 import
-  logos_delivery/api/conf/logos_delivery_conf,
+  library/conf/json_conf,
   rest/messaging_api/client as messaging_rest_client,
   logos_delivery/messaging/delivery_service/send_service/send_service,
   logos_delivery/messaging/delivery_service/send_service/mix_processor,
@@ -27,15 +27,14 @@ import
   rest/kernel_api/relay/types,
   rest/kernel_api/relay/client as relay_rest_client,
   rest/kernel_api/store/client as store_rest_client
-import tools/confutils/node_app_conf
 import
   tests/testlib/
     [rest_requests, rest_service, testasync, wakucore, wakunode, wakunodeconf]
 
-## Validates the layer-selection invariant of `LogosDelivery.new(NodeAppConf)`:
-## `messagingClient` is instantiated only with `--messaging-api`.
+## Validates the layer-selection invariant of `LogosDelivery.new(LogosDeliveryConf)`:
+## `messagingClient` is instantiated only when `messagingConf` is present.
 
-proc nodeConf(messagingApi: bool, rest = false): NodeAppConf =
+proc nodeConf(messagingApi: bool, rest = false): LogosDeliveryConf =
   defaultTestNodeConf(messagingApi = messagingApi, rest = rest)
 
 proc restClientFor(rest: RestService): RestClientRef =
@@ -78,8 +77,9 @@ suite "LogosDelivery - layer selection":
 
   asyncTest "messaging: the Preferred anonymity level reaches the send service":
     var conf = nodeConf(messagingApi = true)
-    conf.kernel.mix = Opt.some(true)
-    conf.anonymityLevel = Opt.some(AnonymityLevel.Preferred)
+    conf.kernelConf.protocolsConf.mix.enabled = true
+    conf.messagingConf =
+      Opt.some(MessagingConf(anonymityLevel: AnonymityLevel.Preferred))
     var node: LogosDelivery
     lockNewGlobalBrokerContext:
       node = (await LogosDelivery.new(conf)).valueOr:
@@ -97,8 +97,9 @@ suite "LogosDelivery - layer selection":
 
   asyncTest "messaging: the Required anonymity level reaches the send service":
     var conf = nodeConf(messagingApi = true)
-    conf.kernel.mix = Opt.some(true)
-    conf.anonymityLevel = Opt.some(AnonymityLevel.Required)
+    conf.kernelConf.protocolsConf.mix.enabled = true
+    conf.messagingConf =
+      Opt.some(MessagingConf(anonymityLevel: AnonymityLevel.Required))
     var node: LogosDelivery
     lockNewGlobalBrokerContext:
       node = (await LogosDelivery.new(conf)).valueOr:
@@ -115,25 +116,29 @@ suite "LogosDelivery - layer selection":
   asyncTest "messaging: an anonymity level on a node without mix is an error":
     for level in [AnonymityLevel.Preferred, AnonymityLevel.Required]:
       var conf = nodeConf(messagingApi = true)
-      conf.anonymityLevel = Opt.some(level)
+      conf.messagingConf = Opt.some(MessagingConf(anonymityLevel: level))
       lockNewGlobalBrokerContext:
         let node = await LogosDelivery.new(conf)
-        check:
-          node.isErr()
-          "does not mount mix" in node.error
+        check "does not mount mix" in node.errorOr("")
 
   asyncTest "messaging: an anonymity level with mix=false is an error on any preset":
     for preset in ["", "logos.dev"]:
-      var conf = nodeConf(messagingApi = true)
-      conf.kernel.preset = preset
-      conf.kernel.mix = Opt.some(false)
-      conf.anonymityLevel = Opt.some(AnonymityLevel.Required)
+      let presetPart =
+        if preset.len > 0:
+          ", \"preset\": \"" & preset & "\""
+        else:
+          ""
+      let lc = parseLogosDeliveryConf(
+          """{"mode": "Core", "nat": "none", "local-storage-path": "none", "mix": false, "anonymity-level": "Required"""" &
+            presetPart & "}"
+        )
+        .expect("resolve")
       lockNewGlobalBrokerContext:
-        let node = await LogosDelivery.new(conf)
+        let node = await LogosDelivery.new(lc)
+        let errMsg = node.errorOr("")
         check:
-          node.isErr()
-          "does not mount mix" in node.error
-          "leave mix unset" in node.error
+          "does not mount mix" in errMsg
+          "leave mix unset" in errMsg
 
   asyncTest "messaging + rest: messaging REST endpoints are installed and working":
     ## messaging-api=true, rest=true -> `start` mounts the messaging
@@ -251,9 +256,9 @@ suite "LogosDelivery - relay REST API":
       contentTopicShard = $RelayShard(clusterId: TestClusterId, shardId: 3)
 
     var conf = nodeConf(messagingApi = false, rest = true)
-    conf.kernel.numShardsInNetwork = 8
-    conf.kernel.shards = @[0'u16]
-    conf.kernel.contentTopics = @[contentTopic]
+    conf.kernelConf.networkConf.sharding = ShardingConf.autoSharding(numShards = 8)
+    conf.kernelConf.nodeConf.subscriptions.shards = @[0'u16]
+    conf.kernelConf.nodeConf.subscriptions.contentTopics = @[contentTopic]
 
     var node: LogosDelivery
 
@@ -314,10 +319,10 @@ suite "LogosDelivery - relay REST API":
       otherShard = $RelayShard(clusterId: TestClusterId, shardId: 0)
 
     var conf = nodeConf(messagingApi = false, rest = true)
-    conf.kernel.numShardsInNetwork = 8
-    conf.kernel.shards = @[1'u16]
-    conf.kernel.store = Opt.some(true)
-    conf.kernel.storeMessageDbUrl = "none"
+    conf.kernelConf.networkConf.sharding = ShardingConf.autoSharding(numShards = 8)
+    conf.kernelConf.nodeConf.subscriptions.shards = @[1'u16]
+    conf.kernelConf.protocolsConf.store.enabled = true
+    conf.kernelConf.nodeConf.archive.messageDbUrl = "none"
 
     var node: LogosDelivery
     var rest: RestService
@@ -385,8 +390,8 @@ suite "LogosDelivery - configured shards":
       otherShard = $RelayShard(clusterId: TestClusterId, shardId: 0)
 
     var conf = nodeConf(messagingApi = false, rest = true)
-    conf.kernel.numShardsInNetwork = 0
-    conf.kernel.shards = @[1'u16]
+    conf.kernelConf.networkConf.sharding = ShardingConf(kind: StaticSharding)
+    conf.kernelConf.nodeConf.subscriptions.shards = @[1'u16]
 
     var node: LogosDelivery
     var rest: RestService
@@ -409,8 +414,8 @@ suite "LogosDelivery - configured shards":
 
   asyncTest "under static sharding without REST the relay is on the configured shard, which the ENR and metadata report":
     var conf = nodeConf(messagingApi = false)
-    conf.kernel.numShardsInNetwork = 0
-    conf.kernel.shards = @[1'u16]
+    conf.kernelConf.networkConf.sharding = ShardingConf(kind: StaticSharding)
+    conf.kernelConf.nodeConf.subscriptions.shards = @[1'u16]
 
     var node: LogosDelivery
     lockNewGlobalBrokerContext:
@@ -454,10 +459,10 @@ suite "LogosDelivery - configured shards":
       contentTopic = ContentTopic("/toychat/2/huilong/proto")
 
     var conf = nodeConf(messagingApi = false)
-    conf.kernel.numShardsInNetwork = 0
-    conf.kernel.shards = @[1'u16]
-    conf.kernel.store = Opt.some(true)
-    conf.kernel.storeMessageDbUrl = "none"
+    conf.kernelConf.networkConf.sharding = ShardingConf(kind: StaticSharding)
+    conf.kernelConf.nodeConf.subscriptions.shards = @[1'u16]
+    conf.kernelConf.protocolsConf.store.enabled = true
+    conf.kernelConf.nodeConf.archive.messageDbUrl = "none"
 
     var node: LogosDelivery
     lockNewGlobalBrokerContext:
@@ -553,8 +558,8 @@ suite "LogosDelivery - configured shards":
 
   asyncTest "under static sharding without REST the Messaging API puts the relay on the configured shard":
     var conf = nodeConf(messagingApi = true)
-    conf.kernel.numShardsInNetwork = 0
-    conf.kernel.shards = @[1'u16]
+    conf.kernelConf.networkConf.sharding = ShardingConf(kind: StaticSharding)
+    conf.kernelConf.nodeConf.subscriptions.shards = @[1'u16]
 
     var node: LogosDelivery
     lockNewGlobalBrokerContext:
@@ -576,15 +581,16 @@ suite "LogosDelivery - configured shards":
       configuredShard = $RelayShard(clusterId: TestClusterId, shardId: 1)
 
     var conf = nodeConf(messagingApi = false, rest = true)
-    conf.kernel.numShardsInNetwork = 8
-    conf.kernel.shards = @[1'u16]
-    conf.kernel.protectedShards = @[
-      ProtectedShard.parseCmdArg(
+    conf.kernelConf.networkConf.sharding = ShardingConf.autoSharding(numShards = 8)
+    conf.kernelConf.nodeConf.subscriptions.shards = @[1'u16]
+    conf.kernelConf.networkConf.protectedShards = @[
+      parseProtectedShard(
         "0:0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
       )
+        .expect("protected shard")
     ]
-    conf.kernel.store = Opt.some(true)
-    conf.kernel.storeMessageDbUrl = "none"
+    conf.kernelConf.protocolsConf.store.enabled = true
+    conf.kernelConf.nodeConf.archive.messageDbUrl = "none"
 
     var node: LogosDelivery
     var rest: RestService
@@ -647,15 +653,16 @@ suite "LogosDelivery - configured shards":
       unprotectedShard = $RelayShard(clusterId: TestClusterId, shardId: 1)
 
     var conf = nodeConf(messagingApi = false, rest = true)
-    conf.kernel.numShardsInNetwork = 8
-    conf.kernel.shards = @[0'u16, 1'u16]
-    conf.kernel.protectedShards = @[
-      ProtectedShard.parseCmdArg(
+    conf.kernelConf.networkConf.sharding = ShardingConf.autoSharding(numShards = 8)
+    conf.kernelConf.nodeConf.subscriptions.shards = @[0'u16, 1'u16]
+    conf.kernelConf.networkConf.protectedShards = @[
+      parseProtectedShard(
         "0:0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
       )
+        .expect("protected shard")
     ]
-    conf.kernel.store = Opt.some(true)
-    conf.kernel.storeMessageDbUrl = "none"
+    conf.kernelConf.protocolsConf.store.enabled = true
+    conf.kernelConf.nodeConf.archive.messageDbUrl = "none"
 
     var node: LogosDelivery
     var rest: RestService
@@ -717,9 +724,9 @@ suite "LogosDelivery - configured shards":
 
   asyncTest "without discv5 the ENR and metadata list the configured shard":
     var conf = nodeConf(messagingApi = false)
-    conf.kernel.numShardsInNetwork = 8
-    conf.kernel.shards = @[1'u16]
-    conf.kernel.discv5Discovery = Opt.some(false)
+    conf.kernelConf.networkConf.sharding = ShardingConf.autoSharding(numShards = 8)
+    conf.kernelConf.nodeConf.subscriptions.shards = @[1'u16]
+    conf.kernelConf.networkConf.discovery.discv5 = false
 
     var node: LogosDelivery
     lockNewGlobalBrokerContext:
@@ -757,9 +764,9 @@ suite "LogosDelivery - configured shards":
 
   asyncTest "with discv5 the ENR lists the configured shard only":
     var conf = nodeConf(messagingApi = false)
-    conf.kernel.numShardsInNetwork = 8
-    conf.kernel.shards = @[1'u16]
-    conf.kernel.discv5Discovery = Opt.some(true)
+    conf.kernelConf.networkConf.sharding = ShardingConf.autoSharding(numShards = 8)
+    conf.kernelConf.nodeConf.subscriptions.shards = @[1'u16]
+    conf.kernelConf.networkConf.discovery.discv5 = true
 
     var node: LogosDelivery
     lockNewGlobalBrokerContext:

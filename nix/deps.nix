@@ -17,6 +17,13 @@
     fetchSubmodules = true;
   };
 
+  knobs = pkgs.fetchgit {
+    url = "https://github.com/fcecin/nim-knobs";
+    rev = "a7b8a1433cb258a96ea1058be9b624f7a4b6be22";
+    sha256 = "19z7g33k4d5m5q8npxl2s7wp72gc82l4a1j540m2kcfprmhv080s";
+    fetchSubmodules = true;
+  };
+
   zlib = pkgs.fetchgit {
     url = "https://github.com/status-im/nim-zlib";
     rev = "a355be4e549a99b08220b1bb85cd797892868b6b";
@@ -140,13 +147,6 @@
     url = "https://github.com/status-im/nim-protobuf-serialization";
     rev = "a671c6d497c7028ed7390b2d5a80c7b62138c586";
     sha256 = "1i7nid50smfmxvc0zc5cp2xd227ll11r7y261bbj769gpd9bz0ax";
-    fetchSubmodules = true;
-  };
-
-  toml_serialization = pkgs.fetchgit {
-    url = "https://github.com/status-im/nim-toml-serialization";
-    rev = "9dbd2ccc5a3ac28b6ce332bdbd9a118b38991c2e";
-    sha256 = "1aimafj20qlp1klsl6wb3lbcz07bwgm49vscw778gzp3x4r1989i";
     fetchSubmodules = true;
   };
 

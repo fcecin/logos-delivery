@@ -1,45 +1,69 @@
-## Node configuration for tests. The shipped defaults suit a deployed node, not
-## a test process: nodes in one process share the working directory, so storage
-## stays in memory, and no test node should look for a real NAT gateway, so NAT
-## discovery is off. Override the returned configuration for anything else.
+## Node configuration helpers for tests.
+## Builds `KernelConf` and `LogosDeliveryConf` with in-memory storage and NAT off.
+
+{.push raises: [].}
 
 import std/net, results
 import
-  logos_delivery/waku/persistency/persistency,
-  tools/confutils/[node_app_conf, logos_delivery_from_cli]
+  logos_delivery/api/conf/[logos_delivery_conf, modes],
+  logos_delivery/conf/[kernel_conf, value_parsers],
+  logos_delivery/waku/persistency/persistency
 
-export node_app_conf, logos_delivery_from_cli
+export logos_delivery_conf, modes, kernel_conf, value_parsers
 
 const TestClusterId* = 3'u16
 
 proc defaultTestWakuNodeConf*(
     mode = LogosDeliveryMode.Core, numShards: uint16 = 1, rest = false
-): NodeCliConf =
-  var conf = defaultApiNodeCliConf().valueOr:
-    raiseAssert error
-  applyMode(conf, mode)
-  applyModeFlags(conf, DefaultKernelModeFlags)
-  conf.listenAddress = parseIpAddress("0.0.0.0")
-  conf.tcpPort = Port(0)
-  conf.discv5UdpPort = Port(0)
-  conf.clusterId = Opt.some(TestClusterId)
-  conf.numShardsInNetwork = numShards
-  conf.nat = "none"
-  conf.localStoragePath = InMemoryStoragePath
-  conf.rest = rest
-  conf.restAddress = parseIpAddress("127.0.0.1")
-  conf.restPort = 0'u16 # bind to an ephemeral port
-  return conf
+): KernelConf =
+  let sharding =
+    if numShards != 0'u16:
+      ShardingConf.autoSharding(numShards = numShards)
+    else:
+      ShardingConf(kind: StaticSharding)
+  let restOpt =
+    if rest:
+      Opt.some(
+        RestServerConf(
+          listenAddress: static parseIpAddress("127.0.0.1"),
+          port: Port(0),
+          relayCacheCapacity: 50'u32,
+          messagingCacheCapacity: 50'u32,
+        )
+      )
+    else:
+      Opt.none(RestServerConf)
+  return KernelConf(
+    networkConf: NetworkConf(
+      clusterId: TestClusterId,
+      sharding: sharding,
+      discovery: DiscoveryNetworkConf(discv5: true),
+    ),
+    protocolsConf: ProtocolsConf.init(mode),
+    nodeConf: NodeConf(
+      transport: TransportConf(
+        address: static parseIpAddress("0.0.0.0"),
+        tcpPort: Port(0),
+        nat: NatStrategy(kind: NatNone),
+      ),
+      discovery: DiscoveryNodeConf(discv5UdpPort: Port(0), peerExchange: true),
+      storagePath: InMemoryStoragePath,
+      rest: restOpt,
+    ),
+  )
 
-proc testNodeConf*(kernel: NodeCliConf, messagingApi = true): NodeAppConf =
-  ## The command-line config of a test node around `kernel`.
-  return NodeAppConf(messagingApi: messagingApi, kernel: kernel)
+func testNodeConf*(kernel: KernelConf, messagingApi = true): LogosDeliveryConf =
+  if messagingApi:
+    return
+      LogosDeliveryConf(kernelConf: kernel, messagingConf: Opt.some(MessagingConf()))
+  return LogosDeliveryConf(kernelConf: kernel)
 
 proc defaultTestNodeConf*(
     mode = LogosDeliveryMode.Core,
     numShards: uint16 = 1,
     messagingApi = true,
     rest = false,
-): NodeAppConf =
-  ## The command-line config of a test node.
+): LogosDeliveryConf =
   return testNodeConf(defaultTestWakuNodeConf(mode, numShards, rest), messagingApi)
+
+{.pop.}

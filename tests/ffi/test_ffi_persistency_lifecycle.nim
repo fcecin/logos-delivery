@@ -202,8 +202,8 @@ proc nodeConfig(storagePath: string, tcpPort, discv5Port: int): string =
       "preset": "logos.dev",
       "log-level": "DEBUG",
       "local-storage-path": storagePath,
-      "tcp-port": $tcpPort,
-      "discv5-udp-port": $discv5Port,
+      "tcp-port": tcpPort,
+      "discv5-udp-port": discv5Port,
     }
   )
 

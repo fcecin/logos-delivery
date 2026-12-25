@@ -4,6 +4,7 @@ import std/[importutils, strutils]
 import chronos, results, testutils/unittests, brokers/broker_context
 import
   logos_delivery,
+  logos_delivery/waku/common/utils/parse_size_units,
   logos_delivery/waku/[waku_core, waku_node, node/peer_manager],
   logos_delivery/waku/node/waku_node/lightpush,
   logos_delivery/waku/rln/[rln_plugin, rln_lez/rln_lez, types as rln_types],
@@ -51,16 +52,23 @@ proc newNode(
     mode = LogosDeliveryMode.Core,
 ): Future[LogosDelivery] {.async.} =
   var nodeConf = defaultTestNodeConf(mode)
-  nodeConf.kernel.quicSupport = false
-  nodeConf.kernel.clusterId = Opt.some(clusterId)
-  nodeConf.kernel.numShardsInNetwork = numShards
-  nodeConf.kernel.shards = @[0'u16]
+  nodeConf.kernelConf.nodeConf.transport.quic = false
+  nodeConf.kernelConf.networkConf.clusterId = clusterId
+  nodeConf.kernelConf.networkConf.sharding =
+    if numShards > 0'u16:
+      ShardingConf.autoSharding(numShards = numShards)
+    else:
+      ShardingConf(kind: StaticSharding)
+  nodeConf.kernelConf.nodeConf.subscriptions.shards = @[0'u16]
   if maxMessageSize.len > 0:
-    nodeConf.kernel.maxMessageSize = maxMessageSize
-  nodeConf.anonymityLevel = Opt.some(level)
+    nodeConf.kernelConf.networkConf.maxMessageSizeBytes =
+      parseMsgSize(maxMessageSize).expect("valid max message size")
+  var messaging = nodeConf.messagingConf.get(MessagingConf())
+  messaging.anonymityLevel = level
+  nodeConf.messagingConf = Opt.some(messaging)
   if level != AnonymityLevel.None:
-    nodeConf.kernel.mix = Opt.some(true)
-    nodeConf.kernel.mixAllowAllAddresses = true
+    nodeConf.kernelConf.protocolsConf.mix.enabled = true
+    nodeConf.kernelConf.protocolsConf.mix.allowAllAddresses = true
   var node: LogosDelivery
   lockNewGlobalBrokerContext:
     node = (await LogosDelivery.new(nodeConf)).expect("LogosDelivery.new")
@@ -512,8 +520,8 @@ suite "Messaging API maxPayloadSize":
 
     # Static sharding (no autosharding) cannot map a content topic to a shard.
     var staticConf = defaultTestNodeConf()
-    staticConf.kernel.quicSupport = false
-    staticConf.kernel.numShardsInNetwork = 0'u16
+    staticConf.kernelConf.nodeConf.transport.quic = false
+    staticConf.kernelConf.networkConf.sharding = ShardingConf(kind: StaticSharding)
     var staticNode: LogosDelivery
     lockNewGlobalBrokerContext:
       staticNode = (await LogosDelivery.new(staticConf)).expect("LogosDelivery.new")

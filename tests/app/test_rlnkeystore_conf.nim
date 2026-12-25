@@ -1,74 +1,85 @@
 {.used.}
 
-import std/os, testutils/unittests, results, confutils
+import std/[os, strutils], testutils/unittests, results
 
-import tools/confutils/node_app_conf
+import ../../apps/rlnkeystore/rlnkeystore
 
-import ../../apps/rlnkeystore/rlnkeystore, ../../logos_delivery/waku/common/logging
+template withCleanRlnEnv(body: untyped) =
+  block:
+    var saved: seq[tuple[envKey, envVal: string]]
+    for k, v in envPairs():
+      let uk = k.toUpperAscii()
+      if uk.startsWith("RLNKEYSTORE_") or uk.startsWith("LOGOS_DELIVERY_NODE_"):
+        saved.add((k, v))
+    for (k, _) in saved:
+      delEnv(k)
+    defer:
+      var toDelete: seq[string]
+      for k, _ in envPairs():
+        let uk = k.toUpperAscii()
+        if uk.startsWith("RLNKEYSTORE_") or uk.startsWith("LOGOS_DELIVERY_NODE_"):
+          toDelete.add(k)
+      for k in toDelete:
+        delEnv(k)
+      for (k, v) in saved:
+        putEnv(k, v)
+    body
 
 suite "rlnkeystore config - former generateRlnKeystore options":
   test "accepts the node options the subcommand accepted":
-    ## When
-    let conf = RlnKeystoreConf.load(
-      cmdLine = @[
-        "--rln-relay-epoch-sec=600", "--max-msg-size=1KiB", "--rln-relay-cred-path=/cli"
-      ]
-    ).valueOr:
-      raiseAssert error
+    withCleanRlnEnv:
+      let conf = RlnKeystoreConf.loadConf(
+        cmdLine = @[
+          "--rln-relay-epoch-sec=600", "--max-msg-size=1KiB",
+          "--rln-relay-cred-path=/cli",
+        ]
+      ).valueOr:
+        raiseAssert error
 
-    ## Then
-    check:
-      conf.rlnRelayCredPath == "/cli"
-      conf.rlnEpochSizeSec == Opt.some(600'u64)
-      conf.maxMessageSize == "1KiB"
+      check:
+        conf.rlnRelayCredPath == "/cli"
+        conf.rlnEpochSizeSec == Opt.some(600'u64)
+        conf.maxMessageSize == "1KiB"
 
   test "reads a node TOML config file, command line first":
-    ## Given
-    let path = getTempDir() / "rlnkeystore_conf_test.toml"
-    writeFile(
-      path,
-      "tcp-port = 60001\ncluster-id = 1\n" &
-        "rln-relay-cred-path = \"/file\"\nrln-relay-cred-password = \"secret\"\n",
-    )
-    defer:
-      removeFile(path)
+    withCleanRlnEnv:
+      let path =
+        getTempDir() / ("rlnkeystore_conf_test_" & $getCurrentProcessId() & ".toml")
+      writeFile(
+        path,
+        "tcp-port = 60001\ncluster-id = 1\n" &
+          "rln-relay-cred-path = \"/file\"\nrln-relay-cred-password = \"secret\"\n",
+      )
+      defer:
+        removeFile(path)
 
-    ## When
-    let fromFile = RlnKeystoreConf.load(cmdLine = @["--config-file=" & path]).valueOr:
-      raiseAssert error
-    let overridden = RlnKeystoreConf.load(
-      cmdLine = @["--config-file=" & path, "--rln-relay-cred-path=/cli"]
-    ).valueOr:
-      raiseAssert error
+      let fromFile = RlnKeystoreConf.loadConf(cmdLine = @["--config-file=" & path]).valueOr:
+        raiseAssert error
+      let overridden = RlnKeystoreConf.loadConf(
+        cmdLine = @["--config-file=" & path, "--rln-relay-cred-path=/cli"]
+      ).valueOr:
+        raiseAssert error
 
-    ## Then
-    check:
-      fromFile.rlnRelayCredPath == "/file"
-      fromFile.rlnRelayCredPassword == "secret"
-      overridden.rlnRelayCredPath == "/cli"
-      overridden.rlnRelayCredPassword == "secret"
+      check:
+        fromFile.rlnRelayCredPath == "/file"
+        fromFile.rlnRelayCredPassword.reveal() == "secret"
+        overridden.rlnRelayCredPath == "/cli"
+        overridden.rlnRelayCredPassword.reveal() == "secret"
 
   test "reads LOGOS_DELIVERY_NODE_ variables, RLNKEYSTORE_ first":
-    ## Given
-    putEnv("LOGOS_DELIVERY_NODE_RLN_RELAY_CRED_PATH", "/node")
-    putEnv("LOGOS_DELIVERY_NODE_RLN_RELAY_CRED_PASSWORD", "node-secret")
-    defer:
-      delEnv("LOGOS_DELIVERY_NODE_RLN_RELAY_CRED_PATH")
-      delEnv("LOGOS_DELIVERY_NODE_RLN_RELAY_CRED_PASSWORD")
+    withCleanRlnEnv:
+      putEnv("LOGOS_DELIVERY_NODE_RLN_RELAY_CRED_PATH", "/node")
+      putEnv("LOGOS_DELIVERY_NODE_RLN_RELAY_CRED_PASSWORD", "node-secret")
 
-    ## When
-    let fromNode = RlnKeystoreConf.load(cmdLine = @[]).valueOr:
-      raiseAssert error
+      let fromNode = RlnKeystoreConf.loadConf(cmdLine = @[]).valueOr:
+        raiseAssert error
 
-    putEnv("RLNKEYSTORE_RLN_RELAY_CRED_PATH", "/tool")
-    defer:
-      delEnv("RLNKEYSTORE_RLN_RELAY_CRED_PATH")
-    let fromBoth = RlnKeystoreConf.load(cmdLine = @[]).valueOr:
-      raiseAssert error
+      putEnv("RLNKEYSTORE_RLN_RELAY_CRED_PATH", "/tool")
+      let fromBoth = RlnKeystoreConf.loadConf(cmdLine = @[]).valueOr:
+        raiseAssert error
 
-    ## Then
-    check:
-      fromNode.rlnRelayCredPath == "/node"
-      fromNode.rlnRelayCredPassword == "node-secret"
-      fromBoth.rlnRelayCredPath == "/tool"
-      fromBoth.rlnRelayCredPassword == "node-secret"
+      check:
+        fromNode.rlnRelayCredPath == "/node"
+        fromNode.rlnRelayCredPassword.reveal() == "node-secret"
+        fromBoth.rlnRelayCredPath == "/tool"
+        fromBoth.rlnRelayCredPassword.reveal() == "node-secret"

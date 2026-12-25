@@ -6,7 +6,6 @@ import
   chronicles,
   results,
   chronos,
-  confutils,
   libp2p/crypto/crypto,
   libp2p/crypto/curve25519,
   libp2p_mix,
