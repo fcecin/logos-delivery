@@ -145,6 +145,8 @@ func isDialableTransport*(ma: MultiAddress): bool =
 
 func isDirectAddress*(ma: MultiAddress): bool =
   ## True for a network address without a relay.
+  ## A path such as `/unix/x` takes all the text after it, also a `/p2p-circuit`.
+  ## Thus an address with a path is not a direct address.
   const NotDirect =
     [multiCodec("p2p-circuit"), multiCodec("unix"), multiCodec("memorytransport")]
   if NotDirect.anyIt(ma.contains(it).get(true)):
@@ -169,7 +171,10 @@ func publicIp*(ma: MultiAddress): Opt[IpAddress] =
     address = address.toIPv4()
   if not address.isGlobal():
     return Opt.none(IpAddress)
-  return Opt.some(address.toIpAddress())
+  let resolved = address.toIpAddress()
+  if resolved.isMulticastOrSiteLocal():
+    return Opt.none(IpAddress)
+  return Opt.some(resolved)
 
 proc isWsAddress*(ma: MultiAddress): bool =
   let
@@ -272,10 +277,12 @@ func resolveAnnouncedAddresses*(
   resolved
 
 proc containsWsAddress(extMultiAddrs: seq[MultiAddress]): bool =
-  return extMultiAddrs.filterIt(it.isWsAddress()).len > 0
+  ## A relay route has the transport of its relay, so it does not count.
+  return extMultiAddrs.anyIt(it.isWsAddress() and not it.isCircuitRelayMA())
 
 proc containsQuicAddress(extMultiAddrs: seq[MultiAddress]): bool =
-  return extMultiAddrs.filterIt(it.isQuicAddress()).len > 0
+  ## A relay route has the transport of its relay, so it does not count.
+  return extMultiAddrs.anyIt(it.isQuicAddress() and not it.isCircuitRelayMA())
 
 const DefaultWsBindPort = static(Port(8000))
 # TODO: migrate to builder pattern with nested configs
