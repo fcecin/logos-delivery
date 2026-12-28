@@ -85,6 +85,30 @@ func isWildcard*(ip: IpAddress): bool =
   ]
   return ip in Wildcards
 
+func unwrapV4Mapped*(ip: IpAddress): IpAddress =
+  if ip.family != IpAddressFamily.IPv6:
+    return ip
+  for i in 0 .. 9:
+    if ip.address_v6[i] != 0'u8:
+      return ip
+  if ip.address_v6[10] != 0xff'u8 or ip.address_v6[11] != 0xff'u8:
+    return ip
+  return IpAddress(
+    family: IpAddressFamily.IPv4,
+    address_v4:
+      [ip.address_v6[12], ip.address_v6[13], ip.address_v6[14], ip.address_v6[15]],
+  )
+
+func networkGroup*(ip: IpAddress): string =
+  ## One IPv4 address or one IPv6 /56, because one host can hold a full /56.
+  let normalized = ip.unwrapV4Mapped()
+  if normalized.family == IpAddressFamily.IPv4:
+    return $normalized
+  var prefix = normalized.address_v6
+  for i in 7 ..< 16:
+    prefix[i] = 0'u8
+  return $IpAddress(family: IpAddressFamily.IPv6, address_v6: prefix) & "/56"
+
 func isWildcardHost*(ma: MultiAddress): bool =
   ## True for a bind-any host.
   let ip = ma.getIp().valueOr:
@@ -99,6 +123,58 @@ func isConcreteEndpoint*(ma: MultiAddress): bool =
   let ip = ma.getIp().valueOr:
     return true
   return not ip.isWildcard()
+
+const WireTransport = mapOr(TCP, WebSockets, QUIC_V1)
+
+func isMulticastOrSiteLocal*(ip: IpAddress): bool =
+  ## Rejects multicast and deprecated IPv6 site-local ranges that isGlobal() allows.
+  let normalized = ip.unwrapV4Mapped()
+  if normalized.family == IpAddressFamily.IPv4:
+    return (normalized.address_v4[0] and 0xf0'u8) == 0xe0'u8
+  return
+    normalized.address_v6[0] == 0xff'u8 or (
+      normalized.address_v6[0] == 0xfe'u8 and
+      (normalized.address_v6[1] and 0xc0'u8) == 0xc0'u8
+    )
+
+func isDialableTransport*(ma: MultiAddress): bool =
+  ## True for a concrete TCP, WebSocket, or QUIC v1 endpoint.
+  ## A `/dnsaddr` name is no endpoint, because it can resolve to any address.
+  return
+    WireTransport.match(ma) and not DNSADDR.matchPartial(ma) and ma.isConcreteEndpoint()
+
+func isDirectAddress*(ma: MultiAddress): bool =
+  ## True for a network address without a relay.
+  ## A path such as `/unix/x` takes all the text after it, also a `/p2p-circuit`.
+  ## Thus an address with a path is not a direct address.
+  const NotDirect =
+    [multiCodec("p2p-circuit"), multiCodec("unix"), multiCodec("memorytransport")]
+  if NotDirect.anyIt(ma.contains(it).get(true)):
+    return false
+  return ma.hasTransport() or DNSADDR.matchPartial(ma)
+
+func isPublicRelayAddress*(ma: MultiAddress): bool =
+  ## True for a DNS name or a globally routable unicast IP address.
+  if not ma.isPublicMA():
+    return false
+  let ip = ma.getIp().valueOr:
+    return true
+  return not ip.isMulticastOrSiteLocal()
+
+func publicIp*(ma: MultiAddress): Opt[IpAddress] =
+  ## The IP address of `ma`, if nodes on the Internet can route to it.
+  ## The mapped form of an IPv4 address, `::ffff:a.b.c.d`, gives the IPv4 address.
+  let ip = ma.getIp().valueOr:
+    return Opt.none(IpAddress)
+  var address = initTAddress(ip, Port(0))
+  if address.isV4Mapped():
+    address = address.toIPv4()
+  if not address.isGlobal():
+    return Opt.none(IpAddress)
+  let resolved = address.toIpAddress()
+  if resolved.isMulticastOrSiteLocal():
+    return Opt.none(IpAddress)
+  return Opt.some(resolved)
 
 proc isWsAddress*(ma: MultiAddress): bool =
   let
@@ -201,10 +277,12 @@ func resolveAnnouncedAddresses*(
   resolved
 
 proc containsWsAddress(extMultiAddrs: seq[MultiAddress]): bool =
-  return extMultiAddrs.filterIt(it.isWsAddress()).len > 0
+  ## A relay route has the transport of its relay, so it does not count.
+  return extMultiAddrs.anyIt(it.isWsAddress() and not it.isCircuitRelayMA())
 
 proc containsQuicAddress(extMultiAddrs: seq[MultiAddress]): bool =
-  return extMultiAddrs.filterIt(it.isQuicAddress()).len > 0
+  ## A relay route has the transport of its relay, so it does not count.
+  return extMultiAddrs.anyIt(it.isQuicAddress() and not it.isCircuitRelayMA())
 
 const DefaultWsBindPort = static(Port(8000))
 # TODO: migrate to builder pattern with nested configs
