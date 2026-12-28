@@ -124,6 +124,41 @@ func isConcreteEndpoint*(ma: MultiAddress): bool =
     return true
   return not ip.isWildcard()
 
+const WireTransport = mapOr(TCP, WebSockets, QUIC_V1)
+
+func isMulticastOrSiteLocal*(ip: IpAddress): bool =
+  ## Rejects multicast and deprecated IPv6 site-local ranges that isGlobal() allows.
+  let normalized = ip.unwrapV4Mapped()
+  if normalized.family == IpAddressFamily.IPv4:
+    return (normalized.address_v4[0] and 0xf0'u8) == 0xe0'u8
+  return
+    normalized.address_v6[0] == 0xff'u8 or (
+      normalized.address_v6[0] == 0xfe'u8 and
+      (normalized.address_v6[1] and 0xc0'u8) == 0xc0'u8
+    )
+
+func isDialableTransport*(ma: MultiAddress): bool =
+  ## True for a concrete TCP, WebSocket, or QUIC v1 endpoint.
+  ## A `/dnsaddr` name is no endpoint, because it can resolve to any address.
+  return
+    WireTransport.match(ma) and not DNSADDR.matchPartial(ma) and ma.isConcreteEndpoint()
+
+func isDirectAddress*(ma: MultiAddress): bool =
+  ## True for a network address without a relay.
+  const NotDirect =
+    [multiCodec("p2p-circuit"), multiCodec("unix"), multiCodec("memorytransport")]
+  if NotDirect.anyIt(ma.contains(it).get(true)):
+    return false
+  return ma.hasTransport() or DNSADDR.matchPartial(ma)
+
+func isPublicRelayAddress*(ma: MultiAddress): bool =
+  ## True for a DNS name or a globally routable unicast IP address.
+  if not ma.isPublicMA():
+    return false
+  let ip = ma.getIp().valueOr:
+    return true
+  return not ip.isMulticastOrSiteLocal()
+
 func publicIp*(ma: MultiAddress): Opt[IpAddress] =
   ## The IP address of `ma`, if nodes on the Internet can route to it.
   ## The mapped form of an IPv4 address, `::ffff:a.b.c.d`, gives the IPv4 address.
