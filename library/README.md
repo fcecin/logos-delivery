@@ -190,7 +190,7 @@ The buffer belongs to the calling thread and stays valid until that thread calls
 
 ### Messaging
 
-`logosdelivery_ctx_subscribe`, `logosdelivery_ctx_unsubscribe` and `logosdelivery_ctx_send` answer `RET_ERR` until the reply of `logosdelivery_ctx_start_node` gives `RET_OK`, and again from `logosdelivery_ctx_stop_node` on. The error message contains `node is not started`. `logosdelivery_ctx_max_payload_size` reads the node's configuration and can be called before `logosdelivery_ctx_start_node` and after `logosdelivery_ctx_stop_node`.
+`logosdelivery_ctx_subscribe`, `logosdelivery_ctx_unsubscribe`, `logosdelivery_ctx_send` and `logosdelivery_ctx_query_history` answer `RET_ERR` until the reply of `logosdelivery_ctx_start_node` gives `RET_OK`, and again from `logosdelivery_ctx_stop_node` on. The error message contains `node is not started`. `logosdelivery_ctx_max_payload_size` reads the node's configuration and can be called before `logosdelivery_ctx_start_node` and after `logosdelivery_ctx_stop_node`.
 
 #### `logosdelivery_ctx_max_payload_size`
 Returns the largest payload size (in bytes, as a decimal string) that `logosdelivery_ctx_send` accepts for a content topic.
@@ -269,6 +269,34 @@ int logosdelivery_ctx_send(
 Note: The `payload` field should be base64-encoded.
 
 **Returns:** The `0x` hex message hash in the callback message. Every delivery event of the message carries it. A refused send answers `RET_ERR` with a text that ends with the kind of the refusal, such as `(RateLimited)`; see [MESSAGE_EVENTS.md](MESSAGE_EVENTS.md).
+
+#### `logosdelivery_ctx_query_history`
+Fetch one page of historical messages for a content topic within a time range (`startTime` inclusive, `endTime` exclusive, nanoseconds from the Unix epoch). Does not depend on subscription state and returns messages directly in the reply callback rather than as `onMessageReceived` events.
+
+```c
+int logosdelivery_ctx_query_history(
+    const LogosDeliveryCtx *ctx,
+    const char *queryJson,
+    LogosDeliveryQueryHistoryReplyFn onReply,
+    void *userData
+);
+```
+
+**Parameters:**
+- `queryJson`: JSON object specifying `contentTopic`, `startTime`, `endTime` (integer or decimal string), and optional `cursor` (`0x`-prefixed message hash from the previous page) and `pageSize` (1 to 100, default 20). The range may span up to 30 days; ranges longer than 24 hours step across consecutive 24-hour Store windows, each bounded by `backfill-request-timeout-seconds` (10 s by default).
+
+**Example query JSON:**
+```json
+{
+  "contentTopic": "/myapp/1/chat/proto",
+  "startTime": 1700000000000000000,
+  "endTime": 1700086400000000000,
+  "cursor": null,
+  "pageSize": 20
+}
+```
+
+**Returns:** JSON object containing `messages` (oldest first, each with `messageHash` as a `0x`-prefixed hex string and `message` in the RFC 36 base64 JSON shape) and an optional `cursor` (`0x`-prefixed hex string, present when the range may have more messages and omitted on the last page).
 
 ### Events
 

@@ -1,6 +1,7 @@
 import std/[json]
 import chronos, results, ffi
-import logos_delivery, logos_delivery/waku/common/base64, ../declare_lib
+from ../events/json_message_event import `%`
+import logos_delivery, logos_delivery/waku/common/base64, ../declare_lib, ../utils
 
 proc logosdelivery_subscribe(
     self: LogosDelivery, contentTopicStr: string
@@ -87,3 +88,97 @@ proc logosdelivery_max_payload_size(
     return err("MaxPayloadSize failed: " & error)
 
   return ok($maxSize)
+
+func parseHistoryPageOptions(
+    node: JsonNode
+): Result[tuple[cursor: Opt[WakuMessageHash], pageSize: uint64], string] =
+  var cursor = Opt.none(WakuMessageHash)
+  if node.hasKey("cursor") and node["cursor"].kind != JNull:
+    if node["cursor"].kind != JString:
+      return err("invalid cursor field")
+    let parsedCursor = node["cursor"].getStr().hexToHash().valueOr:
+        return err("invalid cursor hash: " & error)
+    cursor = Opt.some(parsedCursor)
+
+  var pageSize = DefaultHistoryPageSize
+  if node.hasKey("pageSize") and node["pageSize"].kind != JNull:
+    if node["pageSize"].kind != JInt:
+      return err("invalid pageSize field")
+    let rawPageSize = node["pageSize"].getBiggestInt()
+    if rawPageSize <= 0 or rawPageSize > int64(MaxHistoryPageSize):
+      return err("pageSize must be between 1 and " & $MaxHistoryPageSize)
+    pageSize = uint64(rawPageSize)
+
+  return ok((cursor: cursor, pageSize: pageSize))
+
+proc parseQueryHistoryJson(
+    queryJson: string
+): Result[
+    tuple[
+      contentTopic: ContentTopic,
+      timeRange: TimeRange,
+      cursor: Opt[WakuMessageHash],
+      pageSize: uint64,
+    ],
+    string,
+] =
+  let node =
+    try:
+      parseJson(queryJson)
+    except CatchableError as e:
+      return err("failed to parse history query JSON: " & e.msg)
+
+  if node.kind != JObject:
+    return err("history query JSON must be an object")
+
+  if not node.hasKey("contentTopic") or node["contentTopic"].kind != JString:
+    return err("missing or invalid contentTopic field")
+  let contentTopic = ContentTopic(node["contentTopic"].getStr())
+
+  let startTimeOpt = ?node.getProtoInt64("startTime")
+  if startTimeOpt.isNone():
+    return err("missing startTime field")
+  let endTimeOpt = ?node.getProtoInt64("endTime")
+  if endTimeOpt.isNone():
+    return err("missing endTime field")
+
+  let opts = ?parseHistoryPageOptions(node)
+  return ok(
+    (
+      contentTopic: contentTopic,
+      timeRange: TimeRange(startTime: startTimeOpt.get(), endTime: endTimeOpt.get()),
+      cursor: opts.cursor,
+      pageSize: opts.pageSize,
+    )
+  )
+
+func encodeHistoryPage(page: HistoryPage): string =
+  var messagesNode = newJArray()
+  for item in page.messages:
+    messagesNode.add(
+      %*{"messageHash": item.messageHash.to0xHex(), "message": %item.message}
+    )
+  var root = %*{"messages": messagesNode}
+  if page.cursor.isSome():
+    root["cursor"] = %(page.cursor.get().to0xHex())
+  return $root
+
+proc logosdelivery_query_history(
+    self: LogosDelivery, queryJson: string
+): Future[Result[string, string]] {.ffi.} =
+  ## Fetches one page of historical messages for a content topic and time range.
+  ## Returns JSON with `messages` oldest first and an optional `cursor`.
+  requireMessaging(self, "QueryHistory"):
+    return err(errMsg)
+
+  let parsed = parseQueryHistoryJson(queryJson).valueOr:
+    return err("QueryHistory failed: " & error)
+
+  let page = (
+    await self.messagingClient.queryHistory(
+      parsed.contentTopic, parsed.timeRange, parsed.cursor, parsed.pageSize
+    )
+  ).valueOr:
+    return err("QueryHistory failed: " & error)
+
+  return ok(encodeHistoryPage(page))
