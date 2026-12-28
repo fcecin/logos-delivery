@@ -149,6 +149,9 @@ type PeerManager* = ref object
     ## Excess incoming connections being closed for outbound slot headroom.
   protectedPeers: Table[PeerId, HashSet[string]]
     ## Peers kept through the disconnected passes of `prunePeerStore`, by tag.
+  isCircuitRelayReservationHolder*: proc(peerId: PeerId): bool {.gcsafe, raises: [].}
+    ## Says which peers hold a reservation on the hop server of this node.
+    ## Nil when this node has no hop server.
   autonatDialBackHeadroom*: proc(): int {.gcsafe, raises: [].}
     ## Transient inbound slot allowance for in-flight AutoNAT dial-backs.
   dialBackLease*: chronos.Duration
@@ -1153,6 +1156,8 @@ proc recordPeerIp(pm: PeerManager, peerId: PeerId) =
   # in theory this should always be one, but just in case
   let peersBehindIp = pm.ipTable.getOrDefault(observed.group)
 
+  # The limit also applies to a peer that holds a circuit relay reservation.
+  # Otherwise one IP address could hold all the reservations.
   # pm.colocationLimit == 0 disables the ip colocation limit
   if pm.colocationLimit != 0 and peersBehindIp.len > pm.colocationLimit:
     let excess = peersBehindIp.len - pm.colocationLimit
@@ -1795,15 +1800,22 @@ proc hasStreamOtherThan*(pm: PeerManager, peerId: PeerId, protocol: string): boo
         return true
   return false
 
+proc holdsCircuitRelayReservation(pm: PeerManager, peerId: PeerId): bool =
+  return
+    not pm.isCircuitRelayReservationHolder.isNil() and
+    pm.isCircuitRelayReservationHolder(peerId)
+
 proc isEvictable(pm: PeerManager, peerId: PeerId, protocol: string): bool =
-  ## Returns whether pruning the peers of `protocol` may evict the peer: it joined
-  ## more than `evictionGrace` ago and holds no stream of another protocol.
+  ## Returns whether pruning the peers of `protocol` may evict the peer.
+  ## The peer must have joined more than `evictionGrace` ago.
+  ## It must hold no stream of another protocol and no circuit relay reservation.
   let joined = pm.connectedSince(peerId).valueOr:
     # A peer whose join is not recorded yet has only just connected
     return false
   return
     Moment.now() - joined >= pm.evictionGrace and
-    not pm.hasStreamOtherThan(peerId, protocol)
+    not pm.hasStreamOtherThan(peerId, protocol) and
+    not pm.holdsCircuitRelayReservation(peerId)
 
 proc mounts(pm: PeerManager, protocol: string): bool =
   pm.switch.ms.handlers.anyIt(protocol in it.protos)
@@ -1812,6 +1824,7 @@ proc pruneIdleConns*(pm: PeerManager, protocol: string) {.async.} =
   ## Closes the connection to each peer that supports `protocol`, joined more than
   ## `idleConnTimeout` ago and holds no stream, neither of `protocol` nor of another
   ## protocol.
+  ## Keeps a peer that holds a circuit relay reservation.
   if not pm.mounts(protocol):
     # A node that does not mount `protocol` reaches these peers only through other
     # protocols
@@ -1826,7 +1839,8 @@ proc pruneIdleConns*(pm: PeerManager, protocol: string) {.async.} =
       continue
     let joined = pm.connectedSince(peerId).valueOr:
       continue
-    if now - joined < pm.idleConnTimeout or pm.hasStreamOtherThan(peerId, protocol):
+    if now - joined < pm.idleConnTimeout or pm.hasStreamOtherThan(peerId, protocol) or
+        pm.holdsCircuitRelayReservation(peerId):
       continue
     debug "Disconnecting peer that holds no stream",
       peerId = peerId, protocol = protocol
