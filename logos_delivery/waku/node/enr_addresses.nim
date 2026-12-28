@@ -28,7 +28,7 @@ const MaxEnrSize* = 300 # EIP-778 limits the RLP-encoded ENR to 300 bytes.
 const Discv5SeedMaxSize* = MaxEnrSize - 8
   # Leave up to 7 bytes for the UDP field and 1 for the sequence bump.
 
-proc tcpEndpoints(addrs: seq[MultiAddress]): seq[TcpEndpoint] =
+proc tcpEndpoints(addrs: openArray[MultiAddress]): seq[TcpEndpoint] =
   ## IPv4 only: nim-eth writes an IPv6 host as `ip6` but its port as `tcp`,
   ## next to whatever `ip` the record has. IPv6 travels in the field instead.
   var endpoints: seq[TcpEndpoint]
@@ -71,8 +71,31 @@ proc rebuild(
     return err("failed to rebuild the record: " & $error)
   if rebuilt.raw.len > Discv5SeedMaxSize:
     return err("ENR exceeds the address update size limit")
-  record = rebuilt
+  # The same content and sequence number give the same signature.
+  let unchanged = enr.Record.init(
+    record.seqNum, pk, scalars.ip, scalars.tcp, scalars.udp, kept & fields
+  ).valueOr:
+    return err("failed to compare the record: " & $error)
+  if unchanged != record:
+    record = rebuilt
   return ok()
+
+proc writeAddresses(
+    record: var enr.Record,
+    pk: keys.PrivateKey,
+    scalars: Scalars,
+    addrs: openArray[MultiAddress],
+    minimum: int,
+): Result[void, string] =
+  ## Writes the first entries of `addrs`, as many as fit in the record.
+  ## Fails when fewer than `minimum` of them fit.
+  for retained in countdown(addrs.len, minimum):
+    let fields =
+      @[toFieldPair(MultiaddrEnrField, encodeMultiaddrs(addrs[0 ..< retained]))]
+    if record.rebuild(pk, scalars, fields).isOk():
+      debug "ENR addresses updated", retained = retained, total = addrs.len
+      return ok()
+  return err("the ENR has no room for the addresses")
 
 proc hasDialableAddress*(record: enr.Record): bool =
   let typed = record.toTyped().valueOr:
@@ -83,49 +106,69 @@ proc hasDialableAddress*(record: enr.Record): bool =
     return false
   return announced.len > 0
 
+func directScalars(
+    addrs: openArray[MultiAddress],
+    baseline: EnrBaseline,
+    learnedHost: Opt[IpAddress],
+    udp: Opt[Port],
+): Scalars =
+  let endpoints = tcpEndpoints(addrs)
+  if learnedHost.isSome():
+    let onHost = endpoints.filterIt(it.ip == learnedHost.get())
+    let tcp =
+      if onHost.len > 0:
+        Opt.some(onHost[0].tcp)
+      else:
+        baseline.tcp
+    return (ip: learnedHost, tcp: tcp, udp: udp)
+  if endpoints.len > 0:
+    return (ip: Opt.some(endpoints[0].ip), tcp: Opt.some(endpoints[0].tcp), udp: udp)
+  return (ip: baseline.ip, tcp: baseline.tcp, udp: udp)
+
 proc updateEnrAddresses*(
     record: var enr.Record,
     key: crypto.PrivateKey,
     addrs: seq[MultiAddress],
     baseline: EnrBaseline,
     learned = Opt.none(DiscoveryEndpoint),
+    preferRelayOnly = false,
 ): Result[void, string] =
   ## Write `addrs` into `record`: the multiaddrs field, and one endpoint in
   ## the scalars. A port is written only next to the host it belongs to.
+  ## With `preferRelayOnly`, only relay routes are written, if one of them fits.
   let pk = ?key.toEnrKey()
   let typed = record.toTyped().valueOr:
     return err("failed to read the record: " & $error)
   let usable = addrs.filterIt(it.isConcreteEndpoint())
-  let endpoints = tcpEndpoints(usable)
+  let relayed = usable.filterIt(it.isCircuitRelayMA())
+  let direct = usable.filterIt(it.isDirectAddress())
+  let learnedHost = learned.map(
+    proc(endpoint: DiscoveryEndpoint): IpAddress =
+      endpoint.ip
+  )
   let udp =
-    if typed.udp.isSome():
+    if learned.isSome():
+      Opt.some(learned.get().udp)
+    elif typed.udp.isSome():
       Opt.some(Port(typed.udp.get()))
     else:
       Opt.none(Port)
 
-  let scalars: Scalars =
-    if learned.isSome():
-      let host = learned.get().ip
-      let onHost = endpoints.filterIt(it.ip == host)
-      let tcp =
-        if onHost.len > 0:
-          Opt.some(onHost[0].tcp)
-        else:
-          baseline.tcp
-      (ip: Opt.some(host), tcp: tcp, udp: Opt.some(learned.get().udp))
-    elif endpoints.len > 0:
-      (ip: Opt.some(endpoints[0].ip), tcp: Opt.some(endpoints[0].tcp), udp: udp)
-    else:
-      (ip: baseline.ip, tcp: baseline.tcp, udp: udp)
+  # No `tcp`, because no peer can dial it.
+  # The host that discv5 learned stays, because discv5 peers use it over UDP.
+  let relayScalars: Scalars = (ip: learnedHost, tcp: Opt.none(Port), udp: udp)
+  if preferRelayOnly and
+      record.writeAddresses(pk, relayScalars, relayed, minimum = 1).isOk():
+    return ok()
 
+  # A route that does not fit alone must not displace the direct addresses.
   let sorted =
-    usable.filterIt(it.isCircuitRelayMA()) & usable.filterIt(not it.isCircuitRelayMA())
-  ## Dropping tail entries only helps when the record is too large.
-  for retained in countdown(sorted.len, 0):
-    let fields =
-      @[toFieldPair(MultiaddrEnrField, encodeMultiaddrs(sorted[0 ..< retained]))]
-    if record.rebuild(pk, scalars, fields).isOk():
-      debug "ENR addresses updated", retained = retained, total = sorted.len
-      return ok()
+    if preferRelayOnly:
+      direct
+    else:
+      relayed & direct
+  let scalars = directScalars(direct, baseline, learnedHost, udp)
+  if record.writeAddresses(pk, scalars, sorted, minimum = 0).isOk():
+    return ok()
   # Even an empty multiaddrs field takes 12 bytes. Omit it if it won't fit.
   return record.rebuild(pk, scalars, @[])
