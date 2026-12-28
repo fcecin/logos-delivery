@@ -147,6 +147,11 @@ proc setupSwitchServices(waku: Waku, relayClient: CircuitRelayClient) =
     if not hopService.isNil():
       hopService.onReachabilityChanged(reachability)
 
+  proc onRelaysSynced() {.gcsafe, raises: [].} =
+    # A configured relay route is always in the announced addresses.
+    # A reservation on its relay does not change them, but it changes the Mix replies.
+    node.copyCommittedAddresses()
+
   proc onHopLost() {.gcsafe, raises: [].} =
     waku.reachabilityService.requestAutoRelayRefresh(node.switch)
 
@@ -155,7 +160,8 @@ proc setupSwitchServices(waku: Waku, relayClient: CircuitRelayClient) =
       ## The node assumes it is behind NAT.
       ## It requests circuit-relay reservations to stay reachable.
       RelayReservations.new(
-        node.peerManager, relayClient, transport.circuitRelayMaxRelays, onHopLost, rng
+        node.peerManager, relayClient, transport.circuitRelayMaxRelays, onRelaysSynced,
+        onHopLost, rng,
       )
     else:
       nil
@@ -606,6 +612,7 @@ proc stop*(
     if not waku.node.isNil():
       await waku.node.stopMixRln()
       await waku.node.stop()
+      waku.wakuDiscv5 = nil
 
     await waku.stopWakuLoops()
 
