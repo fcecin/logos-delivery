@@ -20,6 +20,7 @@ declarePublicGauge logos_delivery_circuit_relay_client_reservations,
   "relays that this node holds a circuit relay reservation on"
 
 type
+  OnRelaysSyncedCallback = proc() {.gcsafe, raises: [].}
   OnHopLostCallback = proc() {.gcsafe, raises: [].}
 
   RelayReservations* = ref object
@@ -27,6 +28,8 @@ type
     peerManager: PeerManager
     autoRelayService*: AutoRelayService
     maxRelays: int
+    onRelaysSynced: OnRelaysSyncedCallback
+      ## Runs each time that `relays` can have a new result.
     onHopLost: OnHopLostCallback
       ## Runs when a relay with a reservation does not run its hop server.
     authorizedStopPeers: HashSet[PeerId] ## The relays of the last report from AutoRelay.
@@ -41,13 +44,17 @@ func inboundStopBudget(maxRelays: int): int =
   const MaxShares = MaxClientInboundStop div MaxClientInboundStopPerPeer
   return clamp(maxRelays, 1, MaxShares) * MaxClientInboundStopPerPeer
 
-proc allowsInboundStop(self: RelayReservations, peerId: PeerId): bool =
-  ## Whether `peerId` can open one more STOP stream to this node.
+proc relays*(self: RelayReservations): HashSet[PeerId] =
+  ## The relays that this node has a reservation on.
   # AutoRelay updates the addresses of the node before it reports a reservation.
   # That can take some seconds, and a circuit can arrive before the report.
-  let relays =
+  return
     self.authorizedStopPeers +
     self.switch.connectedHopRelays(self.autoRelayService.getAddresses()).toHashSet()
+
+proc allowsInboundStop(self: RelayReservations, peerId: PeerId): bool =
+  ## Whether `peerId` can open one more STOP stream to this node.
+  let relays = self.relays()
   if peerId notin relays:
     return false
   # The relays that use STOP streams now divide the budget between them.
@@ -79,6 +86,7 @@ proc syncRelays(self: RelayReservations, routes: openArray[MultiAddress]) =
   self.authorizedStopPeers = claimed.toHashSet()
   self.reservedRelayPeers = reserved
   logos_delivery_circuit_relay_client_reservations.set(reserved.len.int64)
+  self.onRelaysSynced()
 
 proc hasLostHop(self: RelayReservations): bool =
   ## Whether a relay is connected but does not run its hop server.
@@ -114,6 +122,7 @@ proc new*(
     peerManager: PeerManager,
     relayClient: CircuitRelayClient,
     maxRelays: int,
+    onRelaysSynced: OnRelaysSyncedCallback,
     onHopLost: OnHopLostCallback,
     rng: Rng,
 ): T =
@@ -123,6 +132,7 @@ proc new*(
     switch: peerManager.switch,
     peerManager: peerManager,
     maxRelays: maxRelays,
+    onRelaysSynced: onRelaysSynced,
     onHopLost: onHopLost,
   )
   self.autoRelayService = AutoRelayService.new(
