@@ -1,0 +1,115 @@
+name: iOS Simulator Pause/Resume Stress Suite
+
+on:
+  push:
+    branches:
+      - 'ci/ios-sim-*'
+  workflow_dispatch:
+    inputs:
+      config_style:
+        description: 'JSON config style (nested or flat)'
+        default: 'nested'
+      has_pause_resume:
+        description: 'Compile with HAS_PAUSE_RESUME (1 or 0)'
+        default: '1'
+
+jobs:
+  ios-sim-stress:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install nimble deps
+        uses: ./.github/actions/nimble-deps
+
+      - name: Set up ccache
+        uses: ./.github/actions/ccache-setup
+        with:
+          key: ios-sim-pauseresume
+
+      - name: Build liblogosdelivery + tinycbor for iOS Simulator (arm64)
+        run: |
+          make V=1 -j1 DISABLE_RLN=true liblogosdelivery-ios-simulator tinycbor-ios-simulator
+          if [ -f build/ios/iphonesimulator-arm64/nimcache/vendor_leopard/liblibleopard.a ]; then
+            cp build/ios/iphonesimulator-arm64/nimcache/vendor_leopard/liblibleopard.a build/ios/iphonesimulator-arm64/libleopard.a
+          fi
+          ls -la build/ios/iphonesimulator-arm64/
+
+      - name: Save ccache
+        uses: ./.github/actions/ccache-save
+
+      - name: Build PauseTest.app for iOS Simulator
+        run: |
+          SIM_DIR="$PWD/build/ios/iphonesimulator-arm64"
+          APP_DIR="$PWD/build/ios/PauseTest.app"
+          rm -rf "$APP_DIR"
+          mkdir -p "$APP_DIR"
+          cp tools/pauseresume_ios/ios/PauseTestApp/Info.plist "$APP_DIR/Info.plist"
+          LEOPARD_FLAG=""
+          if [ -f "$SIM_DIR/libleopard.a" ]; then
+            LEOPARD_FLAG="-lleopard"
+          fi
+          HAS_PAUSE="${{ inputs.has_pause_resume || '1' }}"
+          EXTRA_DEF=""
+          if [ "$HAS_PAUSE" = "1" ]; then
+            EXTRA_DEF="-DHAS_PAUSE_RESUME"
+          fi
+          xcrun --sdk iphonesimulator clang -fobjc-arc -arch arm64 \
+            -mios-simulator-version-min=18.0 -O2 $EXTRA_DEF \
+            -I"$SIM_DIR" -I"$SIM_DIR/tinycbor" \
+            tools/pauseresume_ios/ios/PauseTestApp/main.m \
+            -L"$SIM_DIR" \
+            -Wl,-force_load,"$SIM_DIR/liblogosdelivery.a" \
+            -ltinycbor $LEOPARD_FLAG \
+            -framework UIKit -framework Foundation \
+            -lc++ -lsqlite3 -lz \
+            -o "$APP_DIR/PauseTest"
+          codesign -s - --force "$APP_DIR"
+          file "$APP_DIR/PauseTest"
+
+      - name: Build macOS host service_node
+        run: |
+          NIM_BIN="$(ls -d "$PWD"/nimbledeps/pkgs2/nim-2.2.*/bin | head -n1)/nim"
+          mkdir -p build
+          cp tools/pauseresume_ios/service_node.nim build/service_node.nim
+          "$NIM_BIN" c --mm:orc --threads:on -d:disable_rln -d:chronicles_log_level=INFO \
+            --nimcache:build/nimcache_svc \
+            -o:build/service_node \
+            build/service_node.nim
+          rm -f build/service_node.nim
+          ls -lh build/service_node
+
+      - name: Boot iOS Simulator & run pause/resume stress suite
+        run: |
+          UDID=$(python3 -c '
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          for rt, devs in sorted(data["devices"].items(), reverse=True):
+              if "iOS" not in rt:
+                  continue
+              for d in devs:
+                  if d.get("isAvailable") and "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      sys.exit(0)
+          sys.exit("No available iPhone simulator found")
+          ')
+          echo "Selected iOS Simulator UDID: $UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          CFG_STYLE="${{ inputs.config_style || 'nested' }}"
+          python3 tools/pauseresume_ios/ios/run_ios_suite.py \
+            --udid "$UDID" \
+            --app "$PWD/build/ios/PauseTest.app" \
+            --service-bin "$PWD/build/service_node" \
+            --workdir "$PWD/ios-results" \
+            --config-style "$CFG_STYLE"
+
+      - name: Upload iOS simulator results & pcaps
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-sim-results
+          path: ios-results/
+          retention-days: 7
