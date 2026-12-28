@@ -1,7 +1,7 @@
 ## Messaging layer core: the `MessagingClient` type plus its construction and
 ## lifecycle. The public operations (subscribe / unsubscribe / send) live in
 ## `messaging/api.nim`.
-import std/sequtils, results, chronos, chronicles
+import std/[deques, sequtils, tables], results, chronos, chronicles
 import
   logos_delivery/conf/messaging_conf,
   logos_delivery/api/messaging_client_api,
@@ -15,6 +15,32 @@ import
 
 export messaging_client_api, messaging_conf
 
+const HistoryCursorHintCapacity = 256
+  ## Caps cached cursor timestamps for skipping empty 24h windows on multi-day queries.
+
+type HistoryCursorCache = object
+  ## Bounded FIFO cache of cursor hash -> timestamp hints for multi-day paging.
+  entries: Table[WakuMessageHash, Timestamp] ## Cached timestamp for each cursor hash.
+  order: Deque[WakuMessageHash] ## Insertion order used for FIFO eviction.
+
+func clear(cache: var HistoryCursorCache) =
+  cache.entries.clear()
+  cache.order.clear()
+
+func get(cache: HistoryCursorCache, cursor: WakuMessageHash): Opt[Timestamp] =
+  cache.entries.withValue(cursor, ts):
+    return Opt.some(ts)
+  return Opt.none(Timestamp)
+
+func put(cache: var HistoryCursorCache, cursor: WakuMessageHash, ts: Timestamp) =
+  if cursor in cache.entries:
+    cache.entries[cursor] = ts
+    return
+  while cache.order.len >= HistoryCursorHintCapacity:
+    cache.entries.del(cache.order.popFirst())
+  cache.order.addLast(cursor)
+  cache.entries[cursor] = ts
+
 type MessagingClient* = ref object
   brokerCtx*: BrokerContext
   waku*: Waku ## The Waku kernel this layer drives; read by `messaging/api/*`.
@@ -23,6 +49,8 @@ type MessagingClient* = ref object
   sendService*: SendService
   rateLimitManager*: RateLimitManager
   recvService*: RecvService
+  historyQueryTimeout*: Duration ## Per-Store-request timeout for history queries.
+  historyCursorHints: HistoryCursorCache
   persistencyJob*: persistency.Job
   started*: bool
     ## `start` sets it last and `stop` clears it first. `checkApiAvailability` reads it.
@@ -34,6 +62,22 @@ type MessagingClient* = ref object
   lastSendTimeStampDelta: int64
     ## What the last send added to `lastSendTimeClock` for its stamp: 0 for the
     ## first send of a clock step, then 1, 2, and so on.
+
+func lookupHistoryCursorHint*(
+    self: MessagingClient, cursor: WakuMessageHash
+): Opt[Timestamp] =
+  ## Returns the cached timestamp hint for `cursor`, if present.
+  return self.historyCursorHints.get(cursor)
+
+func rememberHistoryCursorHint*(
+    self: MessagingClient, cursor: WakuMessageHash, ts: Timestamp
+) =
+  ## Records a bounded timestamp hint for `cursor`.
+  self.historyCursorHints.put(cursor, ts)
+
+func clearHistoryCursorHints*(self: MessagingClient) =
+  ## Drops all cached cursor timestamp hints.
+  self.historyCursorHints.clear()
 
 proc nextTimestamp*(self: MessagingClient): Timestamp =
   ## A timestamp for a new message. When the clock gives the reading of the last
@@ -129,6 +173,7 @@ proc new*(T: type MessagingClient, conf: MessagingConf, waku: Waku): Result[T, s
       sendService: sendService,
       rateLimitManager: rateLimitManager,
       recvService: recvService,
+      historyQueryTimeout: backfill.queryTimeout,
       brokerCtx: waku.brokerCtx,
       sendTimeClock: getNowInNanosecondTime,
     )

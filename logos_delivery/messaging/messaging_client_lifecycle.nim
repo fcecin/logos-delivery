@@ -14,7 +14,8 @@ import
   logos_delivery/messaging/rate_limit_manager/rate_limit_manager
 
 # Surfaces the messaging API interface (and its Message* events) to consumers.
-export messaging_client
+export messaging_client except
+  lookupHistoryCursorHint, rememberHistoryCursorHint, clearHistoryCursorHints
 
 const MessagingJobId* = "messaging"
 
@@ -84,6 +85,7 @@ proc stop*(self: MessagingClient) {.async.} =
   await self.sendService.stopSendService()
   await self.rateLimitManager.stop()
   await self.recvService.stopRecvService()
+  self.clearHistoryCursorHints()
   if not self.persistencyJob.isNil():
     let persistency = GetPersistency.request(self.brokerCtx)
     if persistency.isOk():
