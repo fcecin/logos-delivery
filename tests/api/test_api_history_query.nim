@@ -1,6 +1,6 @@
 {.used.}
 
-import std/[algorithm, sequtils, strutils]
+import std/[algorithm, sequtils, sets, strutils]
 import chronos, results, stew/byteutils, testutils/unittests, brokers/broker_context
 import
   logos_delivery,
@@ -106,6 +106,7 @@ proc setupFailoverEnv(): Future[FailoverEnv] {.async.} =
   let goodHash =
     await putStoreMsg(goodStore.driver, shard0, "authentic", BaseTime + 100)
   # This row has its own hash, and it is no answer to a query for `HistoryTopic`.
+  # It is also no answer to a lookup of the hash of the authentic message.
   let spoofedMsg = fakeWakuMessage(
     payload = "spoofed".toBytes(), contentTopic = OtherTopic, ts = BaseTime + 100
   )
@@ -796,3 +797,254 @@ suite "Messaging API queryHistory":
       "after restart"
     )
     check afterRestart.messages.len == 0
+
+suite "Messaging API queryMessage":
+  test "validateQueryMessageHashes checks bounds UTF-8 empty hashes and dedup":
+    var h1, h2: WakuMessageHash
+    h1[0] = 1'u8
+    h2[0] = 2'u8
+
+    var tooMany = newSeq[WakuMessageHash](MaxQueryMessageHashes + 1)
+    for i in 0 ..< tooMany.len:
+      tooMany[i][0] = uint8((i mod 255) + 1)
+      tooMany[i][1] = uint8(i div 255)
+
+    let dedupRes =
+      validateQueryMessageHashes(@[h1, h2, h1], Opt.none(ContentTopic)).expect("dedup")
+    check:
+      dedupRes.unique == @[h1, h2]
+      dedupRes.requested == [h1, h2].toHashSet()
+      validateQueryMessageHashes(
+        tooMany[0 ..< MaxQueryMessageHashes], Opt.none(ContentTopic)
+      )
+        .isOk()
+      "empty" in
+        validateQueryMessageHashes(newSeq[WakuMessageHash](), Opt.none(ContentTopic))
+        .errorOr("")
+      "exceeds" in
+        validateQueryMessageHashes(tooMany, Opt.none(ContentTopic)).errorOr("")
+      "empty" in
+        validateQueryMessageHashes(@[h1, EmptyWakuMessageHash], Opt.none(ContentTopic))
+        .errorOr("")
+      "contentTopic" in
+        validateQueryMessageHashes(@[h1], Opt.some(ContentTopic(""))).errorOr("")
+      "UTF-8" in
+        validateQueryMessageHashes(@[h1], Opt.some(ContentTopic("\xFF\xFE"))).errorOr(
+          ""
+        )
+
+  asyncTest "fetches single and batch messages by hash without live events":
+    let env = await setupHistoryEnv()
+    defer:
+      await env.teardown()
+
+    var emitted = 0
+    let onLive = proc(event: MessageReceivedEvent) {.async: (raises: []).} =
+      inc emitted
+    let listener = MessageReceivedEvent.listen(env.client.waku.brokerCtx, onLive).expect(
+        "listen MessageReceivedEvent"
+      )
+    defer:
+      await MessageReceivedEvent.dropListener(env.client.waku.brokerCtx, listener)
+
+    let h0 = await env.putArchived("hash-msg-0", BaseTime + 1_000)
+    let h1 = await env.putArchived("hash-msg-1", BaseTime + 2_000)
+    var missingHash: WakuMessageHash
+    missingHash[0] = 0xAB'u8
+
+    let foundNoTopic = (await env.client.messagingClient.queryMessage(h0)).expect(
+      "queryMessage no topic"
+    )
+    let foundWithTopic = (
+      await env.client.messagingClient.queryMessage(h0, Opt.some(HistoryTopic))
+    ).expect("queryMessage with topic")
+    let missingRes = (
+      await env.client.messagingClient.queryMessage(missingHash, Opt.some(HistoryTopic))
+    ).expect("queryMessage missing")
+    let batchRes = (
+      await env.client.messagingClient.queryMessages(
+        @[h0, missingHash, h1, h0], Opt.some(HistoryTopic)
+      )
+    ).expect("queryMessages batch")
+    let emptyHashErr =
+      (await env.client.messagingClient.queryMessage(EmptyWakuMessageHash)).errorOr("")
+    let badTopic = await env.client.messagingClient.queryMessage(
+      h0, Opt.some(ContentTopic("not-a-topic"))
+    )
+
+    check:
+      foundNoTopic.isSome()
+      foundWithTopic.isSome()
+      missingRes.isNone()
+      batchRes.mapIt((it.messageHash, string.fromBytes(it.message.payload))).toHashSet() ==
+        [(h0, "hash-msg-0"), (h1, "hash-msg-1")].toHashSet()
+      "must not be empty" in emptyHashErr
+      badTopic.isErr()
+      emitted == 0
+    if foundNoTopic.isSome():
+      check string.fromBytes(foundNoTopic.get().payload) == "hash-msg-0"
+    if foundWithTopic.isSome():
+      check string.fromBytes(foundWithTopic.get().payload) == "hash-msg-0"
+
+    (await env.client.stop()).expect("stop")
+    let stoppedInvalidErr =
+      (await env.client.messagingClient.queryMessage(EmptyWakuMessageHash)).errorOr("")
+    check "node is not started" in stoppedInvalidErr
+
+  asyncTest "routes queryMessage by shard and searches extraListenShards":
+    let store0 = await startTestStore(0'u16)
+    defer:
+      await store0.stopTestStore()
+    let store1 = await startTestStore(1'u16)
+    defer:
+      await store1.stopTestStore()
+
+    var shard0Queries = 0
+    var shard1Queries = 0
+    var lastShard0Limit = Opt.none(uint64)
+    var lastShard1Limit = Opt.none(uint64)
+    var lastShard1Hashes: seq[WakuMessageHash]
+    let orig0 = store0.node.wakuStore.requestHandler
+    store0.node.wakuStore.requestHandler = proc(
+        req: StoreQueryRequest
+    ): Future[StoreQueryResult] {.async, gcsafe.} =
+      inc shard0Queries
+      lastShard0Limit = req.paginationLimit
+      return await orig0(req)
+    let orig1 = store1.node.wakuStore.requestHandler
+    store1.node.wakuStore.requestHandler = proc(
+        req: StoreQueryRequest
+    ): Future[StoreQueryResult] {.async, gcsafe.} =
+      inc shard1Queries
+      lastShard1Limit = req.paginationLimit
+      lastShard1Hashes = req.messageHashes
+      return await orig1(req)
+
+    let client = await startEdgeClient(2'u16, @[0'u16, 1'u16])
+    defer:
+      let closeClient = await client.close()
+      check closeClient.isOk()
+    await client.connectStorePeer(store0, 0'u16)
+    await client.connectStorePeer(store1, 1'u16)
+
+    let shard0Pubsub =
+      RelayShard(clusterId: TestClusterId, shardId: 0'u16).toPubsubTopic()
+    let shard1Pubsub =
+      RelayShard(clusterId: TestClusterId, shardId: 1'u16).toPubsubTopic()
+    let shard0Topic = client.findTopicForShard("msg0", 0'u16)
+    let shard1Topic = client.findTopicForShard("msg1", 1'u16)
+
+    let hOn0 = await putStoreMsg(
+      store0.driver, shard0Pubsub, "on-shard-0", BaseTime + 6_000, shard0Topic
+    )
+    let hOn1 = await putStoreMsg(
+      store1.driver, shard1Pubsub, "on-shard-1", BaseTime + 5_000, shard1Topic
+    )
+
+    # Primary shard resolves hOn1 and exits early without querying extra shard 0.
+    let res = (await client.messagingClient.queryMessage(hOn1, Opt.some(shard1Topic))).expect(
+      "queryMessage shard 1"
+    )
+    check:
+      res.isSome()
+      shard0Queries == 0
+      shard1Queries == 1
+    if res.isSome():
+      check string.fromBytes(res.get().payload) == "on-shard-1"
+
+    # Batch on shard0Topic deduplicates shard 0 and narrows pending on shard 1.
+    let extraBatch = (
+      await client.messagingClient.queryMessages(@[hOn0, hOn1], Opt.some(shard0Topic))
+    ).expect("queryMessages extraListenShards")
+    check:
+      extraBatch.mapIt(it.messageHash).toHashSet() == [hOn0, hOn1].toHashSet()
+      shard0Queries == 1
+      lastShard0Limit == Opt.some(2'u64)
+      lastShard1Limit == Opt.some(1'u64)
+      lastShard1Hashes == @[hOn1]
+
+  asyncTest "queryMessages leaves out a row whose hash is not the hash of its message":
+    let env = await setupHistoryEnv()
+    defer:
+      await env.teardown()
+
+    let good = makeKv(env.pubsubTopic, "good", BaseTime + 10)
+    # The row of a store node that changed the message after it made the hash.
+    var changed = makeKv(env.pubsubTopic, "sent", BaseTime + 20)
+    changed.message = Opt.some(
+      fakeWakuMessage(
+        payload = "changed".toBytes(), contentTopic = HistoryTopic, ts = BaseTime + 20
+      )
+    )
+    var calls = 0
+    env.store.node.wakuStore.requestHandler = proc(
+        req: StoreQueryRequest
+    ): Future[StoreQueryResult] {.async, gcsafe.} =
+      inc calls
+      var rows: seq[WakuMessageKeyValue]
+      for row in [good, changed]:
+        if row.messageHash in req.messageHashes:
+          rows.add(row)
+      return ok(StoreQueryResponse(messages: rows))
+
+    let client = env.client.messagingClient
+    let both = await client.queryMessages(@[good.messageHash, changed.messageHash])
+    let single = await client.queryMessage(changed.messageHash)
+    check:
+      both.isOk()
+      single.isOk()
+      calls == 2
+      env.client.waku.node.wakuStoreClient.backoffOf(env.store.peer.peerId) ==
+        ZeroDuration
+    if both.isOk() and single.isOk():
+      check:
+        both.get().mapIt(it.messageHash) == @[good.messageHash]
+        single.get().isNone()
+
+  asyncTest "queryMessages leaves out a row whose pubsub topic took bytes of the payload":
+    let env = await setupHistoryEnv()
+    defer:
+      await env.teardown()
+
+    let sent = makeKv(env.pubsubTopic, "NOT approved", BaseTime + 10)
+    # The hash is the same, because it has no mark between the two fields.
+    let moved = makeKv(env.pubsubTopic & "NOT ", "approved", BaseTime + 10)
+    check moved.messageHash == sent.messageHash
+    env.store.node.wakuStore.requestHandler = proc(
+        req: StoreQueryRequest
+    ): Future[StoreQueryResult] {.async, gcsafe.} =
+      return ok(StoreQueryResponse(messages: @[moved]))
+
+    let client = env.client.messagingClient
+    let ofShard = await client.queryMessage(sent.messageHash, Opt.some(HistoryTopic))
+    let ofAnyShard = await client.queryMessage(sent.messageHash)
+    check:
+      ofShard.isOk()
+      ofAnyShard.isOk()
+    if ofShard.isOk() and ofAnyShard.isOk():
+      check:
+        ofShard.get().isNone()
+        ofAnyShard.get().isNone()
+
+  asyncTest "fails over from a Store peer that answers with another hash and fails closed on wrong shard":
+    let env = await setupFailoverEnv()
+    defer:
+      await env.teardown()
+
+    let msgOpt = (
+      await env.client.messagingClient.queryMessage(
+        env.goodHash, Opt.some(HistoryTopic)
+      )
+    ).expect("failover to good store")
+    check:
+      msgOpt.isSome()
+      env.badHits == 1
+    if msgOpt.isSome():
+      check string.fromBytes(msgOpt.get().payload) == "authentic"
+
+    await env.client.connectStorePeer(env.goodStore, 0'u16)
+    let shard1Topic = env.client.findTopicForShard("missing-msg", 1'u16)
+    let noShardPeerErr = (
+      await env.client.messagingClient.queryMessage(env.goodHash, Opt.some(shard1Topic))
+    ).errorOr("")
+    check "no store peer available for shard" in noShardPeerErr
