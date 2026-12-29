@@ -1,7 +1,7 @@
 ## Messaging layer API: history query operations.
 {.push raises: [].}
 
-import std/[algorithm, unicode], chronos, results
+import std/[algorithm, sets, unicode], chronos, results
 import
   logos_delivery/api/types,
   logos_delivery/messaging/messaging_client,
@@ -10,6 +10,7 @@ import
 
 const
   HistoryPageSize*: uint64 = DefaultPageSize
+  MaxQueryMessageHashes* = int(MaxPageSize)
   MaxHistoryQueryDays* = 30
   MaxHistoryQueryRange*: Timestamp = chronos.days(MaxHistoryQueryDays).nanos
   MaxStatelessScanPagesPerWindow = 16
@@ -337,3 +338,128 @@ proc queryHistory*(
       return ok(HistoryPage(messages: messages, cursor: Opt.some(nextCursor)))
 
   return ok(HistoryPage(messages: messages, cursor: Opt.none(HistoryCursor)))
+
+func validateQueryMessageHashes(
+    messageHashes: openArray[WakuMessageHash], contentTopic: Opt[ContentTopic]
+): Result[
+    tuple[unique: seq[WakuMessageHash], requested: HashSet[WakuMessageHash]], string
+] =
+  if messageHashes.len == 0:
+    return err("messageHashes must not be empty")
+  if messageHashes.len > MaxQueryMessageHashes:
+    return err("messageHashes exceeds " & $MaxQueryMessageHashes)
+  if contentTopic.isSome():
+    let topic = contentTopic.get()
+    if topic.len == 0:
+      return err("contentTopic must not be empty")
+    if validateUtf8(topic) != -1:
+      return err("contentTopic is not valid UTF-8")
+
+  var unique = newSeqOfCap[WakuMessageHash](messageHashes.len)
+  var requested = initHashSet[WakuMessageHash]()
+  for msgHash in messageHashes:
+    if msgHash == EmptyWakuMessageHash:
+      return err("messageHash must not be empty")
+    if msgHash notin requested:
+      requested.incl(msgHash)
+      unique.add(msgHash)
+  return ok((unique: unique, requested: requested))
+
+func validateQueriedMessages(
+    requested: HashSet[WakuMessageHash], resp: StoreQueryResponse
+): Result[seq[HistoryMessage], string] =
+  if resp.messages.len > requested.len:
+    return err("store returned more messages than requested")
+
+  var found = newSeqOfCap[HistoryMessage](resp.messages.len)
+  var seen = initHashSet[WakuMessageHash]()
+  for item in resp.messages:
+    if item.messageHash notin requested:
+      return err("store row message hash not requested")
+    if item.messageHash in seen:
+      return err("store returned duplicate message hash")
+    let pubsubTopic = item.pubsubTopic.valueOr:
+      return err("store row without a pubsub topic")
+    let msg = item.message.valueOr:
+      return err("store row without a message")
+    if computeMessageHash(pubsubTopic, msg) != item.messageHash:
+      return err("store row message hash mismatch")
+    seen.incl(item.messageHash)
+    found.add(HistoryMessage(messageHash: item.messageHash, message: msg))
+
+  if resp.paginationCursor.isSome() and found.len < requested.len:
+    return err("store truncated message hash query")
+  return ok(found)
+
+proc queryMessagesOnce(
+    self: MessagingClient,
+    hashes: seq[WakuMessageHash],
+    requested: HashSet[WakuMessageHash],
+    shards: seq[PubsubTopic],
+    stopEpoch: uint64,
+): Future[Result[seq[HistoryMessage], string]] {.async.} =
+  let req = StoreQueryRequest(
+    includeData: true,
+    messageHashes: hashes,
+    paginationLimit: Opt.some(uint64(hashes.len)),
+  )
+
+  var validatedRows: seq[HistoryMessage]
+  let validator: StoreResponseValidator = proc(
+      resp: StoreQueryResponse
+  ): Result[void, string] {.gcsafe, raises: [].} =
+    let rows = ?validateQueriedMessages(requested, resp)
+    validatedRows = rows
+    return ok()
+
+  let _ = ?await self.runTrackedStoreQuery(req, stopEpoch, shards, validator)
+  return ok(validatedRows)
+
+proc queryMessages*(
+    self: MessagingClient,
+    messageHashes: seq[WakuMessageHash],
+    contentTopic = Opt.none(ContentTopic),
+): Future[Result[seq[HistoryMessage], string]] {.async.} =
+  ## Fetches up to `MaxQueryMessageHashes` messages by message hash.
+  ## Pass `contentTopic` to ask the store peers of its shard first (`none` by default).
+  ## Queries Store directly without Mix and requires no active subscription.
+  ## Missing hashes are omitted and result order is not guaranteed.
+  ?self.checkApiAvailability()
+  let (unique, requested) = ?validateQueryMessageHashes(messageHashes, contentTopic)
+  let stopEpoch = self.historyStopEpoch
+
+  if contentTopic.isNone():
+    return await self.queryMessagesOnce(unique, requested, @[], stopEpoch)
+
+  let shards = ?self.waku.resolveContentTopicShards(contentTopic.get())
+  var pending = unique
+  var pendingSet = requested
+  var found = newSeqOfCap[HistoryMessage](unique.len)
+
+  for shard in shards:
+    let rows = ?await self.queryMessagesOnce(pending, pendingSet, @[shard], stopEpoch)
+    for row in rows:
+      pendingSet.excl(row.messageHash)
+      found.add(row)
+    if pendingSet.len == 0:
+      break
+    if pendingSet.len < pending.len:
+      var remaining = newSeqOfCap[WakuMessageHash](pendingSet.len)
+      for msgHash in pending:
+        if msgHash in pendingSet:
+          remaining.add(msgHash)
+      pending = remaining
+
+  return ok(found)
+
+proc queryMessage*(
+    self: MessagingClient,
+    messageHash: WakuMessageHash,
+    contentTopic = Opt.none(ContentTopic),
+): Future[Result[Opt[WakuMessage], string]] {.async.} =
+  ## Fetches a single message by message hash, returning `none` if absent.
+  ## Pass `contentTopic` to ask the store peers of its shard first (`none` by default).
+  let rows = ?await self.queryMessages(@[messageHash], contentTopic)
+  if rows.len == 0:
+    return ok(Opt.none(WakuMessage))
+  return ok(Opt.some(rows[0].message))
