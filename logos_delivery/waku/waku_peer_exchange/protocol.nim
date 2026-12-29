@@ -175,7 +175,14 @@ proc pingCache(wpx: WakuPeerExchange) {.async: (raises: [CancelledError]).} =
   ## Keeps the entries that answer and drops the others.
   let peerIds = toSeq(wpx.enrCache.keys)
   let pings = peerIds.mapIt(wpx.ping(wpx.enrCache.getOrDefault(it).record))
-  await allFutures(pings)
+  try:
+    await allFutures(pings)
+  except CancelledError as exc:
+    for pingFut in pings:
+      if not pingFut.finished():
+        pingFut.cancelSoon()
+    let _ = await noCancel allFinished(pings)
+    raise exc
   var dropped = 0
   for i, peerId in peerIds:
     if peerId notin wpx.enrCache:

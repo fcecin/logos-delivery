@@ -4,14 +4,16 @@ import results, std/[sets, sequtils], testutils/unittests, chronos, libp2p/crypt
 
 import
   logos_delivery/waku/[
+    node/delivery_dialer,
     node/peer_manager,
+    waku_node,
     waku_core,
     waku_store,
     waku_store/client,
     waku_store/rpc_codec,
     common/paging,
   ],
-  ../testlib/[wakucore, testasync, futures, fake_tcp_server],
+  ../testlib/[wakucore, wakunode, testasync, futures, fake_tcp_server],
   ./store_utils
 
 type FakeStore = ref object ## A store node that counts its queries.
@@ -822,3 +824,63 @@ suite "Store Client - response size":
       fits.isOk()
 
     await allFutures(clientSwitch.stop(), serverSwitch.stop())
+
+suite "Store Client aborted dial backoff":
+  asyncTest "queryToAny skips failure backoff when dials are aborted":
+    let store = await newFakeStore()
+    let clientNode = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
+    clientNode.mountStoreClient()
+    clientNode.wakuStoreClient.failedPeerInitialBackoff = chronos.minutes(5)
+    await clientNode.start()
+    defer:
+      await allFutures(clientNode.stop(), store.switch.stop())
+
+    clientNode.switch.addStorePeer(store)
+    clientNode.switch.abortDials()
+    let abortedRes =
+      await clientNode.wakuStoreClient.queryToAny(StoreQueryRequest(includeData: false))
+    check:
+      abortedRes.isErr()
+      abortedRes.error.kind == ErrorCode.PEER_DIAL_FAILURE
+
+    # An aborted dial must not record a 5 minute backoff against this peer.
+    clientNode.switch.resumeDials()
+    let resumedRes =
+      await clientNode.wakuStoreClient.queryToAny(StoreQueryRequest(includeData: false))
+    check:
+      resumedRes.isOk()
+      store.queries == 1
+
+  asyncTest "cancelled query resets stalled store stream promptly":
+    let
+      stalledServer = newTestSwitch()
+      requestSeen = newAsyncEvent()
+      streamClosed = newAsyncEvent()
+    proc stall(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+      try:
+        discard await conn.readLp(DefaultMaxQuerySize)
+        requestSeen.fire()
+        var buf = newSeq[byte](1)
+        discard await conn.readOnce(addr buf[0], 1)
+      except LPStreamError:
+        discard
+      streamClosed.fire()
+      await conn.close()
+
+    stalledServer.mount(LPProtocol.new(codecs = @[WakuStoreCodec], handler = stall))
+    let clientNode = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
+    clientNode.mountStoreClient()
+    await allFutures(stalledServer.start(), clientNode.start())
+    defer:
+      await allFutures(clientNode.stop(), stalledServer.stop())
+
+    let peerInfo = stalledServer.peerInfo.toRemotePeerInfo()
+    peerInfo.protocols = @[WakuStoreCodec]
+    clientNode.switch.peerStore.addPeer(peerInfo)
+
+    let query =
+      clientNode.wakuStoreClient.queryToAny(StoreQueryRequest(includeData: false))
+    check await requestSeen.wait().withTimeout(chronos.seconds(5))
+
+    await query.cancelAndWait()
+    check await streamClosed.wait().withTimeout(chronos.seconds(5))

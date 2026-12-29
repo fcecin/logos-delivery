@@ -227,9 +227,12 @@ method start*(self: WakuRendezVous) {.async: (raises: [CancelledError]).} =
   info "Waku rendezvous discovery started"
 
 method stop*(self: WakuRendezVous) {.async: (raises: []).} =
+  if not self.started:
+    return
   self.started = false
   if not self.periodicRegistrationFut.isNil():
     await self.periodicRegistrationFut.cancelAndWait()
+    self.periodicRegistrationFut = nil
 
   # Stop the parent GenericRendezVous (stops the register deletion loop)
   await procCall GenericRendezVous[WakuPeerRecord](self).stop()

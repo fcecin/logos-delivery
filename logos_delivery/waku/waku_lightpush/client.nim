@@ -45,8 +45,12 @@ proc sendPushRequest(
         PublishLocalErrorCode.DialFailure,
       )
 
+  var replied = false
   defer:
-    await connection.closeWithEOF()
+    if replied:
+      await connection.closeWithEOF()
+    else:
+      await noCancel connection.reset()
 
   try:
     await connection.writeLP(req.encode())
@@ -90,6 +94,7 @@ proc sendPushRequest(
       PublishLocalErrorCode.ResponseRequestIdMismatch,
     )
 
+  replied = true
   return toPushResult(response)
 
 proc publish*(

@@ -8,8 +8,11 @@ import
   libp2p/switch,
   libp2p/peerId,
   libp2p/crypto/crypto,
+  libp2p/protocols/protocol,
+  libp2p/stream/connection,
   eth/common/keys,
-  eth/p2p/discoveryv5/enr
+  eth/p2p/discoveryv5/enr,
+  brokers/broker_context
 import
   logos_delivery/waku/[
     waku_node,
@@ -274,6 +277,49 @@ procSuite "Waku Metadata Protocol":
       node2.peerManager
         .selectPeer(WakuLightPushCodec, Opt.some(PubsubTopic("/waku/2/rs/10/1")))
         .isSome()
+
+  asyncTest "cancelled request resets stalled stream without waiting for EOF":
+    let
+      requestSeen = newAsyncEvent()
+      release = newAsyncEvent()
+
+    proc hold(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+      try:
+        discard await conn.readLp(1024)
+      except LPStreamError:
+        return
+      requestSeen.fire()
+      await release.wait()
+      await conn.close()
+
+    var stalledNode, clientNode: WakuNode
+    lockNewGlobalBrokerContext:
+      stalledNode = newTestWakuNode(generateSecp256k1Key(), clusterId = 10)
+    lockNewGlobalBrokerContext:
+      clientNode = newTestWakuNode(generateSecp256k1Key(), clusterId = 10)
+    stalledNode.switch.mount(
+      LPProtocol.new(codecs = @[WakuMetadataCodec], handler = hold)
+    )
+    require clientNode.mountMetadata(10, @[]).isOk()
+    await allFutures(stalledNode.start(), clientNode.start())
+    defer:
+      release.fire()
+      await allFutures(stalledNode.stop(), clientNode.stop())
+
+    let connOpt = await clientNode.peerManager.dialPeer(
+      stalledNode.switch.peerInfo.toRemotePeerInfo(), WakuMetadataCodec
+    )
+    require connOpt.isSome()
+
+    let reqFut = clientNode.wakuMetadata.request(connOpt.get())
+    let seen = await requestSeen.wait().withTimeout(chronos.seconds(5))
+    check seen
+
+    reqFut.cancelSoon()
+    let finished = await reqFut.join().withTimeout(chronos.seconds(2))
+    check:
+      finished
+      reqFut.cancelled()
 
 suite "Waku Metadata - shards on the wire":
   test "the decoder reads the shards of each writer":

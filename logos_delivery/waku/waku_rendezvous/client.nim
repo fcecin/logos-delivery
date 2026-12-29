@@ -55,7 +55,7 @@ proc mixPubKeyFromHex*(mixKey: string): Opt[Curve25519Key] =
 
 proc requestAll*(
     self: WakuRendezVousClient
-): Future[Result[void, string]] {.async: (raises: []).} =
+): Future[Result[void, string]] {.async: (raises: [CancelledError]).} =
   trace "Waku rendezvous client requests started"
 
   let namespace = computeMixNamespace(self.clusterId)
@@ -68,6 +68,8 @@ proc requestAll*(
   try:
     # Use the libp2p rendezvous request method
     records = await requestRecords(self.rdv, namespace, PeersRequestedCount, rpi.peerId)
+  except CancelledError as exc:
+    raise exc
   except CatchableError as e:
     return err("rendezvous request failed: " & e.msg)
 
@@ -171,5 +173,6 @@ proc isRunning*(self: WakuRendezVousClient): bool =
 proc stopWait*(self: WakuRendezVousClient) {.async: (raises: []).} =
   if not self.periodicRequestFut.isNil():
     await self.periodicRequestFut.cancelAndWait()
+    self.periodicRequestFut = nil
 
   info "Waku rendezvous client stopped"

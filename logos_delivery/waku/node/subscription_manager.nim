@@ -229,6 +229,8 @@ proc unsubscribeShard*(
     self.edgeFilterWakeup.fire()
     if shardEmpty:
       self.shards.del(shard)
+      if isNil(self.edgeFilterSubLoopFut):
+        self.edgeFilterSubStates.del(shard)
       if not isNil(self.node.wakuRelay):
         discard self.node.doRelayUnsubscribe(shard)
   return ok()
@@ -282,6 +284,8 @@ proc unsubscribe*(
     self.edgeFilterWakeup.fire()
     if shardEmpty:
       self.shards.del(shard)
+      if isNil(self.edgeFilterSubLoopFut):
+        self.edgeFilterSubStates.del(shard)
       if not isNil(self.node.wakuRelay):
         discard self.node.doRelayUnsubscribe(shard)
     ContentTopicUnsubscribedEvent.emit(self.node.brokerCtx, shard, contentTopic)
@@ -410,8 +414,11 @@ proc removePeer(self: SubscriptionManager, shard: PubsubTopic, peerId: PeerId) =
       self.shards.withValue(shard, sub):
         let ct = toSeq(sub.contentTopics)
         if ct.len > 0:
-          proc doUnsubscribe() {.async.} =
-            discard await self.node.wakuFilterClient.unsubscribe(peer, shard, ct)
+          proc doUnsubscribe() {.async: (raises: []).} =
+            try:
+              discard await self.node.wakuFilterClient.unsubscribe(peer, shard, ct)
+            except CancelledError:
+              discard
 
           asyncSpawn doUnsubscribe()
 
@@ -553,16 +560,21 @@ proc edgeFilterConnectionLoop(self: SubscriptionManager) {.async.} =
     var alive = initHashSet[PeerId]()
 
     if connected.len > 0:
-      var pingTasks: seq[(PeerId, Future[FilterSubscribeResult])]
+      var pingTasks:
+        seq[(PeerId, Future[FilterSubscribeResult].Raising([CancelledError]))]
       for peer in connected.values:
         pingTasks.add(
           (peer.peerId, self.node.wakuFilterClient.ping(peer, EdgeFilterPingTimeout))
         )
 
-      await allFutures(pingTasks.mapIt(it[1]))
+      try:
+        await allFutures(pingTasks.mapIt(it[1]))
+      except CancelledError as exc:
+        await noCancel allFutures(pingTasks.mapIt(it[1].cancelAndWait()))
+        raise exc
 
       for (peerId, task) in pingTasks:
-        if task.read().isOk():
+        if task.completed() and task.value().isOk():
           alive.incl(peerId)
 
     var changed = false
@@ -715,6 +727,8 @@ proc edgeFilterSubLoop(self: SubscriptionManager) {.async.} =
         allShards.incl(shard)
     for shard in lastSynced.keys:
       allShards.incl(shard)
+    for shard in self.edgeFilterSubStates.keys:
+      allShards.incl(shard)
 
     trace "edgeFilterSubLoop: desired state", numShards = newSynced.len
 
@@ -763,7 +777,9 @@ proc edgeFilterSubLoop(self: SubscriptionManager) {.async.} =
 
         if addedTopics.len > 0 or removedTopics.len > 0:
           for peer in state.peers:
-            asyncSpawn self.syncFilterDeltas(peer, shard, addedTopics, removedTopics)
+            state.pending.add(
+              self.syncFilterDeltas(peer, shard, addedTopics, removedTopics)
+            )
 
         if shard notin newSynced:
           shardsToDelete.add(shard)
@@ -847,12 +863,15 @@ proc startEdgeFilterLoops(self: SubscriptionManager): Result[void, string] =
 
   self.edgeFilterSubLoopFut = self.edgeFilterSubLoop()
   self.edgeFilterConnectionLoopFut = self.edgeFilterConnectionLoop()
+  if self.shards.len > 0:
+    # A restarted edge must reconcile its kept subscriptions right away.
+    self.edgeFilterWakeup.fire()
   return ok()
 
-proc stopEdgeFilterLoops(self: SubscriptionManager) {.async: (raises: []).} =
+proc stopEdgeFilterLoops*(self: SubscriptionManager) {.async: (raises: []).} =
   ## Stop the edge filter orchestration loops and clean up pending futures.
   if isNil(self.edgeFilterSubLoopFut):
-    # Not started, or `pauseEdgeFilter` stopped them already.
+    # Not started, or stopped already.
     return
 
   await self.edgeFilterSubLoopFut.cancelAndWait()
@@ -862,10 +881,15 @@ proc stopEdgeFilterLoops(self: SubscriptionManager) {.async: (raises: []).} =
     await self.edgeFilterConnectionLoopFut.cancelAndWait()
     self.edgeFilterConnectionLoopFut = nil
 
-  for shard, state in self.edgeFilterSubStates:
+  # Snapshot pending futures before awaiting so unsubscribe stays safe.
+  var pending: seq[Future[void]]
+  for state in self.edgeFilterSubStates.mvalues:
     for fut in state.pending:
       if not fut.finished:
-        await fut.cancelAndWait()
+        pending.add(fut)
+    state.pending.setLen(0)
+  if pending.len > 0:
+    await cancelAndWait(pending)
 
   # A stopped edge has no filter peer, so each shard reports UNHEALTHY, as
   # `WakuRelay.stop` does for the relay. A restart tries the configured filter
@@ -877,35 +901,39 @@ proc stopEdgeFilterLoops(self: SubscriptionManager) {.async: (raises: []).} =
     state.staticFilterPeerTries = 0
     self.updateShardHealth(shard, state)
 
-  await WakuPeerEvent.dropListener(self.node.brokerCtx, self.peerEventListener)
+  let peerEventListener = self.peerEventListener
+  self.peerEventListener.reset()
+  await WakuPeerEvent.dropListener(self.node.brokerCtx, peerEventListener)
 
 proc start*(self: SubscriptionManager): Result[void, string] =
-  let edgeShardHealthRes = RequestEdgeShardHealth.setProvider(
-    self.node.brokerCtx,
-    proc(shard: PubsubTopic): Result[RequestEdgeShardHealth, string] =
-      self.edgeFilterSubStates.withValue(shard, state):
-        return ok(RequestEdgeShardHealth(health: state.currentHealth))
-      return ok(RequestEdgeShardHealth(health: TopicHealth.NOT_SUBSCRIBED)),
-  )
-  self.ownsEdgeShardHealthProvider = edgeShardHealthRes.isOk()
-  if edgeShardHealthRes.isErr():
-    error "Can't set provider for RequestEdgeShardHealth",
-      error = edgeShardHealthRes.error
+  if not self.ownsEdgeShardHealthProvider:
+    let edgeShardHealthRes = RequestEdgeShardHealth.setProvider(
+      self.node.brokerCtx,
+      proc(shard: PubsubTopic): Result[RequestEdgeShardHealth, string] =
+        self.edgeFilterSubStates.withValue(shard, state):
+          return ok(RequestEdgeShardHealth(health: state.currentHealth))
+        return ok(RequestEdgeShardHealth(health: TopicHealth.NOT_SUBSCRIBED)),
+    )
+    self.ownsEdgeShardHealthProvider = edgeShardHealthRes.isOk()
+    if edgeShardHealthRes.isErr():
+      error "Can't set provider for RequestEdgeShardHealth",
+        error = edgeShardHealthRes.error
 
-  let edgeFilterPeerCountRes = RequestEdgeFilterPeerCount.setProvider(
-    self.node.brokerCtx,
-    proc(): Result[RequestEdgeFilterPeerCount, string] =
-      var minPeers = high(int)
-      for state in self.edgeFilterSubStates.values:
-        minPeers = min(minPeers, state.peers.len)
-      if minPeers == high(int):
-        minPeers = 0
-      return ok(RequestEdgeFilterPeerCount(peerCount: minPeers)),
-  )
-  self.ownsEdgeFilterPeerCountProvider = edgeFilterPeerCountRes.isOk()
-  if edgeFilterPeerCountRes.isErr():
-    error "Can't set provider for RequestEdgeFilterPeerCount",
-      error = edgeFilterPeerCountRes.error
+  if not self.ownsEdgeFilterPeerCountProvider:
+    let edgeFilterPeerCountRes = RequestEdgeFilterPeerCount.setProvider(
+      self.node.brokerCtx,
+      proc(): Result[RequestEdgeFilterPeerCount, string] =
+        var minPeers = high(int)
+        for state in self.edgeFilterSubStates.values:
+          minPeers = min(minPeers, state.peers.len)
+        if minPeers == high(int):
+          minPeers = 0
+        return ok(RequestEdgeFilterPeerCount(peerCount: minPeers)),
+    )
+    self.ownsEdgeFilterPeerCountProvider = edgeFilterPeerCountRes.isOk()
+    if edgeFilterPeerCountRes.isErr():
+      error "Can't set provider for RequestEdgeFilterPeerCount",
+        error = edgeFilterPeerCountRes.error
 
   # Start Edge workers only when we are in Edge mode (relay not mounted)
   # AND the filter client is mounted (otherwise the loops have nothing

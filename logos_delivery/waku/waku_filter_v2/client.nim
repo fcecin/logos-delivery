@@ -31,7 +31,7 @@ proc sendSubscribeRequest(
     wfc: WakuFilterClient,
     servicePeer: RemotePeerInfo,
     filterSubscribeRequest: FilterSubscribeRequest,
-): Future[FilterSubscribeResult] {.async: (raises: []).} =
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
   trace "Sending filter subscribe request",
     peerId = servicePeer.peerId, filterSubscribeRequest
 
@@ -42,6 +42,8 @@ proc sendSubscribeRequest(
       trace "Failed to dial filter service peer", servicePeer
       logos_delivery_filter_errors.inc(labelValues = [dialFailure])
       return err(FilterSubscribeError.peerDialFailure($servicePeer))
+  except CancelledError as exc:
+    raise exc
   except CatchableError:
     let errMsg = "failed to dialPeer: " & getCurrentExceptionMsg()
     trace "failed to dialPeer", error = getCurrentExceptionMsg()
@@ -49,12 +51,18 @@ proc sendSubscribeRequest(
     return err(FilterSubscribeError.badResponse(errMsg))
 
   let connection = connOpt.get()
+  var replied = false
 
   defer:
-    await connection.closeWithEOF()
+    if replied:
+      await connection.closeWithEOF()
+    else:
+      await noCancel connection.reset()
 
   try:
     await connection.writeLP(filterSubscribeRequest.encode())
+  except CancelledError as exc:
+    raise exc
   except CatchableError:
     let errMsg =
       "exception in waku_filter_v2 client writeLP: " & getCurrentExceptionMsg()
@@ -65,6 +73,8 @@ proc sendSubscribeRequest(
   var respBuf: seq[byte]
   try:
     respBuf = await connection.readLp(DefaultMaxSubscribeResponseSize)
+  except CancelledError as exc:
+    raise exc
   except CatchableError:
     let errMsg =
       "exception in waku_filter_v2 client readLp: " & getCurrentExceptionMsg()
@@ -84,6 +94,8 @@ proc sendSubscribeRequest(
     logos_delivery_filter_errors.inc(labelValues = [requestIdMismatch])
     return err(FilterSubscribeError.badResponse(requestIdMismatch))
 
+  replied = true
+
   if response.statusCode != 200:
     trace "Filter subscribe error response", servicePeer, response
     logos_delivery_filter_errors.inc(labelValues = [errorResponse])
@@ -98,18 +110,22 @@ proc sendSubscribeRequest(
 
 proc ping*(
     wfc: WakuFilterClient, servicePeer: RemotePeerInfo, timeout = chronos.seconds(0)
-): Future[FilterSubscribeResult] {.async.} =
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
   debug "Sending ping", servicePeer = shortLog($servicePeer)
   let requestId = generateRequestId(wfc.rng)
   let filterSubscribeRequest = FilterSubscribeRequest.ping(requestId)
 
   if timeout > chronos.seconds(0):
     let fut = wfc.sendSubscribeRequest(servicePeer, filterSubscribeRequest)
-    if not await fut.withTimeout(timeout):
-      return err(
-        FilterSubscribeError.parse(uint32(FilterSubscribeErrorKind.PEER_DIAL_FAILURE))
-      )
-    return fut.read()
+    try:
+      if not await fut.withTimeout(timeout):
+        return err(
+          FilterSubscribeError.parse(uint32(FilterSubscribeErrorKind.PEER_DIAL_FAILURE))
+        )
+      return fut.value()
+    finally:
+      if not fut.finished():
+        await noCancel fut.cancelAndWait()
 
   return await wfc.sendSubscribeRequest(servicePeer, filterSubscribeRequest)
 
@@ -118,7 +134,7 @@ proc subscribe*(
     servicePeer: RemotePeerInfo,
     pubsubTopic: PubsubTopic,
     contentTopics: ContentTopic | seq[ContentTopic],
-): Future[FilterSubscribeResult] {.async: (raises: []).} =
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
   var contentTopicSeq: seq[ContentTopic]
   when contentTopics is seq[ContentTopic]:
     contentTopicSeq = contentTopics
@@ -141,7 +157,7 @@ proc unsubscribe*(
     servicePeer: RemotePeerInfo,
     pubsubTopic: PubsubTopic,
     contentTopics: ContentTopic | seq[ContentTopic],
-): Future[FilterSubscribeResult] {.async: (raises: []).} =
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
   var contentTopicSeq: seq[ContentTopic]
   when contentTopics is seq[ContentTopic]:
     contentTopicSeq = contentTopics
@@ -161,7 +177,7 @@ proc unsubscribe*(
 
 proc unsubscribeAll*(
     wfc: WakuFilterClient, servicePeer: RemotePeerInfo
-): Future[FilterSubscribeResult] {.async: (raises: []).} =
+): Future[FilterSubscribeResult] {.async: (raises: [CancelledError]).} =
   let requestId = generateRequestId(wfc.rng)
   let filterSubscribeRequest =
     FilterSubscribeRequest.unsubscribeAll(requestId = requestId)
@@ -178,8 +194,11 @@ proc initProtocolHandler(wfc: WakuFilterClient) =
       var buf: seq[byte]
       try:
         buf = await conn.readLp(int(DefaultMaxPushSize))
-      except CancelledError, LPStreamError:
+      except CancelledError:
+        return
+      except LPStreamError:
         debug "Error while reading conn", error = getCurrentExceptionMsg()
+        return
 
       let msgPush = MessagePush.decode(buf).valueOr:
         debug "Failed to decode message push", peerId = conn.peerId, error = $error

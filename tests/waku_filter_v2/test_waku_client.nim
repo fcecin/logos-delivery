@@ -2644,3 +2644,99 @@ suite "Waku Filter - End to End":
           ]
         )
       ).allIt(not it.read())
+
+    asyncTest "cancelled subscribe resets stalled stream without waiting for EOF":
+      let requestSeen = newAsyncEvent()
+      let release = newAsyncEvent()
+
+      proc hold(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+        try:
+          discard await conn.readLp(DefaultMaxSubscribeResponseSize)
+        except LPStreamError:
+          return
+        requestSeen.fire()
+        await release.wait()
+        await conn.close()
+
+      let silentSwitch = newStandardSwitch()
+      let silentClientSwitch = newStandardSwitch()
+      silentSwitch.mount(
+        LPProtocol.new(codecs = @[WakuFilterSubscribeCodec], handler = hold)
+      )
+      let silentClient = await newTestWakuFilterClient(silentClientSwitch)
+      await allFutures(silentSwitch.start(), silentClientSwitch.start())
+      defer:
+        release.fire()
+        await allFutures(
+          silentClient.stop(), silentSwitch.stop(), silentClientSwitch.stop()
+        )
+
+      let subFut = silentClient.subscribe(
+        silentSwitch.peerInfo.toRemotePeerInfo(), pubsubTopic, contentTopicSeq
+      )
+      let seen = await requestSeen.wait().withTimeout(FUTURE_TIMEOUT)
+      check seen
+
+      subFut.cancelSoon()
+      let finished = await subFut.join().withTimeout(chronos.seconds(2))
+      check:
+        finished
+        subFut.cancelled()
+
+    asyncTest "cancelled timed ping resets stalled stream without leaking request":
+      let requestSeen = newAsyncEvent()
+      let streamClosed = newAsyncEvent()
+
+      proc holdPing(
+          conn: Connection, proto: string
+      ) {.async: (raises: [CancelledError]).} =
+        try:
+          discard await conn.readLp(DefaultMaxSubscribeResponseSize)
+          requestSeen.fire()
+          var b = newSeq[byte](1)
+          discard await conn.readOnce(addr b[0], 1)
+        except LPStreamError:
+          discard
+        streamClosed.fire()
+        await conn.close()
+
+      let silentSwitch = newStandardSwitch()
+      let silentClientSwitch = newStandardSwitch()
+      silentSwitch.mount(
+        LPProtocol.new(codecs = @[WakuFilterSubscribeCodec], handler = holdPing)
+      )
+      let silentClient = await newTestWakuFilterClient(silentClientSwitch)
+      await allFutures(silentSwitch.start(), silentClientSwitch.start())
+      defer:
+        await allFutures(
+          silentClient.stop(), silentSwitch.stop(), silentClientSwitch.stop()
+        )
+
+      let pingFut = silentClient.ping(
+        silentSwitch.peerInfo.toRemotePeerInfo(), timeout = chronos.seconds(30)
+      )
+      check await requestSeen.wait().withTimeout(FUTURE_TIMEOUT)
+
+      await pingFut.cancelAndWait()
+      check await streamClosed.wait().withTimeout(chronos.seconds(3))
+
+    asyncTest "closing push stream before payload does not count decode failure":
+      let
+        peerSwitch = newStandardSwitch()
+        pushClientSwitch = newStandardSwitch()
+        pushClient = await newTestWakuFilterClient(pushClientSwitch)
+      await allFutures(peerSwitch.start(), pushClientSwitch.start())
+      defer:
+        await allFutures(pushClient.stop(), peerSwitch.stop(), pushClientSwitch.stop())
+
+      logos_delivery_filter_errors.inc(0, labelValues = [decodeRpcFailure])
+      let errorsBefore = logos_delivery_filter_errors.value([decodeRpcFailure])
+      let stream = await peerSwitch.dial(
+        pushClientSwitch.peerInfo.peerId, pushClientSwitch.peerInfo.addrs,
+        WakuFilterPushCodec,
+      )
+      await stream.close()
+      checkUntilTimeout:
+        stream.closed
+      let errorsAfter = logos_delivery_filter_errors.value([decodeRpcFailure])
+      check errorsAfter == errorsBefore

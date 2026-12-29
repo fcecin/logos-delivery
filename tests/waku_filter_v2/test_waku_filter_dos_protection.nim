@@ -125,7 +125,8 @@ suite "Waku Filter - DOS protection":
     # Avoid using tiny sleeps to control refill behavior: CI scheduling can
     # oversleep and mint additional tokens. Instead, issue a small burst of
     # subscribe requests and require at least one TOO_MANY_REQUESTS.
-    var c1SubscribeFutures = newSeq[Future[FilterSubscribeResult]]()
+    var c1SubscribeFutures =
+      newSeq[Future[FilterSubscribeResult].Raising([CancelledError])]()
     for i in 0 ..< 6:
       c1SubscribeFutures.add(
         client1.wakuFilterClient.subscribe(
@@ -147,7 +148,8 @@ suite "Waku Filter - DOS protection":
     check (await client2.subscribe(serverRemotePeerInfo, pubsubTopic, contentTopicSeq)) ==
       Opt.none(FilterSubscribeErrorKind)
 
-    var c2SubscribeFutures = newSeq[Future[FilterSubscribeResult]]()
+    var c2SubscribeFutures =
+      newSeq[Future[FilterSubscribeResult].Raising([CancelledError])]()
     for i in 0 ..< 6:
       c2SubscribeFutures.add(
         client2.wakuFilterClient.subscribe(
@@ -212,7 +214,7 @@ suite "Waku Filter - DOS protection":
     # CI can oversleep / schedule slowly, which can mint extra tokens between
     # requests. To make the test robust, issue a small burst of pings and
     # require at least one TOO_MANY_REQUESTS response.
-    var pingFutures = newSeq[Future[FilterSubscribeResult]]()
+    var pingFutures = newSeq[Future[FilterSubscribeResult].Raising([CancelledError])]()
     for i in 0 ..< 9:
       pingFutures.add(client1.wakuFilterClient.ping(serverRemotePeerInfo))
 

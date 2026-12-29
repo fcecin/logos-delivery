@@ -3,6 +3,7 @@ import libp2p/crypto/crypto
 
 import std/[tables, sequtils, random], results, chronicles, chronos, metrics
 import
+  ../node/delivery_dialer,
   ../node/peer_manager,
   ../utils/requests,
   ../waku_core,
@@ -67,11 +68,15 @@ proc sendStoreRequest(
     self: WakuStoreClient, request: StoreQueryRequest, connection: Connection
 ): Future[StoreQueryResult] {.async, gcsafe.} =
   var req = request
+  var replied = false
 
   self.peerManager.addActiveStoreRequest(connection.peerId)
   defer:
     self.peerManager.removeActiveStoreRequest(connection.peerId)
-    asyncSpawn connection.close()
+    if replied:
+      asyncSpawn connection.close()
+    else:
+      await noCancel connection.reset()
 
   if req.requestId == "":
     req.requestId = generateRequestId(self.rng)
@@ -90,6 +95,7 @@ proc sendStoreRequest(
   let res = StoreQueryResponse.decode(buf).valueOr:
     logos_delivery_store_errors.inc(labelValues = [DecodeRpcFailure])
     return err(StoreError(kind: ErrorCode.BAD_RESPONSE, cause: DecodeRpcFailure))
+  replied = true
 
   if res.statusCode != uint32(StatusCode.SUCCESS):
     logos_delivery_store_errors.inc(labelValues = [NoSuccessStatusCode])
@@ -237,7 +243,7 @@ proc queryAndRecordFailure(
       err(StoreError(kind: ErrorCode.BAD_RESPONSE, cause: e.msg))
   if response.isOk():
     self.failures.del(peer.peerId)
-  else:
+  elif not self.peerManager.switch.dialsAborted():
     self.recordFailure(peer.peerId, response.error)
   return response
 

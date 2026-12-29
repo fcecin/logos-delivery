@@ -320,18 +320,22 @@ proc periodicMetricReport(self: WakuArchive) {.async.} =
     await sleepAsync(WakuArchiveDefaultMetricsReportInterval)
 
 proc start*(self: WakuArchive) =
-  if self.retentionPolicies.len > 0:
+  if self.retentionPolicies.len > 0 and
+      (self.retentionPolicyHandle.isNil() or self.retentionPolicyHandle.finished()):
     self.retentionPolicyHandle = self.periodicRetentionPolicy()
 
-  self.metricsHandle = self.periodicMetricReport()
+  if self.metricsHandle.isNil() or self.metricsHandle.finished():
+    self.metricsHandle = self.periodicMetricReport()
 
 proc stopWait*(self: WakuArchive) {.async.} =
   var futures: seq[Future[void]]
 
   if not self.retentionPolicyHandle.isNil():
     futures.add(self.retentionPolicyHandle.cancelAndWait())
+    self.retentionPolicyHandle = nil
 
-  if not self.metricsHandle.isNil:
+  if not self.metricsHandle.isNil():
     futures.add(self.metricsHandle.cancelAndWait())
+    self.metricsHandle = nil
 
   await noCancel(allFutures(futures))

@@ -159,6 +159,39 @@ func metricTopicLabels(conf: WakuConf): TopicLabels =
       shards.add(shard)
   return TopicLabels.init(conf.clusterId, shards)
 
+proc mountConfiguredRln*(
+    node: WakuNode, conf: WakuConf
+): Future[Result[void, string]] {.async.} =
+  ## Mounts the configured RLN backend when none is mounted yet.
+  if node.rlnPlugin.isSome():
+    return ok()
+
+  let onFatalErrorAction = proc(msg: string) {.gcsafe, closure.} =
+    error "Unrecoverable error occurred", error = msg
+    quit(QuitFailure)
+
+  let rlnDescriptors = [
+    rlnLezDescriptor(),
+    rlnEvmDescriptor(conf.rlnEvmConf, onFatalErrorAction, node.brokerCtx),
+  ]
+
+  let selectedRln = selectRlnPlugin(rlnDescriptors, conf.rlnRelay).valueOr:
+    return err("failed call selectRlnPlugin: " & $error)
+
+  if selectedRln.isNone():
+    info "No RLN backend configured; RLN is off"
+    return ok()
+
+  when defined(disable_rln):
+    return err("the configuration enables RLN relay, but this build has -d:disable_rln")
+  else:
+    let descriptor = selectedRln.get()
+    info "Mounting RLN backend", backend = descriptor.name
+    let mounted = (await descriptor.mount()).valueOr:
+      return err("failed to mount RLN backend" & $error)
+    node.mountRln(mounted, RlnCommonConf(disableValidation: conf.rlnDisableValidation))
+    return ok()
+
 proc setupProtocols(
     node: WakuNode, conf: WakuConf
 ): Future[Result[void, string]] {.async.} =
@@ -345,33 +378,7 @@ proc setupProtocols(
   except CatchableError:
     return err("failed to mount libp2p ping protocol: " & getCurrentExceptionMsg())
 
-  # RLN backend selected by configuration source: each descriptor probes
-  # whether its own source is present — host callbacks installed over the C
-  # ABI (`logosdelivery_rln_set_plugin`) for the external backend, CLI/preset
-  # configuration for the on-chain one. With no source present the node starts
-  # without RLN.
-  let rlnDescriptors = [
-    rlnLezDescriptor(),
-    rlnEvmDescriptor(conf.rlnEvmConf, onFatalErrorAction, node.brokerCtx),
-  ]
-
-  let selectedRln = selectRlnPlugin(rlnDescriptors, conf.rlnRelay).valueOr:
-    return err("failed call selectRlnPlugin: " & $error)
-
-  if selectedRln.isNone():
-    info "No RLN backend configured; RLN is off"
-  else:
-    when defined(disable_rln):
-      return
-        err("the configuration enables RLN relay, but this build has -d:disable_rln")
-    else:
-      let descriptor = selectedRln.get()
-      info "Mounting RLN backend", backend = descriptor.name
-      let mounted = (await descriptor.mount()).valueOr:
-        return err("failed to mount RLN backend" & $error)
-      node.mountRln(
-        mounted, RlnCommonConf(disableValidation: conf.rlnDisableValidation)
-      )
+  ?(await node.mountConfiguredRln(conf))
 
   # NOTE Must be mounted after relay
   if conf.lightPush:
@@ -496,8 +503,11 @@ proc startNode*(
     var desiredOutDegree = DefaultPXNumPeersReq
     if not node.wakuRelay.isNil() and node.wakuRelay.parameters.d.uint64() > 0:
       desiredOutDegree = node.wakuRelay.parameters.d.uint64()
-    (await node.fetchPeerExchangePeers(desiredOutDegree)).isOkOr:
-      debug "error while fetching peers from peer exchange", error = error
+    try:
+      (await node.fetchPeerExchangePeers(desiredOutDegree)).isOkOr:
+        debug "error while fetching peers from peer exchange", error = error
+    except CancelledError:
+      return err("cancelled during peer exchange bootstrap")
 
   # TODO: behavior described by comment is undesired. PX as client should be used in tandem with discv5.
   #

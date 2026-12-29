@@ -114,6 +114,9 @@ type PeerManager* = ref object
   colocationLimit*: int
   started: bool
   staticRedialLoopHandle: Future[void]
+  logAndMetricsHandle: Future[void]
+  relayConnectivityHandle: Future[void]
+  prunePeerStoreHandle: Future[void]
   shardedPeerManagement: bool # temp feature flag
   onConnectionChange*: ConnectionChangeHandler
   online: bool ## state managed by online_monitor module
@@ -425,23 +428,23 @@ proc connectPeer*(
     wireAddr = peer.addrs, peerId = peerId, failedAttempts = failedAttempts
 
   var deadline = sleepAsync(dialTimeout)
+  defer:
+    deadline.cancelSoon()
   let workfut = pm.switch.connect(peerId, peer.addrs)
 
-  # Can't use catch: with .withTimeout() in this case
-  let res = catch:
+  var timedOut = false
+  var reasonFailed = ""
+  try:
     await workfut or deadline
-
-  let timedOut = not workfut.finished()
-  let reasonFailed =
-    if timedOut:
-      await workfut.cancelAndWait()
-      "timed out"
-    elif res.isErr():
-      res.error.msg
+    if not workfut.finished():
+      timedOut = true
+      await noCancel workfut.cancelAndWait()
+      reasonFailed = "timed out"
+    elif workfut.failed():
+      reasonFailed = workfut.error.msg
+    elif workfut.cancelled():
+      reasonFailed = "cancelled"
     else:
-      if not deadline.finished():
-        await deadline.cancelAndWait()
-
       logos_delivery_peers_dials.inc(labelValues = ["successful"])
       logos_delivery_node_conns_initiated.inc(labelValues = [dialSourceLabel(source)])
 
@@ -449,6 +452,11 @@ proc connectPeer*(
       peerStore[ConnectionBook][peerId] = Connected
 
       return true
+  except CancelledError as exc:
+    await noCancel workfut.cancelAndWait()
+    raise exc
+  except CatchableError as exc:
+    reasonFailed = exc.msg
 
   # The free-form reason goes to the trace above: labels must stay bounded.
   logos_delivery_peers_dials.inc(
@@ -498,7 +506,14 @@ proc connectToNodes*(
     else:
       debug "Couldn't parse node info", error = node.error
 
-  await allFutures(futConns)
+  try:
+    await allFutures(futConns)
+  except CancelledError as exc:
+    for fut in futConns:
+      if not fut.finished():
+        fut.cancelSoon()
+    await noCancel allFutures(futConns)
+    raise exc
 
   # Filtering successful connectedPeers based on futConns
   let combined = zip(connectedPeers, futConns)
@@ -900,6 +915,10 @@ proc refreshPeerMetadata(pm: PeerManager, peerId: PeerId) {.async.} =
     WakuPeerEvent.emit(pm.brokerCtx, peerId, WakuPeerEventKind.EventMetadataUpdated)
     return
 
+  if pm.switch.dialsAborted():
+    asyncSpawn(pm.switch.disconnect(peerId))
+    return
+
   debug "Disconnecting from peer", peerId = peerId, reason = reason
   asyncSpawn(pm.switch.disconnect(peerId))
   pm.switch.peerStore.delete(peerId)
@@ -969,6 +988,12 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
 
   case event.kind
   of PeerEventKind.Joined:
+    if pm.switch.dialsAborted():
+      debug "Disconnecting peer while dials are aborted",
+        peerId = shortLog(peerId), initiator = event.initiator
+      asyncSpawn(pm.switch.disconnect(peerId))
+      return
+
     direction = if event.initiator: Outbound else: Inbound
     connectedness = Connected
     pm.joinedAt[peerId] = Moment.now()
@@ -995,6 +1020,9 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
       # we don't want to await for the callback to finish
       asyncSpawn pm.onConnectionChange(peerId, Joined)
   of PeerEventKind.Left:
+    if peerId notin pm.joinedAt:
+      return
+
     direction = UnknownDirection
     connectedness = CanConnect
     pm.joinedAt.del(peerId)
@@ -1013,6 +1041,12 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
       # we don't want to await for the callback to finish
       asyncSpawn pm.onConnectionChange(peerId, Left)
   of PeerEventKind.Identified:
+    if pm.switch.dialsAborted():
+      debug "Disconnecting identified peer while dials are aborted",
+        peerId = shortLog(peerId)
+      asyncSpawn(pm.switch.disconnect(peerId))
+      return
+
     debug "Event identified", peerId = peerId
 
     WakuPeerEvent.emit(pm.brokerCtx, peerId, WakuPeerEventKind.EventIdentified)
@@ -1038,6 +1072,8 @@ proc onPeerEvent(pm: PeerManager, peerId: PeerId, event: PeerEvent) {.async.} =
 
 proc logAndMetrics(pm: PeerManager) {.async.} =
   heartbeat "Scheduling log and metrics run", LogAndMetricsInterval:
+    if not pm.started:
+      break
     var peerStore = pm.switch.peerStore
     # log metrics
     let (inRelayPeers, outRelayPeers) = pm.connectedPeers(WakuRelayCodec)
@@ -1389,9 +1425,12 @@ proc setShardGetter*(pm: PeerManager, c: GetShards) =
 
 proc start*(pm: PeerManager) =
   pm.started = true
-  asyncSpawn pm.relayConnectivityLoop()
-  asyncSpawn pm.prunePeerStoreLoop()
-  asyncSpawn pm.logAndMetrics()
+  if pm.relayConnectivityHandle.isNil() or pm.relayConnectivityHandle.finished():
+    pm.relayConnectivityHandle = pm.relayConnectivityLoop()
+  if pm.prunePeerStoreHandle.isNil() or pm.prunePeerStoreHandle.finished():
+    pm.prunePeerStoreHandle = pm.prunePeerStoreLoop()
+  if pm.logAndMetricsHandle.isNil() or pm.logAndMetricsHandle.finished():
+    pm.logAndMetricsHandle = pm.logAndMetrics()
 
 const StaticProtectionTag = "static"
 
@@ -1432,8 +1471,23 @@ proc startStaticPeersRedial*(pm: PeerManager, peers: seq[string]) =
   if parsed.len > 0:
     pm.staticRedialLoopHandle = pm.redialStaticPeersLoop(parsed)
 
+proc stopStaticPeersRedial*(pm: PeerManager) {.async: (raises: []).} =
+  ## Cancels the static peer redial loop and waits for it to finish.
+  if not pm.staticRedialLoopHandle.isNil():
+    await pm.staticRedialLoopHandle.cancelAndWait()
+    pm.staticRedialLoopHandle = nil
+
 proc stop*(pm: PeerManager) =
   pm.started = false
+  if not pm.relayConnectivityHandle.isNil():
+    pm.relayConnectivityHandle.cancelSoon()
+    pm.relayConnectivityHandle = nil
+  if not pm.prunePeerStoreHandle.isNil():
+    pm.prunePeerStoreHandle.cancelSoon()
+    pm.prunePeerStoreHandle = nil
+  if not pm.logAndMetricsHandle.isNil():
+    pm.logAndMetricsHandle.cancelSoon()
+    pm.logAndMetricsHandle = nil
   pm.clearStaticPeers()
 
 proc new*(

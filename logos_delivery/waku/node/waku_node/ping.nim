@@ -42,18 +42,24 @@ proc pingPeer(node: WakuNode, peerId: PeerId): Future[Result[void, string]] {.as
     let stream = (await node.peerManager.dialPeer(peerId, PingCodec)).valueOr:
       debug "pingPeer: failed dialing peer", peerId = peerId
       return err("pingPeer failed dialing peer peerId: " & $peerId)
+    var pingOk = false
     defer:
-      # Always close the stream
-      try:
-        await stream.close()
-      except CatchableError as e:
-        debug "Error closing ping connection", peerId = peerId, error = e.msg
+      if pingOk:
+        try:
+          await stream.close()
+        except CatchableError as e:
+          debug "Error closing ping connection", peerId = peerId, error = e.msg
+      else:
+        await noCancel stream.reset()
 
     # Perform ping
     let pingDuration = await node.libp2pPing.ping(stream)
+    pingOk = true
 
     trace "Ping successful", peerId = peerId, duration = pingDuration
     return ok()
+  except CancelledError as exc:
+    raise exc
   except CatchableError as e:
     debug "pingPeer: exception raised pinging peer", peerId = peerId, error = e.msg
     return err("pingPeer: exception raised pinging peer: " & e.msg)
@@ -66,12 +72,20 @@ proc parallelPings*(node: WakuNode, peerIds: seq[PeerId]): Future[int] {.async.}
   var pingFuts: seq[Future[Result[void, string]]]
 
   # Create ping futures for each peer
-  for i, peerId in peerIds:
+  for peerId in peerIds:
     let fut = pingPeer(node, peerId)
     pingFuts.add(fut)
 
-  # Wait for all pings to complete
-  discard await allFutures(pingFuts).withTimeout(5.seconds)
+  # Wait for all pings to complete and cancel any stragglers on timeout or cancel.
+  try:
+    discard await allFutures(pingFuts).withTimeout(5.seconds)
+  finally:
+    var pending: seq[Future[void]]
+    for fut in pingFuts:
+      if not fut.finished():
+        pending.add(fut.cancelAndWait())
+    if pending.len > 0:
+      await noCancel allFutures(pending)
 
   var successCount = 0
   for fut in pingFuts:

@@ -23,3 +23,6 @@ method getAll*(
     db: PeerStorage, onData: DataProc
 ): PeerStorageResult[void] {.base, gcsafe.} =
   return err("Unimplemented")
+
+method checkpoint*(db: PeerStorage): PeerStorageResult[void] {.base, gcsafe.} =
+  return ok()

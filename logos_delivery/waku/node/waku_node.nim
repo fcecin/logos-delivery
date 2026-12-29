@@ -1,7 +1,7 @@
 {.push raises: [].}
 
 import
-  std/[tables, sequtils, os, net, random, sets],
+  std/[importutils, tables, sequtils, os, net, random, sets],
   chronos,
   chronicles,
   metrics,
@@ -145,6 +145,8 @@ type
     wakuRendezvousClient*: rendezvous_client.WakuRendezVousClient
     announcedAddresses*: seq[MultiAddress]
       ## Copy of peerInfo.addrs. Holds the configured addresses until the first start.
+    configuredListenAddrs: seq[MultiAddress]
+      ## Listen addresses kept before the first start so restarts rebind Port(0).
     configuredAnnounced: seq[MultiAddress]
       ## Operator-configured addresses. Input of the base mapper.
     baseMapper: AddressMapper
@@ -158,8 +160,20 @@ type
       ## entry that is not here stands in for a wildcard bind host.
     enrHost: Opt[IpAddress]
     enrPort: Opt[Port]
-      ## What the configuration gives the ENR scalars. None for a wildcard
-      ## host or a port the kernel picks.
+      ## What the configuration gives the ENR scalars.
+      ## None for a wildcard host or a port the kernel picks.
+    filterPushHandlerRegistered: bool
+      ## True once `start` installed the node's `MessageSeenEvent` filter push handler.
+    providersStarted: bool
+      ## True while `startProvidersAndListeners` providers are registered.
+    transportActive: bool
+      ## True while `start` has transport resources up so `stopTransport` runs once.
+    rlnStartupHookRan*: bool
+      ## True once `rlnPlugin.onNodeStarted` ran for this node instance.
+    rlnValidatorRegistered*: bool
+      ## True once the single dynamic RLN relay validator is registered.
+    rlnSpamHandler*: Opt[SpamHandler]
+      ## Active spam handler read by the RLN relay validator.
     enrLearnedEndpoint*: Opt[DiscoveryEndpoint]
       ## The endpoint discv5 last learned from its peers. Only a discv5 write
       ## sets it: the record's own host is not evidence of anything, and
@@ -213,6 +227,8 @@ type
       ## stopped on node teardown.
     ports*: BoundPorts
     relayReconnectFut*: Future[void]
+    bootstrapConnectFut*: Future[void]
+      ## The background dial of configured bootstrap and static nodes, or `nil`.
     storeNodesConnectFut*: Future[void]
       ## The background dial of the configured store nodes, or `nil`.
 
@@ -1127,6 +1143,10 @@ proc mountRendezvous*(
     error "Failed to mount wakuRendezvous", error = getCurrentExceptionMsg()
 
 proc startProvidersAndListeners*(node: WakuNode) =
+  if node.providersStarted:
+    return
+  node.providersStarted = true
+
   RequestRelayShard.setProvider(
     node.brokerCtx,
     proc(
@@ -1201,6 +1221,8 @@ proc startProvidersAndListeners*(node: WakuNode) =
     ServicePeersRequest.setProvider(
       node.brokerCtx,
       proc(serviceId: string): Future[Result[ServicePeersRequest, string]] {.async.} =
+        if not node.started:
+          return err("node is not started")
         let peers = (await node.wakuKademlia.lookupServicePeers(serviceId)).valueOr:
           return err("failed call to lookupServicePeers: " & error)
         return ok(ServicePeersRequest(serviceId: serviceId, peers: peers)),
@@ -1208,10 +1230,15 @@ proc startProvidersAndListeners*(node: WakuNode) =
       error "Can't set provider for ServicePeersRequest", error = error
 
 proc stopProvidersAndListeners*(node: WakuNode) =
+  if not node.providersStarted:
+    return
+  node.providersStarted = false
   RequestRelayShard.clearProvider(node.brokerCtx)
   RequestContentTopicsHealth.clearProvider(node.brokerCtx)
   RequestShardTopicsHealth.clearProvider(node.brokerCtx)
   ServicePeersRequest.clearProvider(node.brokerCtx)
+
+proc stopTransport*(node: WakuNode) {.async.}
 
 proc start*(node: WakuNode) {.async.} =
   ## Starts a created Waku Node and
@@ -1220,29 +1247,49 @@ proc start*(node: WakuNode) {.async.} =
   logos_delivery_version.set(1, labelValues = [git_version])
   info "Starting Waku node", version = git_version
 
+  node.transportActive = true
+  var startComplete = false
+  defer:
+    if not startComplete:
+      # TODO: workaround nim-libp2p Switch.start skips cleanup on CancelledError.
+      await noCancel node.stopTransport()
+
+  node.switch.resumeDials()
+
   if not node.wakuStoreResume.isNil():
     await node.wakuStoreResume.start()
 
   if not node.wakuRendezvousClient.isNil():
     await node.wakuRendezvousClient.start()
 
-  node.switch.resumeDials()
+  if not node.wakuArchive.isNil():
+    node.wakuArchive.start()
 
   ## The AddressManager drops its mappers on stop. Add ours before the services do.
   node.switch.addressManager.removeMapper(node.baseMapper)
   node.switch.addressManager.addMapper(node.baseMapper, AddrSource.Listen)
 
+  ## Switch.start overwrites port-0 listenAddrs, so restore them to avoid EADDRINUSE.
+  if node.configuredListenAddrs.len == 0:
+    node.configuredListenAddrs = node.switch.peerInfo.listenAddrs
+  else:
+    node.switch.peerInfo.listenAddrs = node.configuredListenAddrs
+
   ## Binds the transports, resolves peerInfo.addrs, then starts the protocols.
   ## NOTE: This will dispatch gossipsub start to the WakuRelay.start method override
+  let switchStartFut = node.switch.start()
   try:
-    await node.switch.start()
-  except CatchableError as exc:
-    ## `started` stays false, so no `stop` follows: stop the loops started above.
-    if not node.wakuStoreResume.isNil():
-      await node.wakuStoreResume.stopWait()
-    if not node.wakuRendezvousClient.isNil():
-      await node.wakuRendezvousClient.stopWait()
+    await switchStartFut.join()
+  except CancelledError as exc:
+    # TODO: workaround nim-libp2p Switch.start orphans startFuts on CancelledError.
+    # Shield switch.start via join(), let it settle, then defer calls stopTransport.
+    node.switch.abortDials()
+    await noCancel switchStartFut.join()
     raise exc
+  if switchStartFut.failed():
+    raise switchStartFut.error()
+  if switchStartFut.cancelled():
+    raise newException(CancelledError, "switch start cancelled")
 
   ## Copy again: the observer skips an unchanged restart.
   node.copyCommittedAddresses()
@@ -1259,32 +1306,52 @@ proc start*(node: WakuNode) {.async.} =
   node.started = true
 
   for discovery in node.discoveries:
-    (await discovery.startDiscovery()).isOkOr:
+    (await discovery.startDiscoveryCancellable()).isOkOr:
       error "failed to start discovery backend", error = error
 
-  if not node.wakuFilterClient.isNil():
+  if not node.wakuFilterClient.isNil() and not node.filterPushHandlerRegistered:
     node.wakuFilterClient.registerPushHandler(
       proc(pubsubTopic: PubsubTopic, msg: WakuMessage) {.async, gcsafe.} =
         MessageSeenEvent.emit(node.brokerCtx, pubsubTopic, msg)
     )
+    node.filterPushHandlerRegistered = true
 
   node.startProvidersAndListeners()
 
   node.subscriptionManager.start().isOkOr:
     error "failed to start subscription manager", error = error
 
+  if node.rlnPlugin.isSome() and not node.rlnPlugin.get().resume.isNil():
+    node.rlnPlugin.get().resume()
+
+  startComplete = true
   info "Node started successfully"
 
-proc stop*(node: WakuNode) {.async.} =
-  ## By stopping the switch we are stopping all the underlying mounted protocols
+proc stopTransportInternal(node: WakuNode) {.async.} =
+  ## Stops network I/O, discovery, background loops, and RLN RPC.
+  ## Keeps `node.started` untouched so `stop()` can clear it only after full teardown.
+  if not node.transportActive:
+    return
+
+  ## Refuse new dials first so loops stopping below do not start fresh dials.
+  node.switch.abortDials()
 
   # Cancel the background relay reconnection (may still be in its backoff wait).
   if not node.relayReconnectFut.isNil():
     await node.relayReconnectFut.cancelAndWait()
+    node.relayReconnectFut = nil
+
+  # Cancel the background dial of configured bootstrap and static nodes.
+  if not node.bootstrapConnectFut.isNil():
+    await node.bootstrapConnectFut.cancelAndWait()
+    node.bootstrapConnectFut = nil
 
   # Cancel the background dial of the configured store nodes.
   if not node.storeNodesConnectFut.isNil():
     await node.storeNodesConnectFut.cancelAndWait()
+    node.storeNodesConnectFut = nil
+
+  await node.peerManager.stopStaticPeersRedial()
 
   # Cancel a mix node name lookup that is still pending.
   if not node.mixNodeResolution.isNil():
@@ -1292,25 +1359,65 @@ proc stop*(node: WakuNode) {.async.} =
 
   await node.stopRecordAdvertising()
 
-  await node.subscriptionManager.stop()
+  await node.subscriptionManager.stopEdgeFilterLoops()
 
-  node.stopProvidersAndListeners()
+  # TODO: workaround nim-libp2p Switch.stop stops services before ms and conns last.
+  # Stopping addressManager stops forgetObserver from running NAT mapping.
+  # Closing conns first unblocks stalled Kademlia RPCs and avoids 5 s Mix drains.
+  # Stopping wakuMix first prevents ExitLayer from racing HPService unmount.
+  node.switch.addressManager.stop()
+  await node.switch.connManager.stop()
 
   for discovery in node.discoveries:
     (await discovery.stopDiscovery()).isOkOr:
       error "failed to stop discovery backend", error = error
 
-  ## Protocols stop before the connections close, and one that waits for a dial
-  ## to a stalled peer would hold the whole switch stop.
-  node.switch.abortDials()
+  if node.rlnPlugin.isSome() and not node.rlnPlugin.get().pause.isNil():
+    await node.rlnPlugin.get().pause()
+
+  if not node.wakuMix.isNil() and node.wakuMix.started:
+    await node.wakuMix.stop()
+
+  await node.switch.waitAbortedDials()
 
   ## NOTE: This will dispatch gossipsub stop to the WakuRelay.stop method override
   await node.switch.stop()
+  # TODO: workaround nim-libp2p Switch.stop leaves finished futures in acceptFuts.
+  privateAccess(Switch)
+  node.switch.acceptFuts.setLen(0)
 
   node.peerManager.stop()
 
-  if node.rlnPlugin.isSome() and not node.rlnPlugin.get().stop.isNil():
-    await node.rlnPlugin.get().stop()
+  if not node.wakuPeerExchangeClient.isNil() and
+      not node.wakuPeerExchangeClient.pxLoopHandle.isNil():
+    await node.wakuPeerExchangeClient.pxLoopHandle.cancelAndWait()
+    node.wakuPeerExchangeClient.pxLoopHandle = nil
+
+  if not node.wakuRendezvousClient.isNil():
+    await node.wakuRendezvousClient.stopWait()
+
+  if not node.wakuStoreResume.isNil():
+    await node.wakuStoreResume.stopLoop()
+
+  if not node.wakuArchive.isNil():
+    await node.wakuArchive.stopWait()
+
+  node.transportActive = false
+  node.baseAnnounced = Opt.none(seq[MultiAddress])
+  node.explicitAnnounced = @[]
+  node.enrLearnedEndpoint = Opt.none(DiscoveryEndpoint)
+
+proc stopTransport*(node: WakuNode) {.async.} =
+  ## Stops network I/O, discovery, background loops, and RLN RPC.
+  ## Keeps broker providers, subscriptions, and RLN credentials for restart.
+  await node.stopTransportInternal()
+  node.started = false
+
+proc stop*(node: WakuNode) {.async.} =
+  ## Stops the node, tears down providers and subscriptions, and frees RLN.
+  await node.stopTransportInternal()
+  await node.subscriptionManager.stop()
+  node.stopProvidersAndListeners()
 
   if not node.wakuArchive.isNil():
     await node.wakuArchive.stopWait()
@@ -1318,17 +1425,14 @@ proc stop*(node: WakuNode) {.async.} =
   if not node.wakuStoreResume.isNil():
     await node.wakuStoreResume.stopWait()
 
-  if not node.wakuPeerExchangeClient.isNil() and
-      not node.wakuPeerExchangeClient.pxLoopHandle.isNil():
-    await node.wakuPeerExchangeClient.pxLoopHandle.cancelAndWait()
-
-  if not node.wakuRendezvousClient.isNil():
-    await node.wakuRendezvousClient.stopWait()
+  if node.rlnPlugin.isSome():
+    let plugin = node.rlnPlugin.get()
+    node.rlnPlugin = Opt.none(RlnPlugin)
+    node.rlnStartupHookRan = false
+    if not plugin.stop.isNil():
+      await plugin.stop()
 
   node.started = false
-  node.baseAnnounced = Opt.none(seq[MultiAddress])
-  node.explicitAnnounced = @[]
-  node.enrLearnedEndpoint = Opt.none(DiscoveryEndpoint)
 
 proc isReady*(node: WakuNode): Future[bool] {.async: (raises: [CancelledError]).} =
   let plugin = node.rlnPlugin.valueOr:

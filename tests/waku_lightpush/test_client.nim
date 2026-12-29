@@ -474,6 +474,43 @@ suite "Waku Lightpush Client - response size":
 
     await allFutures(clientSwitch.stop(), serverSwitch.stop())
 
+  asyncTest "cancelled publish resets stalled stream without waiting for EOF":
+    let
+      serverSwitch = newTestSwitch()
+      clientSwitch = newTestSwitch()
+      requestSeen = newAsyncEvent()
+      release = newAsyncEvent()
+
+    proc hold(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+      try:
+        discard await conn.readLp(int(DefaultMaxWakuMessageSize) * 2)
+      except LPStreamError:
+        return
+      requestSeen.fire()
+      await release.wait()
+      await conn.close()
+
+    serverSwitch.mount(LPProtocol.new(codecs = @[WakuLightPushCodec], handler = hold))
+    let client = newTestWakuLightpushClient(clientSwitch)
+    await allFutures(serverSwitch.start(), clientSwitch.start())
+    defer:
+      release.fire()
+      await allFutures(clientSwitch.stop(), serverSwitch.stop())
+
+    let pubFut = client.publish(
+      Opt.some(DefaultPubsubTopic),
+      fakeWakuMessage(),
+      serverSwitch.peerInfo.toRemotePeerInfo(),
+    )
+    let seen = await requestSeen.wait().withTimeout(FUTURE_TIMEOUT)
+    check seen
+
+    pubFut.cancelSoon()
+    let finished = await pubFut.join().withTimeout(chronos.seconds(2))
+    check:
+      finished
+      pubFut.cancelled()
+
 suite "Waku Lightpush error status":
   proc codeOfReply(code: LightPushStatusCode, desc: string): PublishLocalErrorCode =
     let reply =
