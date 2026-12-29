@@ -30,6 +30,7 @@ type ModeProtocolFlags* = object
   peerExchange*: Opt[bool]
   rendezvous*: Opt[bool]
   mix*: Opt[bool]
+  nat*: Opt[string]
 
 const CoreModeMix* = Opt.none(bool)
   ## Whether Core mode turns Mix on by itself. Unset: Mix is off until a level
@@ -56,6 +57,7 @@ proc protocolFlags*(mode: LogosDeliveryMode): ModeProtocolFlags =
       filter: Opt.some(false),
       lightpush: Opt.some(false),
       store: Opt.some(false),
+      nat: Opt.some("none"),
     )
 
 proc applyModeFlags*[T](conf: var T, flags: ModeProtocolFlags) =
@@ -63,7 +65,7 @@ proc applyModeFlags*[T](conf: var T, flags: ModeProtocolFlags) =
   ## field can hold an explicit user value, so it is set only when it is unset;
   ## a plain field holds only defaults, so it is set whenever `flags` has a value.
   template apply(field, value: untyped) =
-    when field is Opt[bool]:
+    when field is Opt:
       if field.isNone():
         field = value
     else:
@@ -80,6 +82,7 @@ proc applyModeFlags*[T](conf: var T, flags: ModeProtocolFlags) =
   apply(conf.peerExchange, flags.peerExchange)
   apply(conf.rendezvous, flags.rendezvous)
   apply(conf.mix, flags.mix)
+  apply(conf.nat, flags.nat)
 
 proc applyMode*[T](conf: var T, mode: LogosDeliveryMode) =
   ## Applies the mode's protocol flags (`protocolFlags`) to any config that

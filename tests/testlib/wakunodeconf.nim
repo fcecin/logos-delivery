@@ -26,7 +26,7 @@ proc defaultTestWakuNodeConf*(
   conf.discv5UdpPort = Port(0)
   conf.clusterId = Opt.some(TestClusterId)
   conf.numShardsInNetwork = numShards
-  conf.nat = "none"
+  conf.nat = Opt.some("none")
   conf.localStoragePath = InMemoryStoragePath
   conf.rest = rest
   conf.restAddress = parseIpAddress("127.0.0.1")

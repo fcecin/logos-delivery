@@ -49,6 +49,8 @@ proc createReliableChannel*(
   ## makes it impossible for traffic to arrive before the cipher exists.
   ## Subscribes to `contentTopic`; without a `MessagingSubscribe` provider the
   ## subscription is deferred to `ReliableChannelManager.start`.
+  if self.isPaused():
+    return err("node is paused")
   if self.channels.hasKey(channelId):
     return err("channel already exists: " & channelId)
 

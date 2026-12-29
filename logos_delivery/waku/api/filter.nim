@@ -26,6 +26,8 @@ proc filterSubscribe*(
   ## Registers `pushHandler` for incoming filtered messages, selects a filter
   ## service peer, and subscribes.
   try:
+    if self.isEdgePaused():
+      return err("node is paused")
     if self.node.wakuFilterClient.isNil():
       return err("wakuFilterClient is not mounted")
 
@@ -49,6 +51,8 @@ proc filterUnsubscribe*(
 ): Future[Result[bool, string]] {.async.} =
   ## Selects a filter service peer and unsubscribes the given content topics.
   try:
+    if self.isEdgePaused():
+      return err("node is paused")
     if self.node.wakuFilterClient.isNil():
       return err("wakuFilterClient is not mounted")
 
@@ -69,6 +73,8 @@ proc filterUnsubscribe*(
 proc filterUnsubscribeAll*(self: Waku): Future[Result[bool, string]] {.async.} =
   ## Selects a filter service peer and unsubscribes from everything.
   try:
+    if self.isEdgePaused():
+      return err("node is paused")
     if self.node.wakuFilterClient.isNil():
       return err("wakuFilterClient is not mounted")
 

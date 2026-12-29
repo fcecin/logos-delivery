@@ -5,7 +5,7 @@
 ##
 ## See: https://lip.logos.co/messaging/raw/reliable-channel-api.html
 
-import std/tables
+import std/[sequtils, tables]
 import results
 import chronos
 import chronicles
@@ -25,6 +25,11 @@ type ReliableChannelManager* = ref object ## Implements `ReliableChannelApi`.
   channels*: Table[ChannelId, ReliableChannel] ## read by `channels/api.nim`
   conf*: ReliableChannelManagerConf
   brokerCtx*: BrokerContext
+  paused: bool
+
+func isPaused*(self: ReliableChannelManager): bool {.inline.} =
+  ## True while the channel manager is paused by `LogosDelivery`.
+  self.paused
 
 proc new*(
     T: type ReliableChannelManager,
@@ -57,8 +62,33 @@ proc start*(self: ReliableChannelManager): Result[void, string] =
           error = error
   ok()
 
+proc markPaused*(self: ReliableChannelManager) {.gcsafe, raises: [].} =
+  ## Rejects new channel creations and channel operations before async pause teardown.
+  self.paused = true
+  for chn in self.channels.values:
+    chn.markPaused()
+
+proc pause*(self: ReliableChannelManager) {.async: (raises: []).} =
+  ## Stops every open channel's SDS and segment cleanup loops while paused.
+  self.markPaused()
+  let channels = toSeq(self.channels.values)
+  var futs: seq[Future[void]]
+  for chn in channels:
+    # Start all pauses before awaiting so each channel cancels timers concurrently.
+    futs.add(chn.pause())
+  if futs.len > 0:
+    await noCancel allFutures(futs)
+
+proc resume*(self: ReliableChannelManager) {.gcsafe, raises: [].} =
+  ## Restarts SDS and segment cleanup loops for every open channel.
+  self.paused = false
+  for chn in self.channels.values:
+    chn.resume()
+
 proc stop*(self: ReliableChannelManager) {.async.} =
   ## Stops every channel's SDS background loops. Persisted state survives.
-  for chn in self.channels.values:
-    await chn.stop()
+  self.paused = false
+  let channels = toSeq(self.channels.values)
   self.channels.clear()
+  for chn in channels:
+    await chn.stop()

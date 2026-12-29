@@ -179,7 +179,7 @@ proc toWakuNodeConf*(
   if self.listenIpv4.isSome():
     conf.listenAddress = self.listenIpv4.get()
   if self.nat.isSome():
-    conf.nat = self.nat.get()
+    conf.nat = self.nat
   if self.extMultiAddrs.isSome():
     conf.extMultiAddrs = self.extMultiAddrs.get()
   if self.dns4DomainName.isSome():

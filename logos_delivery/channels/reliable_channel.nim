@@ -91,6 +91,9 @@ type
     sentListener: MessageSentEventListener
     errorListener: MessageErrorEventListener
     closed: bool
+    paused: bool
+    activeOps: int
+    opsDrained: AsyncEvent
 
 func init(
     T: type ChannelReqState,
@@ -114,15 +117,57 @@ func getContentTopic*(self: ReliableChannel): ContentTopic {.inline.} =
 func getSenderId*(self: ReliableChannel): SdsParticipantID {.inline.} =
   self.senderId
 
+proc segmentCleanupLoop(self: ReliableChannel) {.async.}
+
+proc beginOp(self: ReliableChannel) {.inline.} =
+  inc self.activeOps
+  self.opsDrained.clear()
+
+proc endOp(self: ReliableChannel) {.inline.} =
+  dec self.activeOps
+  if self.activeOps == 0:
+    self.opsDrained.fire()
+
+proc markPaused*(self: ReliableChannel) {.inline.} =
+  ## Rejects new channel operations synchronously before async pause teardown begins.
+  self.paused = true
+
+proc pause*(self: ReliableChannel) {.async: (raises: []).} =
+  ## Stops SDS and segment cleanup timers and drains in-flight channel operations.
+  self.paused = true
+  if not self.cleanupFut.isNil():
+    await self.cleanupFut.cancelAndWait()
+    self.cleanupFut = nil
+  await self.sdsHandler.pause()
+  while self.activeOps > 0:
+    await noCancel self.opsDrained.wait()
+
+proc resume*(self: ReliableChannel) {.gcsafe, raises: [].} =
+  ## Restarts SDS and segment cleanup timers after `pause`.
+  if self.closed:
+    return
+  self.paused = false
+  self.sdsHandler.resume()
+  if self.cleanupFut.isNil() or self.cleanupFut.finished():
+    self.cleanupFut = self.segmentCleanupLoop()
+
 proc stop*(self: ReliableChannel) {.async: (raises: []).} =
   ## Drops the event listeners and stops the SDS loops. Persisted SDS state survives.
   ## `closed` gates any in-flight receive handler that survives the listener drop.
   self.closed = true
-  await MessageReceivedEvent.dropListener(self.brokerCtx, self.receivedListener)
-  await MessageSentEvent.dropListener(self.brokerCtx, self.sentListener)
-  await MessageErrorEvent.dropListener(self.brokerCtx, self.errorListener)
+  self.paused = false
+  let receivedListener = self.receivedListener
+  let sentListener = self.sentListener
+  let errorListener = self.errorListener
+  self.receivedListener.reset()
+  self.sentListener.reset()
+  self.errorListener.reset()
+  await MessageReceivedEvent.dropListener(self.brokerCtx, receivedListener)
+  await MessageSentEvent.dropListener(self.brokerCtx, sentListener)
+  await MessageErrorEvent.dropListener(self.brokerCtx, errorListener)
   if not self.cleanupFut.isNil():
     await self.cleanupFut.cancelAndWait()
+    self.cleanupFut = nil
   await self.sdsHandler.stop()
 
 proc tryFinalizeChannelReq(self: ReliableChannel, channelReqId: RequestId) =
@@ -210,6 +255,12 @@ proc send*(
     return err("empty payload")
   if self.closed:
     return err("channel is closed")
+  if self.paused:
+    return err("channel is paused (NotConnected)")
+
+  self.beginOp()
+  defer:
+    self.endOp()
 
   let channelReqId = RequestId.new(self.rng)
   let persistenceReqType =
@@ -220,6 +271,10 @@ proc send*(
 
   var sdsSegments: seq[seq[byte]]
   for segmentBytes in segments:
+    if self.closed:
+      return err("channel closed mid-send")
+    if self.paused:
+      return err("channel paused mid-send (NotConnected)")
     ## Segments arrive already encoded; the segmentation module owns
     ## the wire format so SDS only ever sees opaque bytes.
     let sdsBytes = (await self.sdsHandler.wrapOutgoing(segmentBytes)).valueOr:
@@ -231,6 +286,11 @@ proc send*(
       return err("SDS wrap failed: " & error)
     sdsSegments.add(sdsBytes)
 
+  if self.closed:
+    return err("channel closed mid-send")
+  if self.paused:
+    return err("channel paused mid-send (NotConnected)")
+
   ## Encrypt every wrapped segment before dispatching any, so a cipher
   ## failure never puts part of a message on the wire.
   let wireSegments =
@@ -239,6 +299,11 @@ proc send*(
     else:
       (await self.crypto.get().encrypt(sdsSegments)).valueOr:
         return err("encryption failed: " & error)
+
+  if self.closed:
+    return err("channel closed mid-send")
+  if self.paused:
+    return err("channel paused mid-send (NotConnected)")
 
   self.channelReqs[channelReqId] =
     ChannelReqState.init(persistenceReqType, wireSegments.len)
@@ -249,6 +314,11 @@ proc send*(
       debug "Channel closed mid-send, some segments already reached the wire",
         channelId = self.channelId, dispatched = i, total = wireSegments.len
       return err("channel closed mid-send")
+    if self.paused:
+      self.channelReqs.del(channelReqId)
+      debug "Channel paused mid-send, some segments already reached the wire",
+        channelId = self.channelId, dispatched = i, total = wireSegments.len
+      return err("channel paused mid-send (NotConnected)")
 
     ## The `meta` field carries the Reliable Channel wire-format spec
     ## marker so the ingress side of any peer can route this WakuMessage
@@ -299,6 +369,11 @@ proc dispatchRepair(self: ReliableChannel, wire: seq[byte]) {.async: (raises: []
   ## SDS-driven repair rebroadcast; SDS paces it. `wire` is SDS's cached
   ## cleartext copy, so it is sealed again like any other send. Ephemeral
   ## because the original is already store-persisted.
+  if self.closed or self.paused:
+    return
+  self.beginOp()
+  defer:
+    self.endOp()
   var payload = wire
   if self.crypto.isSome():
     let sealed = (await self.crypto.get().encrypt(@[wire])).valueOr:
@@ -306,6 +381,8 @@ proc dispatchRepair(self: ReliableChannel, wire: seq[byte]) {.async: (raises: []
         channelId = self.channelId, error = error
       return
     payload = sealed[0]
+  if self.closed or self.paused:
+    return
 
   let envelope = MessageEnvelope(
     contentTopic: self.contentTopic,
@@ -328,8 +405,11 @@ proc onMessageReceived(
   ## Invoked from this channel's `MessageReceivedEvent` listener, which
   ## already filtered on the spec marker and on `contentTopic`. The
   ## channel only sees the raw payload bytes for itself.
-  if self.closed:
+  if self.closed or self.paused:
     return
+  self.beginOp()
+  defer:
+    self.endOp()
 
   ## Channels sharing a content topic tell their traffic apart by whether it
   ## decrypts, so a failure here is routine rather than an error.
@@ -342,26 +422,34 @@ proc onMessageReceived(
           channelId = self.channelId, messageHash = messageHash, error = error
         return
 
+  if self.closed or self.paused:
+    return
+
   ## SDS returns every payload deliverable now, in causal order — the
   ## message itself plus any parked segments it released. Empty = consumed
   ## by SDS (parked or duplicate). `err` is a real ingress failure here: the
   ## marker/contentTopic filter already ran, so surface it as an error event
   ## rather than dropping it silently.
   let deliverables = (await self.sdsHandler.handleIncoming(sdsWire)).valueOr:
-    MessageErrorEvent.emit(
-      self.brokerCtx,
-      MessageErrorEvent(
-        messageHash: messageHash, error: "SDS handleIncoming failed: " & error
-      ),
-    )
+    if not self.closed:
+      MessageErrorEvent.emit(
+        self.brokerCtx,
+        MessageErrorEvent(
+          messageHash: messageHash, error: "SDS handleIncoming failed: " & error
+        ),
+      )
     return
 
+  if self.closed:
+    return
+
+  # Once handleIncoming commits SDS history, finish delivering before pause drains.
   for item in deliverables:
     self.reportReceived(item)
 
 proc segmentCleanupLoop(self: ReliableChannel) {.async.} =
   ## `handleIncomingSegment` sweeps on every arrival, so only a quiet channel needs this
-  while not self.closed:
+  while not self.closed and not self.paused:
     await sleepAsync(self.cleanupInterval)
     self.segmentation.cleanupSegments()
 
@@ -395,7 +483,9 @@ proc new*(
     channelReqs: initTable[RequestId, ChannelReqState](),
     brokerCtx: brokerCtx,
     crypto: encryption,
+    opsDrained: newAsyncEvent(),
   )
+  chn.opsDrained.fire()
 
   ## SDS-R repair rebroadcasts go straight to the dispatch tail.
   chn.sdsHandler.onRebroadcast = proc(wire: seq[byte]) {.gcsafe, raises: [].} =

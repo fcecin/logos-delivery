@@ -83,6 +83,8 @@ proc onRlnProofRejected*(self: Waku): bool =
 
 proc lightpushPeerAvailable*(self: Waku, shard: PubsubTopic): bool =
   ## True if a lightpush service peer is available for `shard`.
+  if self.isEdgePaused():
+    return false
   return self.node.peerManager.selectPeer(WakuLightPushCodec, Opt.some(shard)).isSome()
 
 proc selectMixLightpushPeer*(self: Waku, shard: PubsubTopic): Opt[RemotePeerInfo] =
@@ -123,6 +125,8 @@ proc mixReady*(self: Waku): bool =
   ## True when mix can carry a message of this node now, given an exit for it.
   ## `lightpushPublishToAny` selects the exit and reports SERVICE_NOT_AVAILABLE
   ## when it finds none.
+  if self.isEdgePaused():
+    return false
   return self.node.mixUnusable() == MixUnusable.None
 
 proc mixLightpushSize*(
@@ -161,6 +165,10 @@ proc lightpushPublishToAny*(
   ## through the node's lightpush flow. With RLN mounted the flow proves
   ## `message` only if it carries no proof, so an already-proven task reuses its
   ## nonce. Returns SERVICE_NOT_AVAILABLE when no peer is available.
+  if self.isEdgePaused():
+    return lightpushResultServiceUnavailable(
+      "node is paused", PublishLocalErrorCode.NoServicePeer
+    )
   let peerOpt =
     if mixify:
       self.selectMixLightpushPeer(shard)

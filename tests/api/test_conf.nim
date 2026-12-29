@@ -166,7 +166,49 @@ suite "MessagingClientConf - field mapping + transport policy":
       LogosDeliveryMode.Core
     ).valueOr:
       raiseAssert error
-    check kc.nat == "none"
+    check kc.nat == Opt.some("none")
+
+  test "Edge mode defaults nat to none across CLI structured and flat configs and honors overrides":
+    let edgeDefault = MessagingClientConf()
+      .toWakuNodeConf(LogosDeliveryMode.Edge).valueOr:
+        raiseAssert error
+    let edgeExplicit = MessagingClientConf(nat: Opt.some("any")).toWakuNodeConf(
+      LogosDeliveryMode.Edge
+    ).valueOr:
+      raiseAssert error
+    let flatEdge = parseLogosDeliveryConf("""{"mode": "Edge", "clusterId": 7}""").valueOr:
+      raiseAssert error
+    let flatEdgeExplicit = parseLogosDeliveryConf(
+      """{"mode": "Edge", "nat": "any", "clusterId": 7}"""
+    ).valueOr:
+      raiseAssert error
+    let baseKernel = defaultKernelConf(ModeProtocolFlags()).valueOr:
+      raiseAssert error
+    let cliEdge = resolveCliConf(
+      LogosDeliveryNodeConf(
+        entryLayer: EntryLayer.messaging,
+        mode: Opt.some(LogosDeliveryMode.Edge),
+        kernel: baseKernel,
+      )
+    ).valueOr:
+      raiseAssert error
+    var explicitKernel = baseKernel
+    explicitKernel.nat = Opt.some("any")
+    let cliEdgeExplicit = resolveCliConf(
+      LogosDeliveryNodeConf(
+        entryLayer: EntryLayer.messaging,
+        mode: Opt.some(LogosDeliveryMode.Edge),
+        kernel: explicitKernel,
+      )
+    ).valueOr:
+      raiseAssert error
+    check:
+      edgeDefault.nat == Opt.some("none")
+      edgeExplicit.nat == Opt.some("any")
+      WakuNodeConf(flatEdge.kernelConf).nat == Opt.some("none")
+      WakuNodeConf(flatEdgeExplicit.kernelConf).nat == Opt.some("any")
+      WakuNodeConf(cliEdge.kernelConf).nat == Opt.some("none")
+      WakuNodeConf(cliEdgeExplicit.kernelConf).nat == Opt.some("any")
 
   test "explicit transport overrides win":
     let mc = MessagingClientConf(
@@ -323,7 +365,7 @@ suite "parseLogosDeliveryConf - JSON parsing":
       """{"mode": "Core", "messagingOverrides": {"nat": "none"}}"""
     ).valueOr:
       raiseAssert error
-    check WakuNodeConf(lc.kernelConf).nat == "none"
+    check WakuNodeConf(lc.kernelConf).nat == Opt.some("none")
 
   test "messaging overrides are recorded verbatim, unset fields left none":
     let lc = parseLogosDeliveryConf("""{"messagingOverrides": {"clusterId": 7}}""").valueOr:

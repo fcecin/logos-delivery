@@ -1,8 +1,10 @@
 {.used.}
 
-import results, std/[sequtils, net, sets, os, osproc, tables, tempfiles, strutils]
+import
+  results,
+  std/[importutils, sequtils, net, sets, os, osproc, tables, tempfiles, strutils]
 import chronos, metrics, testutils/unittests, stew/byteutils
-import libp2p/[peerid, peerinfo]
+import libp2p/[peerid, peerinfo, connmanager, peerstore, switch]
 import brokers/broker_context
 import ../testlib/[wakucore, wakunode, wakunodeconf, testasync, short_intervals]
 import ../testlib/futures
@@ -12,10 +14,20 @@ import logos_delivery/messaging/messaging_metrics
 import logos_delivery/messaging/messaging_client_lifecycle
 import logos_delivery/messaging/delivery_service/recv_service
 import logos_delivery/messaging/delivery_service/recv_service/backfill
+import logos_delivery/messaging/delivery_service/send_service/send_service
+import logos_delivery/channels/reliable_channel
+import logos_delivery/channels/scalable_data_sync/scalable_data_sync
 import logos_delivery/waku/persistency/persistency
+import logos_delivery/waku/common/databases/db_sqlite
 import logos_delivery/waku/requests/health_requests
-import logos_delivery/waku/node/health_monitor/health_status
-import logos_delivery/waku/api/health
+import
+  logos_delivery/waku/node/health_monitor/
+    [health_status, node_health_monitor, protocol_health]
+import logos_delivery/waku/api/[health, discovery, filter]
+import logos_delivery/waku/waku_filter_v2/client as waku_filter_client
+import logos_delivery/waku/rln/rln_plugin
+import logos_delivery/waku/waku
+import logos_delivery/waku/discovery/[discv5_peer_discovery, waku_discv5]
 import logos_delivery/api/conf/modes
 import logos_delivery/api/conf/logos_delivery_conf
 from logos_delivery/waku/waku_store/common import
@@ -39,6 +51,34 @@ import
   ]
 import tools/confutils/cli_args
 import logos_delivery/api/conf/messaging_conf
+
+type StubBlockingService = ref object of Service
+  startEntered: AsyncEvent
+  startRelease: AsyncEvent
+  blockStartOnce: bool
+  stopEntered: AsyncEvent
+  stopRelease: AsyncEvent
+  blockStopOnce: bool
+  stopCalls: int
+
+method start*(
+    s: StubBlockingService, switch: Switch
+) {.async: (raises: [CancelledError, LPError]).} =
+  if s.blockStartOnce:
+    s.blockStartOnce = false
+    s.startEntered.fire()
+    await s.startRelease.wait()
+
+method stop*(
+    s: StubBlockingService, switch: Switch
+) {.async: (raises: [CancelledError]).} =
+  s.stopCalls.inc()
+  if not s.startRelease.isNil():
+    s.startRelease.fire()
+  if s.blockStopOnce:
+    s.blockStopOnce = false
+    s.stopEntered.fire()
+    await s.stopRelease.wait()
 
 const TestTimeout = FUTURE_TIMEOUT_LONG ## the longest wait for an expected event
 const IdleTimeout = FUTURE_TIMEOUT_LONG ## the longest wait for an idle worker
@@ -978,11 +1018,23 @@ suite "Messaging API, Receive Service (backfill)":
     check events.receivedSources == @[MessageSource.History]
 
   asyncTest "Edge: a pause disconnects the node, and a resume fills its gap":
-    ## A paused edge holds no connection and dials no peer. After the resume it
-    ## subscribes again, and the message archived in the pause comes from Store.
+    ## A paused edge closes its transport sockets and stops loops.
+    ## After resume it subscribes again and fetches paused messages from Store.
+    privateAccess(LogosDelivery)
+    privateAccess(SendService)
+    privateAccess(RecvService)
+    privateAccess(BackfillState)
+    privateAccess(NodeHealthMonitor)
+    privateAccess(ConnManager)
+    privateAccess(PeerStore)
+    privateAccess(WakuFilterClient)
+    let root = createTempDir("recv-edge-pause-", "")
+    defer:
+      removeDir(root)
     let topic = ContentTopic("/waku/2/recv-edge-pause/proto")
     let net = await setupNetwork(
       topic,
+      root,
       messaging = requiredAnonymity(),
       mode = LogosDeliveryMode.Edge,
       remoteFilter = true,
@@ -996,35 +1048,218 @@ suite "Messaging API, Receive Service (backfill)":
     await node.connectToNodes(@[net.storeNodePeerInfo])
     await net.waitForFilterSubscriptionHealth(healthy = true)
     check await net.caughtUp()
+    let onlineBeforePause = await root.waitForRecord(
+      topic,
+      present = true,
+      state = Opt.some(TopicRecordState.Online),
+      within = IdleTimeout,
+    )
+    check onlineBeforePause.isSome()
     check await events.nothingMore(0)
 
+    let listenAddrsBeforePause = node.switch.peerInfo.listenAddrs
     let offline = net.waitForFilterSubscriptionHealth(healthy = false)
-    client.pause(disconnectAfter = ZeroDuration).expect("pause")
+    let firstPause = await net.subscriber.pause(disconnectAfter = ZeroDuration)
+    check firstPause.isOk()
+    # Outage persistence is flushed to SQLite before pause(0) returns.
+    let flushedRecords = await root.storedRecords()
+    check flushedRecords.getOrDefault((TestShard, topic)).state ==
+      TopicRecordState.Offline
     # A second pause is a no-op.
-    client.pause(disconnectAfter = ZeroDuration).expect("second pause")
+    let secondPause = await net.subscriber.pause(disconnectAfter = ZeroDuration)
+    check secondPause.isOk()
     await offline
-    checkUntilTimeout:
+
+    let startWhilePaused = await net.subscriber.start()
+    let connStatus = RequestConnectionStatus.request(net.subscriber.waku.brokerCtx)
+    let onlineWhilePaused = await net.subscriber.isOnline()
+    let storeHealthWhilePaused = await RequestProtocolHealth.request(
+      net.subscriber.waku.brokerCtx, StoreClientProtocol
+    )
+    let pxWhilePaused = await net.subscriber.waku.peerExchangeRequest(1'u64)
+    let filterHandlersBefore = node.wakuFilterClient.pushHandlers.len
+    let filterSubWhilePaused = await net.subscriber.waku.filterSubscribe(
+      TestShard,
+      @[topic],
+      proc(pubsubTopic: PubsubTopic, message: WakuMessage) {.async, gcsafe.} =
+        discard,
+    )
+    check:
       not node.switch.isConnected(servicePeerId)
+      net.subscriber.lifecycleState == LifecycleState.Paused
+      startWhilePaused.errorOr("") == "cannot start while node is paused"
+      net.subscriber.pauseDelayFut.isNil()
+      net.subscriber.waku.isEdgePaused()
+      net.subscriber.isRunning()
+      not client.sendService.running
+      client.recvService.msgPrunerHandler.isNil()
+      client.recvService.backfill.task.isNil()
+      not node.switch.connManager.running
+      node.switch.peerStore.pruneHandle.isNil()
+      net.subscriber.waku.healthMonitor.healthLoopFut.isNil()
+      net.subscriber.waku.healthMonitor.keepAliveFut.isNil()
+      net.subscriber.waku.healthMonitor.eventLoopMonitorFut.isNil()
+      net.subscriber.waku.healthMonitor.cachedProtocols.anyIt(
+        it.protocol == $WakuProtocol.RlnRelayProtocol
+      )
+      connStatus.isOk()
+      connStatus.get().connectionStatus == ConnectionStatus.Disconnected
+      onlineWhilePaused.isOk()
+      not onlineWhilePaused.get()
+      storeHealthWhilePaused.isOk()
+      storeHealthWhilePaused.get().healthStatus.health == HealthStatus.NOT_READY
+      pxWhilePaused.errorOr("") == "node is paused"
+      filterSubWhilePaused.errorOr("") == "node is paused"
+      node.wakuFilterClient.pushHandlers.len == filterHandlersBefore
+
+    # Listening sockets are closed, so inbound dials fail while paused.
+    let probe = newStandardSwitch()
+    await probe.start()
+    defer:
+      await probe.stop()
+    var inboundAccepted = false
+    try:
+      await probe.connect(node.switch.peerInfo.peerId, listenAddrsBeforePause)
+      inboundAccepted = true
+    except CatchableError:
+      inboundAccepted = false
+    check not inboundAccepted
+
+    # Sending while paused fails fast with NotConnected without enqueuing.
+    let pausedSend = await client.send(
+      MessageEnvelope.init(topic, "sent while paused".toBytes(), ephemeral = true)
+    )
+    check:
+      pausedSend.isErr()
+      pausedSend.error.kind == SendErrorKind.NotConnected
 
     # A refused dial is no failure of the peer, so the resume finds it as before.
-    check not await node.peerManager.connectPeer(net.storeNodePeerInfo)
-    check node.switch.peerStore[NumberFailedConnBook][servicePeerId] == 0
+    let dialWhilePaused = await node.peerManager.connectPeer(net.storeNodePeerInfo)
+    check:
+      not dialWhilePaused
+      node.switch.peerStore[NumberFailedConnBook][servicePeerId] == 0
 
     let gapMsg = await net.archiveAt(topic, now(), "archived while the node was paused")
-    check await events.nothingMore(0)
-    check not node.switch.isConnected(servicePeerId)
+    # Subscribing while paused defers SQLite writes until resume.
+    let pausedTopic = ContentTopic("/waku/2/recv-edge-paused-sub/proto")
+    let pausedSubRes = await client.subscribe(pausedTopic)
+    await sleepAsync(chronos.milliseconds(50))
+    let recordsWhilePaused = await root.storedRecords()
+    let nothingWhilePaused = await events.nothingMore(0)
+    check:
+      pausedSubRes.isOk()
+      (TestShard, pausedTopic) notin recordsWhilePaused
+      nothingWhilePaused
+      not node.switch.isConnected(servicePeerId)
 
-    (await client.resume()).expect("resume")
+    let resumeRes = await net.subscriber.resume()
+    check:
+      resumeRes.isOk()
+      net.subscriber.lifecycleState == LifecycleState.Running
+      not net.subscriber.waku.isEdgePaused()
+      client.sendService.running
+      not client.recvService.msgPrunerHandler.isNil()
+      not client.recvService.backfill.task.isNil()
+    let persistedAfterResume =
+      await root.waitForRecord(pausedTopic, present = true, within = IdleTimeout)
+    check persistedAfterResume.isSome()
     await net.waitForFilterSubscriptionHealth(healthy = true)
-    check await events.waitForEvents(TestTimeout)
-    check events.receivedMessages.len == 1 and
+    let gotEvents = await events.waitForEvents(TestTimeout)
+    check:
+      gotEvents
+      events.receivedMessages.len == 1
       events.receivedMessages[0].payload == gapMsg.payload
-    check events.receivedSources == @[MessageSource.History]
+      events.receivedSources == @[MessageSource.History]
     # A resume of a node that is not paused is a no-op.
-    (await client.resume()).expect("second resume")
+    let secondResume = await net.subscriber.resume()
+    check secondResume.isOk()
+
+    # Wait for topic records to return online so pause writes a fresh WAL frame.
+    let onlineAfterResume = await root.waitForRecord(
+      topic,
+      present = true,
+      state = Opt.some(TopicRecordState.Online),
+      within = IdleTimeout,
+    )
+    check onlineAfterResume.isSome()
+
+    # Blocked WAL checkpoint fails pause(0) and retries flush on the next pause(0).
+    let readerDb = SqliteDatabase.new(root / "messaging.db").expect("open reader db")
+    var readerOpen = true
+    defer:
+      if readerOpen:
+        let rbRes = readerDb.query("ROLLBACK;", NoopRowHandler)
+        check rbRes.isOk()
+        readerDb.close()
+    let beginRes = readerDb.query("BEGIN;", NoopRowHandler)
+    let readRes = readerDb.query("SELECT count(*) FROM kv;", NoopRowHandler)
+    check:
+      beginRes.isOk()
+      readRes.isOk()
+
+    let failedPause = await net.subscriber.pause(disconnectAfter = ZeroDuration)
+    let retryBlockedPause = await net.subscriber.pause(disconnectAfter = ZeroDuration)
+    check:
+      failedPause.isErr()
+      retryBlockedPause.isErr()
+      net.subscriber.lifecycleState == LifecycleState.Paused
+      not net.subscriber.pauseFlushed
+
+    let commitRes = readerDb.query("COMMIT;", NoopRowHandler)
+    check commitRes.isOk()
+    readerDb.close()
+    readerOpen = false
+
+    let retryUnblockedPause = await net.subscriber.pause(disconnectAfter = ZeroDuration)
+    check:
+      retryUnblockedPause.isOk()
+      net.subscriber.pauseFlushed
+
+    # Unsubscribing while paused persists on clean stop even before backfill start.
+    client.recvService.backfill.started = false
+    client.unsubscribe(pausedTopic).expect("unsubscribe while paused")
+    let stopWhilePaused = await net.subscriber.stop()
+    net.subscriber = nil
+    let recordsAfterStop = await root.storedRecords()
+    check:
+      stopWhilePaused.isOk()
+      (TestShard, pausedTopic) notin recordsAfterStop
 
   asyncTest "Edge: a resume before the disconnect delay leaves the node untouched":
+    privateAccess(LogosDelivery)
     let topic = ContentTopic("/waku/2/recv-edge-pause-delay/proto")
+    let net = await setupNetwork(
+      topic,
+      messaging = requiredAnonymity(),
+      mode = LogosDeliveryMode.Edge,
+      remoteFilter = true,
+    )
+    defer:
+      await net.teardown()
+    let node = net.subscriber.waku.node
+    await node.connectToNodes(@[net.storeNodePeerInfo])
+    await net.waitForFilterSubscriptionHealth(healthy = true)
+
+    let pauseDelayed = await net.subscriber.pause(disconnectAfter = 1.hours)
+    let resumed = await net.subscriber.resume()
+    check:
+      pauseDelayed.isOk()
+      resumed.isOk()
+      net.subscriber.pauseDelayFut.isNil()
+      net.subscriber.lifecycleState == LifecycleState.Running
+      node.switch.isConnected(net.storeNodePeerInfo.peerId)
+      node.subscriptionManager.edgeFilterPeerCount(TestShard) == 1
+
+    # Immediate pause right after cancelling a delayed pause still pauses cleanly.
+    let pauseNow = await net.subscriber.pause(disconnectAfter = ZeroDuration)
+    check:
+      pauseNow.isOk()
+      net.subscriber.lifecycleState == LifecycleState.Paused
+      net.subscriber.waku.isEdgePaused()
+
+  asyncTest "Edge: immediate pause coalesces delayed pause cancels resume and serializes races":
+    privateAccess(LogosDelivery)
+    let topic = ContentTopic("/waku/2/recv-edge-pause-race/proto")
     let net = await setupNetwork(
       topic,
       messaging = requiredAnonymity(),
@@ -1038,22 +1273,556 @@ suite "Messaging API, Receive Service (backfill)":
     await node.connectToNodes(@[net.storeNodePeerInfo])
     await net.waitForFilterSubscriptionHealth(healthy = true)
 
-    client.pause(disconnectAfter = 1.hours).expect("pause")
-    (await client.resume()).expect("resume")
+    # Shortening a pending delayed pause replaces the longer timer.
+    let longDelay = await net.subscriber.pause(disconnectAfter = 1.hours)
+    let shortDelay =
+      await net.subscriber.pause(disconnectAfter = chronos.milliseconds(50))
+    check:
+      longDelay.isOk()
+      shortDelay.isOk()
+    checkUntilTimeout:
+      net.subscriber.lifecycleState == LifecycleState.Paused
+    let resumeAfterShort = await net.subscriber.resume()
+    check resumeAfterShort.isOk()
+    await net.waitForFilterSubscriptionHealth(healthy = true)
 
-    check client.pauseFut.isNil()
-    check node.switch.isConnected(net.storeNodePeerInfo.peerId)
-    check node.subscriptionManager.edgeFilterPeerCount(TestShard) == 1
+    let delayed = await net.subscriber.pause(disconnectAfter = 1.hours)
+    check:
+      delayed.isOk()
+      not net.subscriber.pauseDelayFut.isNil()
+      not net.subscriber.waku.isEdgePaused()
+
+    let immediate = await net.subscriber.pause(disconnectAfter = ZeroDuration)
+    check:
+      immediate.isOk()
+      net.subscriber.pauseDelayFut.isNil()
+      net.subscriber.waku.isEdgePaused()
+      not node.switch.isConnected(net.storeNodePeerInfo.peerId)
+
+    let stubSvc = StubBlockingService()
+    node.switch.services.add(stubSvc)
+
+    # A send during pause teardown fails with NotConnected before reaching SendService.
+    let resumeForSendCheck = await net.subscriber.resume()
+    check resumeForSendCheck.isOk()
+    await net.waitForFilterSubscriptionHealth(healthy = true)
+    stubSvc.stopEntered = newAsyncEvent()
+    stubSvc.stopRelease = newAsyncEvent()
+    stubSvc.blockStopOnce = true
+    let teardownPauseFut = net.subscriber.pause(disconnectAfter = ZeroDuration)
+    let teardownReached = await stubSvc.stopEntered.wait().withTimeout(TestTimeout)
+    check teardownReached
+    let sendDuringTeardown = await client.send(
+      MessageEnvelope.init(topic, "mid teardown".toBytes(), ephemeral = true)
+    )
+    stubSvc.stopRelease.fire()
+    let teardownPauseRes = await teardownPauseFut
+    check:
+      teardownPauseRes.isOk()
+      sendDuringTeardown.isErr()
+      sendDuringTeardown.error.kind == SendErrorKind.NotConnected
+
+    # Positive-delay pause during resume waits instead of cancelling at 0 ms.
+    stubSvc.startEntered = newAsyncEvent()
+    stubSvc.startRelease = newAsyncEvent()
+    stubSvc.blockStartOnce = true
+    let resumeDuringDelayFut = net.subscriber.resume()
+    let delayResumeReached = await stubSvc.startEntered.wait().withTimeout(TestTimeout)
+    check delayResumeReached
+    let delayedWhileResuming = await net.subscriber.pause(disconnectAfter = 1.hours)
+    stubSvc.startRelease.fire()
+    let resumeDuringDelayRes = await resumeDuringDelayFut
+    check:
+      delayedWhileResuming.isOk()
+      resumeDuringDelayRes.isOk()
+      not net.subscriber.waku.isEdgePaused()
+      not net.subscriber.pauseDelayFut.isNil()
+    let cancelDelayPause = await net.subscriber.pause(disconnectAfter = ZeroDuration)
+    check cancelDelayPause.isOk()
+
+    # External cancel of resume rolls transport back to paused before releasing lock.
+    stubSvc.startEntered = newAsyncEvent()
+    stubSvc.startRelease = newAsyncEvent()
+    stubSvc.blockStartOnce = true
+    let extCancelResume = net.subscriber.resume()
+    let extReached = await stubSvc.startEntered.wait().withTimeout(TestTimeout)
+    check extReached
+    extCancelResume.cancelSoon()
+    stubSvc.startRelease.fire()
+    let extCancelDone = await allFutures(extCancelResume).withTimeout(TestTimeout)
+    check:
+      extCancelDone
+      extCancelResume.cancelled()
+      net.subscriber.lifecycleState == LifecycleState.Paused
+      net.subscriber.waku.isEdgePaused()
+
+    # Concurrent R1 -> P1 -> R2 while R1 is suspended in switch.start:
+    # P1 cancels R1 and is superseded by R2, so P1 never reports ok while node wakes.
+    stubSvc.startEntered = newAsyncEvent()
+    stubSvc.startRelease = newAsyncEvent()
+    stubSvc.blockStartOnce = true
+    let stopCallsBefore = stubSvc.stopCalls
+    let r1 = net.subscriber.resume()
+    let resumeReached = await stubSvc.startEntered.wait().withTimeout(TestTimeout)
+    check resumeReached
+    let p1 = net.subscriber.pause(disconnectAfter = ZeroDuration)
+    let r2 = net.subscriber.resume()
+    stubSvc.startRelease.fire()
+    let r1Res = await r1
+    let p1Res = await p1
+    let r2Res = await r2
+    check:
+      "cancelled" in r1Res.errorOr("")
+      "cancelled" in p1Res.errorOr("")
+      r2Res.isOk()
+      stubSvc.stopCalls > stopCallsBefore
+      net.subscriber.lifecycleState == LifecycleState.Running
+      not net.subscriber.waku.isEdgePaused()
+
+    # Concurrent P2 -> R3 -> P3 while P2 is suspended in switch.stop:
+    # R3 must return cancelled instead of resuming behind P3.
+    stubSvc.stopEntered = newAsyncEvent()
+    stubSvc.stopRelease = newAsyncEvent()
+    stubSvc.blockStopOnce = true
+    let p2 = net.subscriber.pause(disconnectAfter = ZeroDuration)
+    let p2Reached = await stubSvc.stopEntered.wait().withTimeout(TestTimeout)
+    check p2Reached
+    let r3 = net.subscriber.resume()
+    let p3 = net.subscriber.pause(disconnectAfter = ZeroDuration)
+    stubSvc.stopRelease.fire()
+    let p2Res = await p2
+    let r3Res = await r3
+    let p3Res = await p3
+    check:
+      p2Res.isOk()
+      "cancelled" in r3Res.errorOr("")
+      p3Res.isOk()
+      net.subscriber.lifecycleState == LifecycleState.Paused
+      net.subscriber.waku.isEdgePaused()
+
+    # Positive-delay pause while resume is queued behind pause(0) still arms the timer.
+    let resumeBeforeDelayedQueue = await net.subscriber.resume()
+    check resumeBeforeDelayedQueue.isOk()
+    stubSvc.stopEntered = newAsyncEvent()
+    stubSvc.stopRelease = newAsyncEvent()
+    stubSvc.blockStopOnce = true
+    let pQueued = net.subscriber.pause(disconnectAfter = ZeroDuration)
+    let pQueuedReached = await stubSvc.stopEntered.wait().withTimeout(TestTimeout)
+    check pQueuedReached
+    let rQueued = net.subscriber.resume()
+    # Delay must exceed QUIC transport stop (~300 ms) so rQueued finishes before firing.
+    let delayedAfterQueued =
+      await net.subscriber.pause(disconnectAfter = chronos.milliseconds(800))
+    stubSvc.stopRelease.fire()
+    let pQueuedRes = await pQueued
+    let rQueuedRes = await rQueued
+    check:
+      delayedAfterQueued.isOk()
+      "cancelled" in pQueuedRes.errorOr("")
+      rQueuedRes.isOk()
+    checkUntilTimeout:
+      net.subscriber.lifecycleState == LifecycleState.Paused
+
+    # Cancelling a queued resume while pause(0) runs does not fail pause(0).
+    let resumeBeforeCancelQueue = await net.subscriber.resume()
+    check resumeBeforeCancelQueue.isOk()
+    stubSvc.stopEntered = newAsyncEvent()
+    stubSvc.stopRelease = newAsyncEvent()
+    stubSvc.blockStopOnce = true
+    let pUnpoisoned = net.subscriber.pause(disconnectAfter = ZeroDuration)
+    let pUnpoisonedReached = await stubSvc.stopEntered.wait().withTimeout(TestTimeout)
+    check pUnpoisonedReached
+    let rCancelled = net.subscriber.resume()
+    rCancelled.cancelSoon()
+    let rCancelledDone = await allFutures(rCancelled).withTimeout(TestTimeout)
+    stubSvc.stopRelease.fire()
+    let pUnpoisonedRes = await pUnpoisoned
+    check:
+      rCancelledDone
+      rCancelled.cancelled()
+      pUnpoisonedRes.isOk()
+      net.subscriber.lifecycleState == LifecycleState.Paused
+
+  asyncTest "Edge: pause stops reliable channel SDS and segment loops while keeping state":
+    privateAccess(ReliableChannel)
+    privateAccess(ReliableChannelManager)
+    privateAccess(SdsHandler)
+    let topic = ContentTopic("/waku/2/recv-edge-pause-channels/proto")
+    var kernelConf = defaultTestWakuNodeConf(mode = LogosDeliveryMode.Edge)
+    kernelConf.quicSupport = false
+    var edge: LogosDelivery
+    lockNewGlobalBrokerContext:
+      let fullConf = LogosDeliveryConf
+        .init(
+          KernelConf(kernelConf),
+          backfillOverrides(enabled = false),
+          Opt.some(ReliableChannelManagerConf()),
+        )
+        .expect("full conf")
+      edge = (await LogosDelivery.new(fullConf)).expect("create edge")
+      edge.shortenIntervals()
+      (await edge.start()).expect("start edge")
+    defer:
+      let stopRes = await edge.stop()
+      check stopRes.isOk()
+
+    let ch1Id = edge.reliableChannelManager
+      .createReliableChannel("ch-1", topic, SdsParticipantID("sender-1"))
+      .expect("create ch-1")
+    let ch1 = edge.reliableChannelManager.channels[ch1Id]
+    check:
+      not ch1.cleanupFut.isNil()
+      ch1.sdsHandler.reliabilityManager.periodicTasks.len > 0
+
+    let pauseRes = await edge.pause(disconnectAfter = ZeroDuration)
+    let pausedCh1Send = await ch1.send("while paused".toBytes())
+    check:
+      pauseRes.isOk()
+      edge.reliableChannelManager.paused
+      ch1.cleanupFut.isNil()
+      ch1.sdsHandler.reliabilityManager.periodicTasks.len == 0
+      edge.reliableChannelManager.channelExists(ch1Id)
+      "NotConnected" in pausedCh1Send.errorOr("")
+      ch1.sdsHandler.reliabilityManager.channels.len == 0
+
+    # Creating a channel while paused is refused so local persistence stays idle.
+    let pausedCreate = edge.reliableChannelManager.createReliableChannel(
+      "ch-2", topic, SdsParticipantID("sender-2")
+    )
+    check:
+      "paused" in pausedCreate.errorOr("")
+      not edge.reliableChannelManager.channelExists("ch-2")
+
+    # Hold the SDS lock during resume so the sweep blocks on rm.lock.acquire.
+    # Pausing then checks that cancelSdsTask exits without deadlocking.
+    await ch1.sdsHandler.reliabilityManager.lock.acquire()
+    let resumeRes = await edge.resume()
+    check:
+      resumeRes.isOk()
+      not edge.reliableChannelManager.paused
+      not ch1.cleanupFut.isNil()
+      ch1.sdsHandler.reliabilityManager.periodicTasks.len > 0
+
+    let contendedPauseFut = edge.pause(disconnectAfter = ZeroDuration)
+    let contendedFinished = await contendedPauseFut.withTimeout(TestTimeout)
+    ch1.sdsHandler.reliabilityManager.lock.release2()
+    check:
+      contendedFinished
+      contendedPauseFut.read().isOk()
+      ch1.sdsHandler.reliabilityManager.periodicTasks.len == 0
+
+    let resumeForDrain = await edge.resume()
+    check resumeForDrain.isOk()
+
+    let encryptEntered = newAsyncEvent()
+    let encryptRelease = newAsyncEvent()
+    let decryptEntered = newAsyncEvent()
+    let decryptRelease = newAsyncEvent()
+    let gatedCrypto = ChannelCrypto
+      .init(
+        encrypt = proc(
+            data: seq[byte]
+        ): Future[Result[seq[byte], string]] {.async: (raises: []).} =
+          encryptEntered.fire()
+          await noCancel encryptRelease.wait()
+          return ok(data),
+        decrypt = proc(
+            data: seq[byte]
+        ): Future[Result[seq[byte], string]] {.async: (raises: []).} =
+          decryptEntered.fire()
+          await noCancel decryptRelease.wait()
+          return ok(data),
+      )
+      .expect("gated crypto")
+    let ch2Id = edge.reliableChannelManager
+      .createReliableChannel(
+        "ch-2", topic, SdsParticipantID("sender-2"), encryption = Opt.some(gatedCrypto)
+      )
+      .expect("create ch-2 after resume")
+    let ch2 = edge.reliableChannelManager.channels[ch2Id]
+    check:
+      not ch2.cleanupFut.isNil()
+      ch2.sdsHandler.reliabilityManager.periodicTasks.len > 0
+
+    var ch2ReceivedCount = 0
+    let ch2Listener = ChannelMessageReceivedEvent
+      .listen(
+        edge.waku.brokerCtx,
+        proc(evt: ChannelMessageReceivedEvent) {.async: (raises: []).} =
+          if evt.channelId == ch2Id:
+            inc ch2ReceivedCount
+        ,
+      )
+      .expect("listen ch-2")
+    defer:
+      await ChannelMessageReceivedEvent.dropListener(edge.waku.brokerCtx, ch2Listener)
+
+    # In-flight ingress drains before pause(0) returns without SDS or event emission.
+    let fakeMsg = WakuMessage(
+      payload: "incoming".toBytes(),
+      contentTopic: topic,
+      meta: LipWireReliableChannelVersion.toBytes(),
+    )
+    MessageReceivedEvent.emit(
+      edge.waku.brokerCtx, "0xdeadbeef", fakeMsg, MessageSource.Live
+    )
+    let decryptHit = await decryptEntered.wait().withTimeout(TestTimeout)
+    check decryptHit
+    let ingressPauseFut = edge.pause(disconnectAfter = ZeroDuration)
+    await sleepAsync(chronos.milliseconds(20))
+    check:
+      not ingressPauseFut.finished()
+      ch2.activeOps == 1
+    decryptRelease.fire()
+    let ingressPauseFinished = await ingressPauseFut.withTimeout(TestTimeout)
+    check:
+      ingressPauseFinished
+      ingressPauseFut.read().isOk()
+      ch2.activeOps == 0
+      ch2ReceivedCount == 0
+      ch2.sdsHandler.reliabilityManager.channels.len == 0
+
+    # In-flight channel send drains before pause(0) returns and aborts mid-send.
+    let resumeForSend = await edge.resume()
+    check resumeForSend.isOk()
+    let inflightSend = ch2.send("mid-send".toBytes())
+    let encryptHit = await encryptEntered.wait().withTimeout(TestTimeout)
+    check encryptHit
+    let sendPauseFut = edge.pause(disconnectAfter = ZeroDuration)
+    await sleepAsync(chronos.milliseconds(20))
+    check:
+      not sendPauseFut.finished()
+      ch2.activeOps == 1
+    encryptRelease.fire()
+    let sendPauseFinished = await sendPauseFut.withTimeout(TestTimeout)
+    let inflightSendFinished = await inflightSend.withTimeout(TestTimeout)
+    check:
+      sendPauseFinished
+      sendPauseFut.read().isOk()
+      inflightSendFinished
+      "NotConnected" in inflightSend.read().errorOr("")
+      ch2.activeOps == 0
+      ch2.channelReqs.len == 0
+      ch2.sdsHandler.reliabilityManager.periodicTasks.len == 0
+
+    # Mid-SDS ingress drains and emits its message before pause(0) returns.
+    let resumeForMidSds = await edge.resume()
+    check resumeForMidSds.isOk()
+    let ch3Id = edge.reliableChannelManager
+      .createReliableChannel("ch-3", topic, SdsParticipantID("sender-3"))
+      .expect("create ch-3")
+    let ch3 = edge.reliableChannelManager.channels[ch3Id]
+    var ch3ReceivedCount = 0
+    let ch3Listener = ChannelMessageReceivedEvent
+      .listen(
+        edge.waku.brokerCtx,
+        proc(evt: ChannelMessageReceivedEvent) {.async: (raises: []).} =
+          if evt.channelId == ch3Id:
+            inc ch3ReceivedCount
+        ,
+      )
+      .expect("listen ch-3")
+    defer:
+      await ChannelMessageReceivedEvent.dropListener(edge.waku.brokerCtx, ch3Listener)
+    let rawSegs =
+      ch3.segmentation.performSegmentation("mid-sds-msg".toBytes()).expect("segment")
+    let senderSds =
+      SdsHandler.new(SdsConfig(), ch3Id, SdsParticipantID("remote-sender"))
+    let wrappedSds = (await senderSds.wrapOutgoing(rawSegs[0])).expect("wrap sds")
+    await ch3.sdsHandler.ingressLock.acquire()
+    let sdsMsg = WakuMessage(
+      payload: wrappedSds,
+      contentTopic: topic,
+      meta: LipWireReliableChannelVersion.toBytes(),
+    )
+    MessageReceivedEvent.emit(
+      edge.waku.brokerCtx, "0xcafebabe", sdsMsg, MessageSource.Live
+    )
+    checkUntilTimeout:
+      ch3.activeOps == 1
+    let midSdsPauseFut = edge.pause(disconnectAfter = ZeroDuration)
+    await sleepAsync(chronos.milliseconds(20))
+    check not midSdsPauseFut.finished()
+    ch3.sdsHandler.ingressLock.release2()
+    let midSdsPauseFinished = await midSdsPauseFut.withTimeout(TestTimeout)
+    check:
+      midSdsPauseFinished
+      midSdsPauseFut.read().isOk()
+      ch3.activeOps == 0
+      ch3ReceivedCount == 1
+
+    # Verify cancelSdsTask survives multiple retry ticks without dropping the task.
+    let resumeForMultiTick = await edge.resume()
+    check resumeForMultiTick.isOk()
+    let multiTickStarted = newAsyncEvent()
+    proc slowSwallowingSweep() {.async: (raises: [CancelledError]).} =
+      multiTickStarted.fire()
+      let releaseAt = Moment.now() + chronos.milliseconds(40)
+      while Moment.now() < releaseAt:
+        try:
+          await sleepAsync(chronos.milliseconds(15))
+        except CancelledError:
+          discard
+      await sleepAsync(chronos.hours(1))
+
+    let syntheticSweep = FutureBase(slowSwallowingSweep())
+    ch1.sdsHandler.reliabilityManager.periodicTasks.add(syntheticSweep)
+    let sweepStarted = await multiTickStarted.wait().withTimeout(TestTimeout)
+    check sweepStarted
+    let multiTickPause = await edge.pause(disconnectAfter = ZeroDuration)
+    check:
+      multiTickPause.isOk()
+      syntheticSweep.finished()
+      ch1.sdsHandler.reliabilityManager.periodicTasks.len == 0
+
+  asyncTest "Edge: pause stops discv5 and mix loops and reports mix not running":
+    privateAccess(Discv5PeerDiscovery)
+    privateAccess(WakuDiscoveryV5)
+    var kernelConf = defaultTestWakuNodeConf(mode = LogosDeliveryMode.Edge)
+    kernelConf.discv5Discovery = Opt.some(true)
+    kernelConf.mix = Opt.some(true)
+    kernelConf.mixAllowAllAddresses = true
+    kernelConf.quicSupport = false
+    var edge: LogosDelivery
+    lockNewGlobalBrokerContext:
+      edge = (
+        await LogosDelivery.new(
+          nodeConf(kernelConf, backfillOverrides(enabled = false))
+        )
+      ).expect("create edge")
+      edge.shortenIntervals()
+      (await edge.start()).expect("start edge")
+    defer:
+      let stopRes = await edge.stop()
+      check stopRes.isOk()
+
+    check:
+      not edge.waku.wakuDiscv5.isNil()
+      not edge.waku.node.wakuMix.isNil()
+      edge.waku.node.wakuMix.started
+      edge.waku.discv5Discovery.running
+
+    let discLoopBefore = edge.waku.wakuDiscv5.searchLoopHandle
+    let pauseRes = await edge.pause(disconnectAfter = ZeroDuration)
+    let mixHealthPaused = edge.waku.reportedProtocolHealth(WakuProtocol.MixProtocol)
+    check:
+      pauseRes.isOk()
+      edge.waku.isEdgePaused()
+      edge.waku.wakuDiscv5.isNil()
+      not edge.waku.node.wakuMix.started
+      not edge.waku.discv5Discovery.running
+      discLoopBefore.finished()
+      edge.waku.enrReconcileLoopHandle.isNil()
+      mixHealthPaused.health == HealthStatus.NOT_READY
+      mixHealthPaused.desc == Opt.some("Node is paused")
+
+    let resumeRes = await edge.resume()
+    check:
+      resumeRes.isOk()
+      not edge.waku.isEdgePaused()
+      not edge.waku.wakuDiscv5.isNil()
+      edge.waku.node.wakuMix.started
+      edge.waku.discv5Discovery.running
+      not edge.waku.enrReconcileLoopHandle.isNil()
+
+  asyncTest "Edge: pause stops metrics server and log loop rebinds ephemeral port and guards direct RLN health":
+    privateAccess(Waku)
+    var kernelConf = defaultTestWakuNodeConf(mode = LogosDeliveryMode.Edge)
+    kernelConf.quicSupport = false
+    kernelConf.metricsServer = true
+    kernelConf.metricsServerPort = 0'u16
+    var edge: LogosDelivery
+    lockNewGlobalBrokerContext:
+      edge = (
+        await LogosDelivery.new(
+          nodeConf(kernelConf, backfillOverrides(enabled = false))
+        )
+      ).expect("create edge")
+      edge.shortenIntervals()
+      (await edge.start()).expect("start edge")
+    defer:
+      let stopRes = await edge.stop()
+      check stopRes.isOk()
+
+    # Attach a stub RLN plugin to check direct RequestProtocolHealth while paused.
+    edge.waku.node.rlnPlugin = Opt.some(
+      RlnPlugin(
+        name: "stub",
+        isReady: proc(): Future[bool] {.async: (raises: [CancelledError]).} =
+          return true,
+      )
+    )
+    let firstMetricsPort = edge.waku.node.ports.metrics
+    check:
+      firstMetricsPort != 0'u16
+      not edge.waku.metricsServer.isNil()
+      not edge.waku.metricsLogHandle.isNil()
+
+    let pauseRes = await edge.pause(disconnectAfter = ZeroDuration)
+    let rlnHealthPaused =
+      await RequestProtocolHealth.request(edge.waku.brokerCtx, RlnRelayProtocol)
+    check:
+      pauseRes.isOk()
+      edge.waku.metricsServer.isNil()
+      edge.waku.metricsLogHandle.isNil()
+      rlnHealthPaused.isOk()
+      rlnHealthPaused.get().healthStatus.health == HealthStatus.NOT_READY
+      rlnHealthPaused.get().healthStatus.desc == Opt.some("Node is paused")
+
+    # Occupy the previous ephemeral metrics port so resume must rebind Port(0).
+    let occupier = createStreamServer(initTAddress("127.0.0.1", Port(firstMetricsPort)))
+    defer:
+      await occupier.closeWait()
+
+    let resumeRes = await edge.resume()
+    check:
+      resumeRes.isOk()
+      not edge.waku.metricsServer.isNil()
+      not edge.waku.metricsLogHandle.isNil()
+      edge.waku.node.ports.metrics != firstMetricsPort
+
+    # LogosDelivery.stop rejects pause and resume before beforeLayers runs.
+    var pauseDuringStopErr = ""
+    var resumeDuringStopErr = ""
+    let stopRes = await edge.stop(
+      beforeLayers = proc(): Future[void] {.async: (raises: []), gcsafe.} =
+        try:
+          pauseDuringStopErr = (await edge.pause(ZeroDuration)).errorOr("")
+          resumeDuringStopErr = (await edge.resume()).errorOr("")
+        except CatchableError:
+          discard
+    )
+    check:
+      stopRes.isOk()
+      pauseDuringStopErr.len > 0
+      resumeDuringStopErr.len > 0
 
   asyncTest "a pause of a Core node is an error":
+    privateAccess(LogosDelivery)
     let net = await setupNetwork(ContentTopic("/waku/2/recv-core-pause/proto"))
     defer:
       await net.teardown()
 
-    let paused = net.subscriber.messagingClient.pause()
+    let paused = await net.subscriber.pause()
     check paused.isErr()
     check paused.error.contains("only an edge node can be paused")
-    check net.subscriber.messagingClient.pauseFut.isNil()
+    check net.subscriber.pauseDelayFut.isNil()
+
+    # Non-relay node with server Store mounted is not a pausable edge node.
+    var storeConf = defaultTestWakuNodeConf(mode = LogosDeliveryMode.Edge)
+    storeConf.quicSupport = false
+    storeConf.store = Opt.some(true)
+    var storeNode: LogosDelivery
+    lockNewGlobalBrokerContext:
+      storeNode = (
+        await LogosDelivery.new(nodeConf(storeConf, backfillOverrides(enabled = false)))
+      ).expect("create non-relay store node")
+      (await storeNode.start()).expect("start non-relay store node")
+    defer:
+      let stopRes = await storeNode.stop()
+      check stopRes.isOk()
+    let pausedStore = await storeNode.pause(disconnectAfter = ZeroDuration)
+    check "only an edge node can be paused" in pausedStore.errorOr("")
 
   asyncTest "Edge: a topic on a shard with no filter service is a gap, filled when the shard gets one":
     ## With two shards, `/recv-a/1` maps to shard 0 and `/recv-b/1` to shard 1.

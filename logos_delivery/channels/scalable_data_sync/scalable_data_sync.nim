@@ -66,6 +66,7 @@ type
       ## captures the channel to run its dispatch tail, so it cannot be
       ## passed to `new`. The other callbacks need no channel and are wired
       ## internally in `installCallbacks`.
+    activePauseFut: Future[void]
 
 proc computeMessageId(self: SdsHandler, payload: seq[byte]): SdsMessageID =
   ## keccak-256(senderId + wrap-time nanoseconds + content): unique per
@@ -141,6 +142,23 @@ proc new*(
   handler.installCallbacks()
   return handler
 
+const SdsCancelRetryInterval = chronos.milliseconds(10)
+
+proc cancelSdsTask(task: FutureBase) {.async: (raises: []).} =
+  ## Re-issues cancel until the nim-sds sweep loop reaches `sleepAsync` and exits.
+  # TODO: workaround nim-sds sweeps swallow CancelledError on lock or IO awaits.
+  if task.finished():
+    return
+  let joined = task.join()
+  while not task.finished():
+    task.cancelSoon()
+    let tick = sleepAsync(SdsCancelRetryInterval)
+    let winner = await noCancel race(FutureBase(joined), FutureBase(tick))
+    if not tick.finished():
+      await noCancel tick.cancelAndWait()
+    if winner == FutureBase(joined):
+      break
+
 proc start*(self: SdsHandler) =
   ## Starts the SDS background loops. Persisted channel state is restored
   ## lazily on first use: `wrapOutgoing` and `handleIncoming` both ensure
@@ -148,8 +166,36 @@ proc start*(self: SdsHandler) =
   ## replay right after a restart is still caught.
   self.reliabilityManager.startPeriodicTasks()
 
+proc pause*(self: SdsHandler) {.async: (raises: []).} =
+  ## Stops the SDS periodic sweeps while keeping in-memory and persisted state.
+  # TODO: workaround nim-sds lacks pausePeriodicTasks so we cancel tasks directly.
+  if not self.activePauseFut.isNil() and not self.activePauseFut.finished():
+    await noCancel self.activePauseFut.join()
+  let tasks = self.reliabilityManager.periodicTasks
+  if tasks.len == 0:
+    return
+  self.reliabilityManager.periodicTasks.setLen(0)
+  proc cancelAll(pending: seq[FutureBase]) {.async: (raises: []).} =
+    for task in pending:
+      await cancelSdsTask(task)
+
+  let fut = cancelAll(tasks)
+  self.activePauseFut = fut
+  await noCancel fut.join()
+  if self.activePauseFut == fut:
+    self.activePauseFut = nil
+
+proc resume*(self: SdsHandler) {.gcsafe, raises: [].} =
+  ## Restarts the SDS periodic sweeps after `pause`.
+  if self.reliabilityManager.periodicTasks.len == 0:
+    self.reliabilityManager.startPeriodicTasks()
+
 proc stop*(self: SdsHandler) {.async: (raises: []).} =
-  ## Cancels the background loops. Persisted state is left intact.
+  ## Cancels the background loops and drains in-flight ingress before cleanup.
+  await self.pause()
+  await noCancel self.ingressLock.acquire()
+  defer:
+    self.ingressLock.release2()
   await self.reliabilityManager.cleanup()
 
 proc wrapOutgoing*(

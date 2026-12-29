@@ -71,6 +71,7 @@ const DefaultKernelModeFlags* = ModeProtocolFlags(
   store: Opt.some(false),
   discv5Discovery: Opt.some(true),
   peerExchange: Opt.some(DefaultCLIPeerExchange),
+  nat: Opt.some(DefaultCLINat),
 )
 
 type ConfResult*[T] = Result[T, string]
@@ -204,10 +205,11 @@ type WakuNodeConf* = object
   nat* {.
     desc:
       "Specify method to use for determining public address. " &
-      "Must be one of: any, none, upnp, pmp, extip:<IP>.",
-    defaultValue: DefaultCLINat,
+      "Must be one of: any, none, upnp, pmp, extip:<IP>. " &
+      "Default is none in Edge mode, otherwise any.",
+    defaultValue: Opt.none(string),
     name: "nat"
-  .}: string
+  .}: Opt[string]
 
   extMultiAddrs* {.
     desc:
@@ -1168,8 +1170,8 @@ proc toWakuConf*(n: WakuNodeConf): ConfResult[WakuConf] =
 
   b.withP2pListenAddress(n.listenAddress)
   b.withP2pTcpPort(n.tcpPort)
-  if n.nat.strip() != "":
-    b.withNatStrategy(n.nat)
+  if n.nat.isSome() and n.nat.get().strip() != "":
+    b.withNatStrategy(n.nat.get())
   b.withExtMultiAddrs(n.extMultiAddrs)
   b.withMaxConnections(n.maxConnections)
 

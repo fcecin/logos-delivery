@@ -85,7 +85,7 @@ when isMainModule:
 
   wakuNodeConf.logLevel = conf.logLevel
   wakuNodeConf.logFormat = conf.logFormat
-  wakuNodeConf.nat = conf.nat
+  wakuNodeConf.nat = Opt.some(conf.nat)
   wakuNodeConf.maxConnections = 500
   wakuNodeConf.restAddress = conf.restAddress
   wakuNodeConf.restPort = conf.restPort
