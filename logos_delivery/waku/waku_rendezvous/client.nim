@@ -207,7 +207,7 @@ proc requestAll*(
   # Get a random WakuRDV peer
   let rpi = self.peerManager.selectPeer(WakuRendezVousCodec).valueOr:
     return err(
-      "could not get a peer supporting " & WakuRendezVousCodec & " for namespace: " &
+      "could not get a peer supporting " & $WakuRendezVousCodec & " for namespace: " &
         namespace
     )
 
@@ -226,7 +226,7 @@ proc requestAll*(
   for record in records:
     if not self.switch.peerStore.peerExists(record.peerId):
       logos_delivery_rendezvous_peer_found.inc()
-    if record.peerId == self.switch.peerInfo.peerId:
+    if record.peerId == self.switch.peerId:
       continue
     # A stale registration must not replace the addresses of a newer Mix hop.
     if record.seqNo < self.switch.peerStore[MixRecordSeqBook][record.peerId]:

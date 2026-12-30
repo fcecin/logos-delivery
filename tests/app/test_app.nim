@@ -203,14 +203,15 @@ suite "Node app - Waku initialization":
       raiseAssert error
 
     let extra = MultiAddress.init("/ip4/203.0.113.55/tcp/60555").get()
-    waku.node.switch.peerInfo.addressMappers.add(
+    waku.node.switch.addressManager.addMapper(
       proc(
           addrs: seq[MultiAddress]
       ): Future[seq[MultiAddress]] {.gcsafe, async: (raises: [CancelledError]).} =
-        return addrs & @[extra]
+        return addrs & @[extra],
+      AddrSource.PortMapped,
     )
     let fieldBefore = waku.node.enr.tryGet(MultiaddrEnrField, seq[byte])
-    waitFor waku.node.switch.peerInfo.update()
+    waitFor waku.node.switch.refreshAddresses()
 
     let fieldAfter = waku.node.enr.tryGet(MultiaddrEnrField, seq[byte])
     check:

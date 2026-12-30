@@ -219,6 +219,10 @@ pkgs.stdenv.mkDerivation {
     ln -sf "$(command -v $AR)" $TMPDIR/arshim/ar
     export PATH=$TMPDIR/arshim:$PATH
 
+    # Pre-stage bearssl patched csources on the Linux host without mingw's os=windows nim.cfg.
+    env -u NIM_CONFIG_DIR ${pkgs.buildPackages.nim-unwrapped-2_2}/bin/nim c \
+      --compileOnly --nimcache:$NIMCACHE ${deps.bearssl}/bearssl/abi/csources.nim
+
     # config.nims links rln statically on Windows, as MSYS2 does, from the
     # archive this variable names -- so no rln DLL ships.
     ${lib.optionalString enableRln "export LIBRLN_FILE=${zerokitRln}/lib/librln.a"}

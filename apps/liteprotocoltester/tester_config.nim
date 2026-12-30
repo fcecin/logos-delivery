@@ -195,7 +195,7 @@ proc load*(T: type LiteProtocolTesterConf, version = ""): ConfResult[T] =
 proc getPubsubTopic*(conf: LiteProtocolTesterConf): PubsubTopic =
   return $RelayShard(clusterId: conf.clusterId, shardId: conf.shard)
 
-proc getCodec*(conf: LiteProtocolTesterConf): string =
+proc getCodec*(conf: LiteProtocolTesterConf): ProtoCodec =
   return
     if conf.testFunc == TesterFunctionality.RECEIVER:
       WakuFilterSubscribeCodec

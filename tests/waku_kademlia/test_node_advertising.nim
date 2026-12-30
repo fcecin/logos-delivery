@@ -5,16 +5,14 @@ import testutils/unittests, chronos, results
 import mix_rln_spam_protection/module_api
 import libp2p/extended_peer_record
 import libp2p/protocols/service_discovery/types as sd_types
-import libp2p/protocols/kademlia/types
+import libp2p/protocols/kademlia/[protobuf, store, types]
 import libp2p/protocols/connectivity/autonat/types as autonat_types
 import libp2p_mix, libp2p_mix/curve25519
 import
   logos_delivery/waku/waku_core,
   logos_delivery/waku/node/[waku_node, waku_node/relay],
-  logos_delivery/waku/discovery/[
-    waku_kademlia, service_discovery, self_advertisement, delivery_advert,
-    peer_discovery_interface,
-  ],
+  logos_delivery/waku/discovery/
+    [waku_kademlia, service_discovery, self_advertisement, peer_discovery_interface],
   logos_delivery/waku/waku_enr/capabilities,
   tools/confutils/cli_args,
   ../testlib/[wakucore, wakunode, testasync]
@@ -39,10 +37,12 @@ proc selfRecordKey(node: WakuNode): RecordKey =
 
 proc publishedRecord(node: WakuNode): Opt[ExtendedPeerRecord] =
   ## The self record the protocol stored in its own table.
-  let disco = node.wakuKademlia.protocol
-  let entry = disco.dataTable.get(node.selfRecordKey()).valueOr:
-    return Opt.none(ExtendedPeerRecord)
-  let record = SignedExtendedPeerRecord.decode(entry.value.toBytes()).valueOr:
+  let store = node.wakuKademlia.protocol.store
+  let stored = store
+    .getValue(node.selfRecordKey(), UnixTimestamp.now())
+    .expect("a DHT store that can be read").valueOr:
+      return Opt.none(ExtendedPeerRecord)
+  let record = SignedExtendedPeerRecord.decode(stored.record.value.toBytes()).valueOr:
     return Opt.none(ExtendedPeerRecord)
   Opt.some(record.data)
 
@@ -109,7 +109,9 @@ suite "Waku Kademlia node advertising":
     await node.stop()
     check not node.isAdvertised(service)
     ## The stored record survives the stop. Delete it so the restart must publish anew.
-    node.wakuKademlia.protocol.dataTable.del(node.selfRecordKey())
+    node.wakuKademlia.protocol.store.delValue(node.selfRecordKey()).expect(
+      "a DHT store that can be changed"
+    )
 
     await node.start()
     check node.isAdvertised(service)
@@ -163,9 +165,9 @@ suite "Waku Kademlia node advertising":
       node.isAdvertised(first)
 
     let addrs = node.switch.peerInfo.addrs
-    node.switch.peerInfo.addrs = @[]
+    node.switch.localPeerInfo.publishAddrs(@[])
     let res = await backend.startAdvertising(key, @[2'u8], @[])
-    node.switch.peerInfo.addrs = addrs
+    node.switch.localPeerInfo.publishAddrs(addrs)
     check:
       res.isErr()
       not node.isAdvertised(first)
@@ -211,11 +213,9 @@ suite "Waku Kademlia node advertising":
     check not node.isAdvertised(delivery)
     await node.stop()
 
-  asyncTest "the self record of a mix node lists no mix key":
-    ## The record libp2p publishes under the node's peer id, which a random
-    ## lookup returns, does not carry the `/mix/1.0.0` entry of the record the
-    ## node signs for its advert. libp2p 2.5 keeps a caller-signed advert out of
-    ## that record altogether, the delivery service included.
+  asyncTest "the self record of a mix node is the record that the node signed":
+    ## A random lookup returns the record that libp2p publishes under the peer ID.
+    ## libp2p 2.5 publishes a record that the node signed in place of its own one.
     let service = ServiceInfo(id: "/test/service/1.0.0", data: Opt.none(seq[byte]))
     let node = newAdvertisingNode(parseIpAddress("127.0.0.1"), service)
     let mixKeys = generateKeyPair().expect("mix key pair")
@@ -256,19 +256,12 @@ suite "Waku Kademlia node advertising":
     let signed = SignedExtendedPeerRecord.decode(advert.bytes).expect("signed advert")
     check signed.data.services.anyIt(it.id == MixProtocolID)
 
-    ## An address change makes libp2p publish its self record again.
-    node.switch.peerInfo.notifyObservers()
+    # libp2p publishes the new record in a later turn of the event loop.
     checkUntilTimeout:
-      node.publishedRecord().isSome()
+      delivery in node.publishedServices()
     check:
-      delivery notin node.publishedServices()
-      evaluateMixHopEligibility(
-        node.publishedServices().mapIt(
-          DiscoveredService(id: it.id, data: it.data.get(@[]))
-        ),
-        conf.networkConf.clusterId,
-      ).kind != MixHopEligibilityKind.Admit
-      node.publishedServices().allIt(it.id != MixProtocolID)
+      node.publishedRecord().get().services == signed.data.services
+      node.publishedAddresses() == node.advertisedAddresses(LogosDeliveryServiceId)
 
   proc newHeldMixNode(
       mixRln = true, allowAllAddresses = true
@@ -337,7 +330,8 @@ suite "Waku Kademlia node advertising":
     )
 
     ## A change of another part of the record does not end the hold.
-    node.switch.peerInfo.notifyObservers()
+    let added = MultiAddress.init("/ip4/10.1.2.3/tcp/60123").get()
+    node.switch.localPeerInfo.publishAddrs(node.switch.peerInfo.addrs & added)
     await sleepAsync(500.milliseconds)
     check not node.wakuKademlia.protocol.advertiser.providedAdverts.hasKey(
       LogosDeliveryServiceId.hashServiceId()
@@ -375,7 +369,7 @@ suite "Waku Kademlia node advertising":
       LogosDeliveryServiceId.hashServiceId()
     )
 
-    node.setMixReachability(NetworkReachability.Reachable)
+    node.setNodeReachability(NetworkReachability.Reachable)
     checkUntilTimeout:
       node.advertListsMixKey()
 
@@ -387,14 +381,14 @@ suite "Waku Kademlia node advertising":
     await node.startRecordAdvertising(mixMembershipHold = 300.milliseconds)
     checkUntilTimeout:
       node.advertListsMixKey()
-    check node.mixReachability == NetworkReachability.Unknown
+    check node.nodeReachability == NetworkReachability.Unknown
 
   asyncTest "a mix node that is not reachable advertises without mix":
     let node = await newHeldMixNode(mixRln = false, allowAllAddresses = false)
     defer:
       await node.stop()
     await node.startRecordAdvertising()
-    node.setMixReachability(NetworkReachability.NotReachable)
+    node.setNodeReachability(NetworkReachability.NotReachable)
     checkUntilTimeout:
       node.wakuKademlia.protocol.advertiser.providedAdverts.hasKey(
         LogosDeliveryServiceId.hashServiceId()
@@ -403,10 +397,10 @@ suite "Waku Kademlia node advertising":
 
     ## Once reachable, it advertises its mix key, and drops it again when it
     ## is not reachable any more.
-    node.setMixReachability(NetworkReachability.Reachable)
+    node.setNodeReachability(NetworkReachability.Reachable)
     checkUntilTimeout:
       node.advertListsMixKey()
-    node.setMixReachability(NetworkReachability.NotReachable)
+    node.setNodeReachability(NetworkReachability.NotReachable)
     checkUntilTimeout:
       not node.advertListsMixKey()
 
@@ -427,10 +421,9 @@ suite "Waku Kademlia node advertising":
       node.advertisedAddresses(LogosDeliveryServiceId).len > 0
       node.advertisedAddresses(LogosDeliveryServiceId) == node.announcedAddresses
 
-    ## What PeerInfo.update does once the address mappers give other addresses.
+    ## What a refresh of the switch does once the address mappers give other addresses.
     let moved = @[MultiAddress.init("/ip4/10.1.2.3/tcp/60123").get()]
-    node.switch.peerInfo.addrs = moved
-    node.switch.peerInfo.notifyObservers()
+    node.switch.localPeerInfo.publishAddrs(moved)
     check node.announcedAddresses == moved
     checkUntilTimeout:
       node.advertisedAddresses(LogosDeliveryServiceId) == moved

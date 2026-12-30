@@ -25,7 +25,7 @@ proc mgetOrPut(
 
 template checkUsageLimit*(
     t: var PerPeerRateLimiter,
-    proto: string,
+    proto: ProtoCodec,
     conn: Connection,
     bodyWithinLimit, bodyRejected: untyped,
 ) =

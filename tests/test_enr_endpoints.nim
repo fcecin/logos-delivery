@@ -6,8 +6,9 @@
 import results
 import std/[net, sequtils, strutils]
 import testutils/unittests, chronos
-import libp2p/[multiaddress, wire]
+import libp2p/[multiaddress, peerid, wire]
 import libp2p/crypto/crypto as libp2pcrypto
+import libp2p_mix/curve25519
 import eth/common/keys, eth/p2p/discoveryv5/enr
 import eth/p2p/discoveryv5/node as discv5_node
 import eth/p2p/discoveryv5/protocol as discv5_protocol
@@ -19,6 +20,7 @@ import
   ../logos_delivery/waku/node/waku_node,
   ../logos_delivery/waku/waku,
   ../logos_delivery/waku/waku_enr,
+  ../logos_delivery/waku/waku_mix,
   ../logos_delivery/waku/waku_core/peers
 import ./testlib/[wakucore, wakunode]
 
@@ -49,7 +51,7 @@ procSuite "ENR endpoints":
     )
     await node.start()
 
-    let bound = getPorts(node.switch.peerInfo.listenAddrs).expect("bound ports")
+    let bound = getPorts(node.switch.addressManager.boundAddrs).expect("bound ports")
     check:
       node.enr.ipOf().isNone()
       node.enr.tcpOf().get() == uint16(bound.tcpPort.get())
@@ -62,7 +64,7 @@ procSuite "ENR endpoints":
       newTestWakuNode(generateSecp256k1Key(), parseIpAddress("127.0.0.1"), Port(0))
     await node.start()
 
-    let bound = getPorts(node.switch.peerInfo.listenAddrs).expect("bound ports")
+    let bound = getPorts(node.switch.addressManager.boundAddrs).expect("bound ports")
     check:
       node.enr.ipOf().get() == [127'u8, 0, 0, 1]
       node.enr.tcpOf().get() == uint16(bound.tcpPort.get())
@@ -77,13 +79,14 @@ procSuite "ENR endpoints":
     check node.enrAddresses().len == 0
 
     let granted = MultiAddress.init("/ip4/203.0.113.55/tcp/60555").get()
-    node.switch.peerInfo.addressMappers.add(
+    node.switch.addressManager.addMapper(
       proc(
           addrs: seq[MultiAddress]
       ): Future[seq[MultiAddress]] {.gcsafe, async: (raises: [CancelledError]).} =
-        return addrs & @[granted]
+        return addrs & @[granted],
+      AddrSource.PortMapped,
     )
-    await node.switch.peerInfo.update()
+    await node.switch.refreshAddresses()
 
     check:
       node.enrAddresses() == @[granted]
@@ -134,6 +137,26 @@ procSuite "ENR endpoints":
       record.tcpOf().get() == 60000'u16
       record.toTyped().expect("typed").relaySharding().isSome()
       record.getCapabilities() == @[Capabilities.Relay]
+
+  test "an address with the peer ID of the node is written one time without it":
+    ## An operator can give this form with `--ext-multiaddr`.
+    let key = generateSecp256k1Key()
+    let own = "/p2p/" & $PeerId.init(key).get()
+    let relay = "/p2p/" & $PeerId.init(generateSecp256k1Key()).get() & "/p2p-circuit"
+    let direct = "/ip4/203.0.113.9/tcp/60000"
+    let named = "/dns4/node.example.org/tcp/443/wss"
+    let route = "/ip4/203.0.113.7/tcp/1" & relay
+    proc parsed(texts: varargs[string]): seq[MultiAddress] =
+      return texts.mapIt(MultiAddress.init(it).get())
+
+    var record = EnrBuilder.init(key).build().expect("record")
+    let announced = parsed(direct & own, direct, named & own, named, route & own, route)
+    let baseline = (ip: Opt.none(IpAddress), tcp: Opt.none(Port))
+    check:
+      record.updateEnrAddresses(key, announced, baseline).isOk()
+      record.multiaddrsOf() == parsed(route, direct, named)
+      record.ipOf().get() == [203'u8, 0, 113, 9]
+      record.tcpOf().get() == 60000'u16
 
   test "omit the empty multiaddrs field when it alone exceeds the ENR budget":
     let key = generateSecp256k1Key()
@@ -273,7 +296,7 @@ procSuite "ENR endpoints":
     let wd = WakuDiscoveryV5(protocol: proto)
     proto.localNode.record = node.enr
 
-    let bound = getPorts(node.switch.peerInfo.listenAddrs).expect("bound ports")
+    let bound = getPorts(node.switch.addressManager.boundAddrs).expect("bound ports")
     check proto.localNode
       .update(
         ethPk,
@@ -644,6 +667,54 @@ procSuite "ENR endpoints":
       node.enr.ipOf().get() == [198'u8, 51, 100, 4]
       node.enr.tcpOf().get() == 60123'u16
       node.enr.udpOf().get() == 30303'u16
+
+  asyncTest "the Mix replies go to the host that discv5 learned":
+    let key = generateSecp256k1Key()
+    let node =
+      newTestWakuNode(key, parseIpAddress("0.0.0.0"), Port(0), quicEnabled = false)
+    let mixKeys = generateKeyPair().expect("mix key pair")
+    let mounted = await node.mountMix(DefaultClusterId, mixKeys.privateKey, @[])
+    require mounted.isOk()
+    await node.start()
+    let port = getPorts(node.switch.addressManager.boundAddrs).get().tcpPort.get()
+
+    let keyBytes = key.getRawBytes().expect("raw")
+    let ethPk = keys.PrivateKey.fromHex(byteutils.toHex(keyBytes)).expect("pk")
+    let proto = discv5_protocol.newProtocol(
+      ethPk,
+      enrIp = Opt.none(IpAddress),
+      enrTcpPort = Opt.none(Port),
+      enrUdpPort = Opt.none(Port),
+      previousRecord = Opt.some(node.enr),
+      bindPort = Port(9916),
+      bindIp = Opt.none(IpAddress),
+    )
+    let wd = WakuDiscoveryV5(protocol: proto)
+    proto.localNode.record = node.enr
+
+    proc learnHost(ip: string) =
+      let learned = proto.localNode.update(
+        ethPk, ip = Opt.some(parseIpAddress(ip)), udpPort = Opt.some(Port(30303))
+      )
+      check learned.isOk()
+
+    proc replyAddress(ip: string): Opt[MultiAddress] =
+      return Opt.some(MultiAddress.init("/ip4/" & ip & "/tcp/" & $port).get())
+
+    # discv5 tells nobody, so the reconcile step also updates Mix.
+    learnHost("93.184.216.34")
+    check:
+      reconcileEnrAddrs(node, key, wd).get(false)
+      node.wakuMix.selfHop() == replyAddress("93.184.216.34")
+      node.wakuMix.selfHopUsable()
+
+    # An update of the addresses can find the new host before that step.
+    node.onCommittedAddresses = proc() {.gcsafe, raises: [].} =
+      discard refreshEnrAddrs(node, key, wd)
+    learnHost("93.184.216.35")
+    node.copyCommittedAddresses()
+    check node.wakuMix.selfHop() == replyAddress("93.184.216.35")
+    await node.stop()
 
   test "the discv5 address follows the endpoint the record advertises":
     ## discv5 compares the host its peers vote for with this address. Left

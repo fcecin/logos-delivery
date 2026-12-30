@@ -8,7 +8,7 @@ import
   libp2p/protocols/rendezvous,
   libp2p/protocols/pubsub,
   libp2p/protocols/pubsub/rpc/messages,
-  libp2p_mix/pool,
+  libp2p_mix/[mix_protocol, pool],
   logos_delivery/api/types,
   logos_delivery/api/events/kernel_events,
   # EventConnectionStatusChange
@@ -66,6 +66,7 @@ type NodeHealthMonitor* = ref object
   peerEventListener: WakuPeerEventListener
   shardHealthListener: EventShardTopicHealthChangeListener
   mixMembershipListener: MixMembershipChangedEventListener
+  mixSelfHopListener: MixSelfHopChangedEventListener
   eventLoopLagExceeded: bool
     ## set to true when the chronos event loop lag exceeds the severe threshold,
     ## causing the node health to be reported as EVENT_LOOP_LAGGING until lag recovers.
@@ -100,13 +101,13 @@ func getHealth*(report: HealthReport, kind: WakuProtocol): ProtocolHealth =
   # Shouldn't happen, but if it does, then assume protocol is not mounted
   return ProtocolHealth.init(kind)
 
-proc countCapablePeers(hm: NodeHealthMonitor, codec: string): int =
+proc countCapablePeers(hm: NodeHealthMonitor, codec: ProtoCodec): int =
   if isNil(hm.node.peerManager):
     return 0
 
   return hm.node.peerManager.getCapablePeersCount(codec)
 
-proc countSelectablePeers(hm: NodeHealthMonitor, codec: string): int =
+proc countSelectablePeers(hm: NodeHealthMonitor, codec: ProtoCodec): int =
   if isNil(hm.node.peerManager):
     return 0
 
@@ -766,6 +767,9 @@ proc onMixPoolChange(hm: NodeHealthMonitor) =
   hm.healthUpdateEvent.fire()
 
 proc startHealthMonitor*(hm: NodeHealthMonitor): Result[void, string] =
+  # Each observer and listener below fires this event, so it must exist first.
+  hm.healthUpdateEvent = newAsyncEvent()
+
   hm.onlineMonitor.startOnlineMonitor()
 
   if isNil(hm.node.peerManager):
@@ -806,7 +810,13 @@ proc startHealthMonitor*(hm: NodeHealthMonitor): Result[void, string] =
   ).valueOr:
     return err("Failed to subscribe to Mix membership events: " & error)
 
-  hm.healthUpdateEvent = newAsyncEvent()
+  hm.mixSelfHopListener = MixSelfHopChangedEvent.listen(
+    hm.node.brokerCtx,
+    proc(evt: MixSelfHopChangedEvent): Future[void] {.async: (raises: []), gcsafe.} =
+      hm.healthUpdateEvent.fire(),
+  ).valueOr:
+    return err("Failed to subscribe to Mix self hop events: " & error)
+
   hm.healthUpdateEvent.fire()
 
   hm.healthLoopFut = hm.healthLoop()
@@ -848,6 +858,10 @@ proc stopHealthMonitor*(hm: NodeHealthMonitor) {.async: (raises: []).} =
   let mixMembershipListener = hm.mixMembershipListener
   hm.mixMembershipListener.reset()
   await MixMembershipChangedEvent.dropListener(hm.node.brokerCtx, mixMembershipListener)
+
+  let mixSelfHopListener = hm.mixSelfHopListener
+  hm.mixSelfHopListener.reset()
+  await MixSelfHopChangedEvent.dropListener(hm.node.brokerCtx, mixSelfHopListener)
 
   if not isNil(hm.node.wakuRelay) and not isNil(hm.relayObserver):
     hm.node.wakuRelay.removeObserver(hm.relayObserver)

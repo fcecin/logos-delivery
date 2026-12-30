@@ -14,6 +14,9 @@ import
   logos_delivery/waku/[node/peer_manager/waku_peer_store, waku_core/peers],
   ./testlib/wakucore
 
+func codecs(ids: varargs[string]): seq[ProtoCodec] =
+  return ids.mapIt(ProtoCodec(it))
+
 suite "Extended nim-libp2p Peer Store":
   # Valid peerId missing the last digit. Useful for creating new peerIds
   # basePeerId & "1"
@@ -40,7 +43,7 @@ suite "Extended nim-libp2p Peer Store":
       RemotePeerInfo.init(
         peerId = p1,
         addrs = @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()],
-        protocols = @["/vac/waku/relay/2.0.0-beta1", "/vac/waku/store/2.0.0"],
+        protocols = codecs("/vac/waku/relay/2.0.0-beta1", "/vac/waku/store/2.0.0"),
         publicKey = generateEcdsaKeyPair().pubkey,
         agent = "nwaku",
         protoVersion = "protoVersion1",
@@ -58,7 +61,7 @@ suite "Extended nim-libp2p Peer Store":
       RemotePeerInfo.init(
         peerId = p2,
         addrs = @[MultiAddress.init("/ip4/127.0.0.1/tcp/2").tryGet()],
-        protocols = @["/vac/waku/relay/2.0.0", "/vac/waku/store/2.0.0"],
+        protocols = codecs("/vac/waku/relay/2.0.0", "/vac/waku/store/2.0.0"),
         publicKey = generateEcdsaKeyPair().pubkey,
         agent = "nwaku",
         protoVersion = "protoVersion2",
@@ -76,7 +79,7 @@ suite "Extended nim-libp2p Peer Store":
       RemotePeerInfo.init(
         peerId = p3,
         addrs = @[MultiAddress.init("/ip4/127.0.0.1/tcp/3").tryGet()],
-        protocols = @["/vac/waku/lightpush/2.0.0", "/vac/waku/store/2.0.0-beta1"],
+        protocols = codecs("/vac/waku/lightpush/2.0.0", "/vac/waku/store/2.0.0-beta1"),
         publicKey = generateEcdsaKeyPair().pubkey,
         agent = "gowaku",
         protoVersion = "protoVersion3",
@@ -112,7 +115,7 @@ suite "Extended nim-libp2p Peer Store":
       RemotePeerInfo.init(
         peerId = p5,
         addrs = @[MultiAddress.init("/ip4/127.0.0.1/tcp/5").tryGet()],
-        protocols = @["/vac/waku/swap/2.0.0", "/vac/waku/store/2.0.0-beta2"],
+        protocols = codecs("/vac/waku/swap/2.0.0", "/vac/waku/store/2.0.0-beta2"),
         publicKey = generateEcdsaKeyPair().pubkey,
         agent = "gowaku",
         protoVersion = "protoVersion5",
@@ -135,7 +138,7 @@ suite "Extended nim-libp2p Peer Store":
       # regression on nim-libp2p fields
       peer1.peerId == p1
       peer1.addrs == @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()]
-      peer1.protocols == @["/vac/waku/relay/2.0.0-beta1", "/vac/waku/store/2.0.0"]
+      peer1.protocols == codecs("/vac/waku/relay/2.0.0-beta1", "/vac/waku/store/2.0.0")
       peer1.agent == "nwaku"
       peer1.protoVersion == "protoVersion1"
 
@@ -193,6 +196,26 @@ suite "Extended nim-libp2p Peer Store":
       peerStore.getPeer(inboundNoListen).addrs.len == 0
       peerStore.getPeer(both).addrs == @[dialledAddr, listenAddr]
 
+  test "a peer known only by its relay routes has no direct address":
+    let
+      wildcard = MultiAddress.init("/ip4/0.0.0.0/tcp/60001").tryGet()
+      direct = MultiAddress.init("/ip4/1.2.3.5/tcp/60001").tryGet()
+      route =
+        MultiAddress.init("/ip4/1.2.3.4/tcp/60001/p2p/" & $p1 & "/p2p-circuit").tryGet()
+
+    peerStore[AddressBook][p6] = @[route, direct]
+    check peerStore.hasDirectAddress(p6)
+
+    peerStore[AddressBook][p6] = @[route, wildcard]
+    check not peerStore.hasDirectAddress(p6)
+
+    peerStore[LastSeenOutboundBook][p6] = Opt.some(route)
+    check not peerStore.hasDirectAddress(p6)
+
+    # The address that this node dialed stays when the peer announces only a wildcard.
+    peerStore[LastSeenOutboundBook][p6] = Opt.some(direct)
+    check peerStore.hasDirectAddress(p6)
+
   test "peers() returns all StoredInfo of the PeerStore":
     # When
     let allPeers = peerStore.peers()
@@ -211,7 +234,7 @@ suite "Extended nim-libp2p Peer Store":
     check:
       # regression on nim-libp2p fields
       p3.addrs == @[MultiAddress.init("/ip4/127.0.0.1/tcp/3").tryGet()]
-      p3.protocols == @["/vac/waku/lightpush/2.0.0", "/vac/waku/store/2.0.0-beta1"]
+      p3.protocols == codecs("/vac/waku/lightpush/2.0.0", "/vac/waku/store/2.0.0-beta1")
       p3.agent == "gowaku"
       p3.protoVersion == "protoVersion3"
 
@@ -252,8 +275,8 @@ suite "Extended nim-libp2p Peer Store":
 
   test "getPeersByProtocol() returns all StoredInfo matching a specific protocol":
     # When
-    let storePeers = peerStore.getPeersByProtocol("/vac/waku/store/2.0.0")
-    let lpPeers = peerStore.getPeersByProtocol("/vac/waku/lightpush/2.0.0")
+    let storePeers = peerStore.getPeersByProtocol(ProtoCodec("/vac/waku/store/2.0.0"))
+    let lpPeers = peerStore.getPeersByProtocol(ProtoCodec("/vac/waku/lightpush/2.0.0"))
 
     # Then
     check:
@@ -267,7 +290,7 @@ suite "Extended nim-libp2p Peer Store":
       lpPeers.len == 1
       lpPeers.anyIt(it.peerId == p3)
       lpPeers[0].protocols ==
-        @["/vac/waku/lightpush/2.0.0", "/vac/waku/store/2.0.0-beta1"]
+        codecs("/vac/waku/lightpush/2.0.0", "/vac/waku/store/2.0.0-beta1")
 
   test "toRemotePeerInfo() converts a StoredInfo to a RemotePeerInfo":
     # Given
@@ -277,7 +300,7 @@ suite "Extended nim-libp2p Peer Store":
     check:
       peer1.peerId == p1
       peer1.addrs == @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()]
-      peer1.protocols == @["/vac/waku/relay/2.0.0-beta1", "/vac/waku/store/2.0.0"]
+      peer1.protocols == codecs("/vac/waku/relay/2.0.0-beta1", "/vac/waku/store/2.0.0")
 
   test "connectedness() returns the connection status of a given PeerId":
     check:
@@ -293,32 +316,32 @@ suite "Extended nim-libp2p Peer Store":
 
   test "hasPeer() returns true if the peer supports a given protocol":
     check:
-      peerStore.hasPeer(p1, "/vac/waku/relay/2.0.0-beta1")
-      peerStore.hasPeer(p1, "/vac/waku/store/2.0.0")
-      not peerStore.hasPeer(p1, "it-does-not-contain-this-protocol")
+      peerStore.hasPeer(p1, ProtoCodec("/vac/waku/relay/2.0.0-beta1"))
+      peerStore.hasPeer(p1, ProtoCodec("/vac/waku/store/2.0.0"))
+      not peerStore.hasPeer(p1, ProtoCodec("it-does-not-contain-this-protocol"))
 
-      peerStore.hasPeer(p2, "/vac/waku/relay/2.0.0")
-      peerStore.hasPeer(p2, "/vac/waku/store/2.0.0")
+      peerStore.hasPeer(p2, ProtoCodec("/vac/waku/relay/2.0.0"))
+      peerStore.hasPeer(p2, ProtoCodec("/vac/waku/store/2.0.0"))
 
-      peerStore.hasPeer(p3, "/vac/waku/lightpush/2.0.0")
-      peerStore.hasPeer(p3, "/vac/waku/store/2.0.0-beta1")
+      peerStore.hasPeer(p3, ProtoCodec("/vac/waku/lightpush/2.0.0"))
+      peerStore.hasPeer(p3, ProtoCodec("/vac/waku/store/2.0.0-beta1"))
 
       # we have no knowledge of p4 supported protocols
-      not peerStore.hasPeer(p4, "/vac/waku/lightpush/2.0.0")
+      not peerStore.hasPeer(p4, ProtoCodec("/vac/waku/lightpush/2.0.0"))
 
-      peerStore.hasPeer(p5, "/vac/waku/swap/2.0.0")
-      peerStore.hasPeer(p5, "/vac/waku/store/2.0.0-beta2")
-      not peerStore.hasPeer(p5, "another-protocol-not-contained")
+      peerStore.hasPeer(p5, ProtoCodec("/vac/waku/swap/2.0.0"))
+      peerStore.hasPeer(p5, ProtoCodec("/vac/waku/store/2.0.0-beta2"))
+      not peerStore.hasPeer(p5, ProtoCodec("another-protocol-not-contained"))
 
       # peer 6 is not in the PeerStore
-      not peerStore.hasPeer(p6, "/vac/waku/lightpush/2.0.0")
+      not peerStore.hasPeer(p6, ProtoCodec("/vac/waku/lightpush/2.0.0"))
 
   test "hasPeers() returns true if any peer in the PeerStore supports a given protocol":
     check:
-      peerStore.hasPeers("/vac/waku/relay/2.0.0-beta1")
-      peerStore.hasPeers("/vac/waku/store/2.0.0")
-      peerStore.hasPeers("/vac/waku/lightpush/2.0.0")
-      not peerStore.hasPeers("/vac/waku/does-not-exist/2.0.0")
+      peerStore.hasPeers(ProtoCodec("/vac/waku/relay/2.0.0-beta1"))
+      peerStore.hasPeers(ProtoCodec("/vac/waku/store/2.0.0"))
+      peerStore.hasPeers(ProtoCodec("/vac/waku/lightpush/2.0.0"))
+      not peerStore.hasPeers(ProtoCodec("/vac/waku/does-not-exist/2.0.0"))
 
   test "getPeersByDirection()":
     # When
@@ -361,7 +384,7 @@ suite "Extended nim-libp2p Peer Store":
     let remotePeer = RemotePeerInfo.init(
       peerId = p1,
       addrs = @[MultiAddress.init("/ip4/127.0.0.1/tcp/1").tryGet()],
-      protocols = @["proto"],
+      protocols = codecs("proto"),
       publicKey = generateEcdsaKeyPair().pubkey,
       agent = "agent",
       protoVersion = "version",
@@ -381,7 +404,7 @@ suite "Extended nim-libp2p Peer Store":
     # Then
     check:
       peerStore[AddressBook][p1] == newSeq[MultiAddress](0)
-      peerStore[ProtoBook][p1] == newSeq[string](0)
+      peerStore[ProtoBook][p1] == newSeq[ProtoCodec](0)
       peerStore[KeyBook][p1] == default(crypto.PublicKey)
       peerStore[AgentBook][p1] == ""
       peerStore[ProtoVersionBook][p1] == ""
@@ -447,9 +470,9 @@ suite "Extended nim-libp2p Peer Store":
     peerStore.setShardInfo(p6, @[3'u16])
     check peerStore.knownShards(p6) == @[3'u16]
 
-  test "hasDialableAddress checks LastSeenOutboundBook and AddressBook TTL":
+  test "hasDirectAddress checks LastSeenOutboundBook and AddressBook TTL":
     let ma = MultiAddress.init("/ip4/127.0.0.1/tcp/6").tryGet()
-    check not peerStore.hasDialableAddress(p6)
+    check not peerStore.hasDirectAddress(p6)
 
     # An expired entry still sitting in AddressBook.book is not dialable.
     peerStore[AddressBook].book[p6] = @[
@@ -462,15 +485,15 @@ suite "Extended nim-libp2p Peer Store":
     ]
     check:
       p6 in peerStore[AddressBook].book
-      not peerStore.hasDialableAddress(p6)
+      not peerStore.hasDirectAddress(p6)
 
     # LastSeenOutboundBook Opt.none stays undialable while Opt.some is dialable.
     peerStore[LastSeenOutboundBook][p6] = Opt.none(MultiAddress)
-    check not peerStore.hasDialableAddress(p6)
+    check not peerStore.hasDirectAddress(p6)
     peerStore[LastSeenOutboundBook][p6] = Opt.some(ma)
-    check peerStore.hasDialableAddress(p6)
+    check peerStore.hasDirectAddress(p6)
 
     # A fresh AddressBook entry is dialable without LastSeenOutboundBook.
     peerStore[LastSeenOutboundBook][p6] = Opt.none(MultiAddress)
     peerStore[AddressBook][p6] = @[ma]
-    check peerStore.hasDialableAddress(p6)
+    check peerStore.hasDirectAddress(p6)

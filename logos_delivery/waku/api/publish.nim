@@ -9,7 +9,8 @@
 {.push raises: [].}
 
 import std/[sets, tables]
-import results, chronos, libp2p/crypto/rng, libp2p/peerid, libp2p_mix/pool
+import results, chronos, libp2p/crypto/rng, libp2p/peerid
+import libp2p_mix/[mix_protocol, pool]
 
 import logos_delivery/waku/waku
 import

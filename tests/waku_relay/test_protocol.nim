@@ -1556,7 +1556,7 @@ suite "Waku Relay - relay peer limit":
     ## Records the relay streams it receives and never opens one itself.
     let proto = LPProtocol(codecs: @[WakuRelayCodec])
     proto.handler = proc(
-        stream: Stream, proto: string
+        stream: Stream, proto: ProtoCodec
     ) {.async: (raises: [CancelledError]).} =
       opened[].inc()
       await stream.join()

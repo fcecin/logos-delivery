@@ -298,7 +298,9 @@ Event names: `onMessageSent`, `onMessageError`,
 `details` carries its values as strings. Kinds:
 
 - `IpColocationLimitExceeded`: more peers share one IP than the `colocationLimit` config option
-  allows, and the node disconnected the oldest of them.
+  allows, and the node disconnected the oldest of them. IPv4 peers are grouped by address, and
+  IPv6 peers by `/56` network. The node skips peers busy with a Store request, and closes the
+  relays that hold a reservation of the node last.
 
 ```json
 {

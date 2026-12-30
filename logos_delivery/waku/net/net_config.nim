@@ -100,6 +100,24 @@ func isConcreteEndpoint*(ma: MultiAddress): bool =
     return true
   return not ip.isWildcard()
 
+const WireTransport = mapOr(TCP, WebSockets, QUIC_V1)
+
+func isDialableTransport*(ma: MultiAddress): bool =
+  ## True for a TCP, WebSocket or QUIC v1 endpoint that a peer can dial.
+  ## The relay client of nim-libp2p accepts the same addresses of a relay.
+  ## A `/dnsaddr` name is no endpoint, because it can resolve to any address.
+  return WireTransport.match(ma) and not DNSADDR.matchPartial(ma) and ma.isDialableMA()
+
+func isDirectAddress*(ma: MultiAddress): bool =
+  ## True for a network address without a relay.
+  ## A path such as `/unix/x` takes all the text after it, also a `/p2p-circuit`.
+  ## Thus an address with a path is not a direct address.
+  const NotDirect =
+    [multiCodec("p2p-circuit"), multiCodec("unix"), multiCodec("memorytransport")]
+  if NotDirect.anyIt(ma.contains(it).get(true)):
+    return false
+  return ma.hasTransport() or DNSADDR.matchPartial(ma)
+
 proc isWsAddress*(ma: MultiAddress): bool =
   let
     isWs = ma.contains(multiCodec("ws")).get()
@@ -201,10 +219,12 @@ func resolveAnnouncedAddresses*(
   resolved
 
 proc containsWsAddress(extMultiAddrs: seq[MultiAddress]): bool =
-  return extMultiAddrs.filterIt(it.isWsAddress()).len > 0
+  ## A relay route has the transport of its relay, so it does not count.
+  return extMultiAddrs.anyIt(it.isWsAddress() and not it.isCircuitRelayMA())
 
 proc containsQuicAddress(extMultiAddrs: seq[MultiAddress]): bool =
-  return extMultiAddrs.filterIt(it.isQuicAddress()).len > 0
+  ## A relay route has the transport of its relay, so it does not count.
+  return extMultiAddrs.anyIt(it.isQuicAddress() and not it.isCircuitRelayMA())
 
 const DefaultWsBindPort = static(Port(8000))
 # TODO: migrate to builder pattern with nested configs
@@ -352,12 +372,14 @@ proc init*(
     # enrMultiaddrs are just addresses which cannot be represented in ENR, as described in
     # https://rfc.vac.dev/spec/31/#many-connection-types
     enrMultiaddrs = deduplicate(
-      announcedAddresses.filterIt(
-        (
-          it.hasProtocol("dns4") or it.hasProtocol("dns6") or it.hasProtocol("ws") or
-          it.hasProtocol("wss") or it.hasProtocol("quic-v1")
-        ) and it.isConcreteEndpoint()
-      )
+      announcedAddresses
+        .filterIt(
+          (
+            it.hasProtocol("dns4") or it.hasProtocol("dns6") or it.hasProtocol("ws") or
+            it.hasProtocol("wss") or it.hasProtocol("quic-v1")
+          ) and it.isConcreteEndpoint() and not it.isCircuitRelayMA()
+        )
+        .mapIt(it.stripPeerId())
     )
 
   ok(

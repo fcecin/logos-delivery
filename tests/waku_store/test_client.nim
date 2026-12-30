@@ -726,7 +726,9 @@ suite "Store Client - peers that hold their streams":
     requests = 0
     requestSeen = newAsyncEvent()
     release = newAsyncEvent()
-    proc hold(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+    proc hold(
+        conn: Connection, proto: ProtoCodec
+    ) {.async: (raises: [CancelledError]).} =
       try:
         let buf = await conn.readLp(DefaultMaxQuerySize)
         inc requests
@@ -784,7 +786,9 @@ suite "Store Client - response size":
     let
       serverSwitch = newTestSwitch()
       clientSwitch = newTestSwitch()
-    proc reply(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+    proc reply(
+        conn: Connection, proto: ProtoCodec
+    ) {.async: (raises: [CancelledError]).} =
       try:
         let buf = await conn.readLp(DefaultMaxQuerySize)
         let req = StoreQueryRequest.decode(buf).valueOr:

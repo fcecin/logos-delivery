@@ -575,7 +575,9 @@ suite "SendService - anonymity level with a mounted mix":
       code: LightPushStatusCode, desc: string, relayPeerCount = Opt.none(uint32)
   ): LPProtoHandler =
     ## Answers each lightpush request with `code` and `desc`.
-    return proc(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+    return proc(
+        conn: Connection, proto: ProtoCodec
+    ) {.async: (raises: [CancelledError]).} =
       try:
         let buffer = await conn.readLp(int(DefaultMaxWakuMessageSize))
         let request = LightpushRequest.decode(buffer).valueOr:
@@ -927,7 +929,7 @@ suite "SendService - anonymity level with a mounted mix":
     fillPoolWithNoExit()
 
     proc readAndClose(
-        conn: Connection, proto: string
+        conn: Connection, proto: ProtoCodec
     ) {.async: (raises: [CancelledError]).} =
       ## Takes the lightpush request and gives no answer.
       try:
@@ -1390,7 +1392,7 @@ suite "SendService - anonymity level with a mounted mix":
       addMixPeer(60160 + i, lightpush = true)
     check waku.mixReady()
 
-    discard waku.node.wakuMix.updateSelfHop(
+    discard await waku.node.wakuMix.updateSelfHop(
       @[MultiAddress.init("/dns4/node.test/tcp/30303").tryGet()], @[]
     )
     check:
@@ -1414,7 +1416,7 @@ suite "SendService - anonymity level with a mounted mix":
       task.errorDesc == MixSelfHopReason
 
     # An address the encoder takes, committed later, reopens the gate.
-    discard waku.node.wakuMix.updateSelfHop(
+    discard await waku.node.wakuMix.updateSelfHop(
       @[MultiAddress.init("/ip4/127.0.0.1/tcp/30303").tryGet()], @[]
     )
     check waku.mixReady()
@@ -1615,6 +1617,13 @@ suite "Reasons of an unusable mix":
 
     let keys = generateKeyPair().expect("mix key pair")
     (await waku.node.mountMix(3'u16, keys.privateKey, @[])).expect("mountMix")
+    # The address of the mount is a wildcard, and no other node can dial it.
+    let noAddress = await sendError("no-reply-address")
+    check "no address that mix can use for replies" in noAddress
+
+    let public = MultiAddress.init("/ip4/93.184.216.34/tcp/4001").tryGet()
+    let update = await waku.node.wakuMix.updateSelfHop(@[public], @[])
+    require update.hop.isSome()
     let tooSmall = await sendError("pool-too-small")
     check:
       "fewer than" in tooSmall
@@ -1895,7 +1904,7 @@ suite "Mix send path - the reply budget":
     let (size, limit) = mixLightpushSize(shard, msg)
     check:
       conn.writes == @[size] # one write, so one mix message
-      limit == getMaxMessageSizeForCodec(WakuLightPushCodec, MixLightpushSurbs).get()
+      limit == getMaxMessageSizeForCodec($WakuLightPushCodec, MixLightpushSurbs).get()
 
   proc lightpushErrorCount(label: string): float64 =
     try:
@@ -2008,7 +2017,7 @@ suite "Mix send path - the reply budget":
       let peer = RemotePeerInfo.init(
         peerId,
         @[MultiAddress.init("/ip4/127.0.0.1/tcp/" & $fake.port()).tryGet()],
-        protocols = @[MixProtocolID, WakuLightPushCodec],
+        protocols = @[ProtoCodec(MixProtocolID), WakuLightPushCodec],
         mixPubKey = Opt.some(keyPair.publicKey),
       )
       waku.node.peerManager.addTestMixPeer(peer)

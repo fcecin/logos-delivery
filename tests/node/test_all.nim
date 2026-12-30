@@ -1,6 +1,8 @@
 {.used.}
 
 import
+  ./test_autonat_dual_stack,
+  ./test_reachability_service,
   ./test_wakunode_filter,
   ./test_wakunode_legacy_lightpush,
   ./test_wakunode_lightpush,
@@ -19,4 +21,8 @@ import
   ./test_wakunode_message_seen,
   ./test_wakunode_sharding,
   ./test_wakunode_rln_metrics,
+  ./test_circuit_relay_hop,
+  ./test_dcutr,
+  ./test_circuit_relay_discovery,
+  ./test_wakunode_mix_circuit_relay,
   ./peer_manager/test_all

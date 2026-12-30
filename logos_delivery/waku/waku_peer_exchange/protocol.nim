@@ -300,14 +300,15 @@ proc rejectRequest(
   ).isOk()
 
 proc initProtocolHandler(wpx: WakuPeerExchange) =
-  proc handler(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+  proc handler(
+      conn: Connection, proto: ProtoCodec
+  ) {.async: (raises: [CancelledError]).} =
     var responded = false
     defer:
       if responded:
         await conn.closeWithEofOrReset(LastMessageEofTimeout)
       else:
         await conn.reset()
-
     wpx.requestRateLimiter.checkUsageLimit(WakuPeerExchangeCodec, conn):
       responded = await wpx.serveRequest(conn)
       # Skip the duration metric appended by `checkUsageLimit` when no reply was sent.
