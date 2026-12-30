@@ -187,7 +187,7 @@ The buffer belongs to the calling thread and stays valid until that thread calls
 
 ### Messaging
 
-`logosdelivery_ctx_subscribe`, `logosdelivery_ctx_unsubscribe`, `logosdelivery_ctx_send` and `logosdelivery_ctx_query_history` answer `RET_ERR` until the reply of `logosdelivery_ctx_start_node` gives `RET_OK`, and again from `logosdelivery_ctx_stop_node` on. The error message contains `node is not started`. `logosdelivery_ctx_max_payload_size` reads the node's configuration and can be called before `logosdelivery_ctx_start_node` and after `logosdelivery_ctx_stop_node`.
+`logosdelivery_ctx_subscribe`, `logosdelivery_ctx_unsubscribe`, `logosdelivery_ctx_send`, `logosdelivery_ctx_query_history` and `logosdelivery_ctx_query_messages` answer `RET_ERR` until the reply of `logosdelivery_ctx_start_node` gives `RET_OK`, and again from `logosdelivery_ctx_stop_node` on. The error message contains `node is not started`. `logosdelivery_ctx_max_payload_size` reads the node's configuration and can be called before `logosdelivery_ctx_start_node` and after `logosdelivery_ctx_stop_node`.
 
 #### `logosdelivery_ctx_max_payload_size`
 Returns the largest payload size (in bytes, as a decimal string) that `logosdelivery_ctx_send` accepts for a content topic.
@@ -289,6 +289,25 @@ int logosdelivery_ctx_query_history(
 - `cursorTimestamp`, `cursorHash`: Pass `0` and `NULL` (or `""`) for the first page, or the previous page's `cursor.timestamp` and `cursor.messageHash` to fetch the next page
 
 **Returns:** JSON object `{"messages": [{"messageHash": "0x...", "message": {...}}, ...], "cursor": {"timestamp": ..., "messageHash": "0x..."}}`. `cursor` is set when the range may have more messages and omitted once exhausted.
+
+#### `logosdelivery_ctx_query_messages`
+Fetch 1 to 100 historical messages by message hash (pass a 1-element list for a single message). Independent of subscription state, returns messages in the reply callback, and queries Store directly without Mix.
+
+```c
+int logosdelivery_ctx_query_messages(
+    const LogosDeliveryCtx *ctx,
+    const LogosDeliverySeq_Str *messageHashes,
+    const char *contentTopic,
+    LogosDeliveryQueryMessagesReplyFn onReply,
+    void *userData
+);
+```
+
+**Parameters:**
+- `messageHashes`: Non-NULL pointer to 1 to 100 `0x`-prefixed hex message hashes (`LogosDeliverySeq_Str { const char **data; size_t len; }`; `data` must be non-NULL when `len > 0`)
+- `contentTopic`: Optional content topic string. The Store peers of its shard get the query first. Pass `NULL` or `""` to omit it
+
+**Returns:** JSON object `{"messages": [{"messageHash": "0x...", "message": {...}}, ...]}`. Hashes missing on the queried Store peer(s) are omitted; result order is not guaranteed.
 
 ### Events
 
