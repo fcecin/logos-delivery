@@ -586,7 +586,8 @@ proc queryToAny*(
             cause: "no store peer available for shards: " & $queryShards,
           )
         )
-      peers = @[configuredPeer]
+      # `storePeers` has the entry of this peer with the addresses that the node knows.
+      peers = peers.filterIt(it.peerId == configuredPeer.peerId)
 
   let ranked = self.rankStorePeers(peers, connectedFirst = canHaveShards)
   return
