@@ -405,8 +405,8 @@ proc queryToAny*(
   ## It will retry with different store peers if the dial fails.
   ## `shards` are the shards of the query. The pubsub topic of the request is
   ## the default.
-  ## When no store peer can have the shards, a hash lookup asks the other store peers.
-  ## Each other query then asks the configured store peer, or it fails.
+  ## When no store peer can have the shards, the configured store peer gets the query.
+  ## With no configured store peer, the query fails.
   ## With `validateResponse` (`nil` by default), invalid replies fail over.
   ## `timeout` is the longest time of the query, for all the store peers it asks.
   ## The first store peer has all of this time, and it counts as failed when it does
@@ -445,11 +445,10 @@ proc queryToAny*(
     if ofShards.len > 0:
       peers = ofShards
       canHaveShards = true
-    elif request.messageHashes.len == 0:
-      # A store peer of another shard gives no rows for a range, and the caller
-      # reads that as an empty range. So a range query asks only the configured
-      # store peer here. A hash lookup asks the other store peers, because a
-      # missing hash shows only that one peer does not have the message.
+    else:
+      # A store peer of another shard gives no rows, and the caller reads that
+      # as "the Store does not have it". So only the configured store peer gets
+      # the query here.
       let configuredPeer = self.peerManager.slotPeer(WakuStoreCodec).valueOr:
         return err(
           StoreError(

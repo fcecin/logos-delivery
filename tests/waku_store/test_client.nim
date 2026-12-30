@@ -744,7 +744,7 @@ suite "Store Client":
         connectedStore.queries > 0
         notConnectedStore.queries > 0
 
-    asyncTest "queryToAny asks no peer of another shard for a range query":
+    asyncTest "queryToAny asks no peer of another shard":
       let shard = RelayShard.parse(DefaultPubsubTopic).get().shardId
       let otherShardStore = await newFakeStore()
       let noShardsStore = await newFakeStore()
@@ -762,13 +762,12 @@ suite "Store Client":
           rangeErr.error.kind == ErrorCode.BAD_RESPONSE
           DefaultPubsubTopic in $rangeErr.error
 
-      # A hash lookup asks the peer of the other shard.
-      let hashRes = await client.queryToAny(
+      let hashErr = await client.queryToAny(
         StoreQueryRequest(messageHashes: @[hash1]), shards = @[DefaultPubsubTopic]
       )
       check:
-        hashRes.isOk()
-        otherShardStore.queries == 1
+        hashErr.isErr()
+        otherShardStore.queries == 0
 
       # A peer with no known shards can have the shard.
       clientSwitch.addStorePeer(noShardsStore)
@@ -776,7 +775,7 @@ suite "Store Client":
       check:
         rangeOk.isOk()
         noShardsStore.queries == 1
-        otherShardStore.queries == 1
+        otherShardStore.queries == 0
 
     asyncTest "queryToAny asks the configured store peer of another shard for a range query":
       let shard = RelayShard.parse(DefaultPubsubTopic).get().shardId

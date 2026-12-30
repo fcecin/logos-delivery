@@ -25,8 +25,8 @@ proc storeQueryToAny*(
   ## `timeout` is the longest time of the query.
   ## `shards` are the shards of the query. The pubsub topic of the request is
   ## the default.
-  ## When no store peer can have the shards, a hash lookup asks the other store peers.
-  ## Each other query then asks the configured store peer, or it fails.
+  ## When no store peer can have the shards, the configured store peer gets the query.
+  ## With no configured store peer, the query fails.
   ## With `validateResponse` (`nil` by default), invalid replies fail over.
   try:
     if self.node.wakuStoreClient.isNil():
