@@ -243,10 +243,10 @@ procSuite "Peer Manager":
       named = MultiAddress.init("/dns4/quic-v1.example.com/tcp/4001").tryGet()
       tcp = MultiAddress.init("/ip4/1.2.3.4/tcp/4001").tryGet()
       quic = MultiAddress.init("/ip4/1.2.3.4/udp/4001/quic-v1").tryGet()
-    # Only one quic address stays, so the name must not take its place.
+    # A quic address comes first, so the name must not take its place.
     check sortQuicFirst(@[named, tcp, quic]) == @[quic, named, tcp]
 
-  test "a dial keeps one quic address of the peer and one quic route over each relay":
+  test "a dial tries two direct quic addresses before tcp and one quic route per relay":
     proc multiaddr(text: string): MultiAddress =
       return MultiAddress.init(text).tryGet()
 
@@ -258,6 +258,7 @@ procSuite "Peer Manager":
     let
       quic = multiaddr("/ip4/1.2.3.4/udp/4001/quic-v1")
       secondQuic = multiaddr("/ip4/1.2.3.4/udp/4002/quic-v1")
+      thirdQuic = multiaddr("/ip4/1.2.3.4/udp/4003/quic-v1")
       tcp = multiaddr("/ip4/1.2.3.4/tcp/4001")
       (relay, otherRelay) =
         (PeerId.random(rng()).tryGet(), PeerId.random(rng()).tryGet())
@@ -272,12 +273,20 @@ procSuite "Peer Manager":
     check sortQuicFirst(@[quic, tcp, route]) == @[quic, tcp, route]
 
     let known = @[tcp, quic, route, secondQuic, secondRoute, otherRoute]
-    let sorted = @[quic, tcp, route, otherRoute]
+    let sorted = @[quic, secondQuic, tcp, route, otherRoute, secondRoute]
+    let relayTcp = multiaddr("/ip4/5.6.7.8/tcp/4001/p2p/" & $relay & "/p2p-circuit")
     check:
       sortQuicFirst(known) == sorted
       sortQuicFirst(known.toDestination()) == sorted.toDestination()
-      # Without an address to fall back to, each quic address stays.
-      sortQuicFirst(@[quic, secondQuic, route]) == @[quic, secondQuic, route]
+      # A direct address comes first, although only the route has quic.
+      sortQuicFirst(@[route, tcp]) == @[tcp, route]
+      # Three dead quic addresses could use the whole dial time before tcp.
+      sortQuicFirst(@[quic, secondQuic, thirdQuic, tcp, route]) ==
+        @[quic, secondQuic, tcp, thirdQuic, route]
+      # A relay with another transport keeps one quic route.
+      # The route over the second relay comes before the fallback of the first one.
+      sortQuicFirst(@[relayTcp, route, secondRoute, otherRoute]) ==
+        @[route, otherRoute, relayTcp]
       sortQuicFirst(@[tcp]) == @[tcp]
 
   asyncTest "quic dialer connects to a tcp-only peer":
@@ -2166,6 +2175,31 @@ procSuite "Peer Manager":
       maxConnections = 20,
     )
 
+  asyncTest "colocation pruning keeps the books of a peer with an active Store request":
+    let nodes = toSeq(0 ..< 3).mapIt(newTestWakuNode(generateSecp256k1Key()))
+    await allFutures(nodes.mapIt(it.start()))
+    defer:
+      await allFutures(nodes.mapIt(it.stop()))
+    let pm = nodes[0].peerManager
+    let store = pm.switch.peerStore
+    let busy = nodes[1].peerId()
+    let target = nodes[0].switch.peerInfo.toRemotePeerInfo()
+    pm.colocationLimit = 1
+    discard await nodes[1].peerManager.connectPeer(target)
+    checkUntilTimeout:
+      store[AddressBook][busy].len > 0
+      store[ProtoBook][busy].len > 0
+    pm.addActiveStoreRequest(busy)
+    defer:
+      pm.removeActiveStoreRequest(busy)
+    discard await nodes[2].peerManager.connectPeer(target)
+    checkUntilTimeout:
+      not pm.switch.isConnected(nodes[2].peerId())
+      pm.switch.isConnected(busy)
+      store[AddressBook][busy].len > 0
+      store[ProtoBook][busy].len > 0
+      store[ConnectionBook][busy] == Connected
+
   asyncTest "colocationLimit is enforced by pruneConnsByIp()":
     # Create 5 nodes
     let nodes = toSeq(0 ..< 5).mapIt(newTestWakuNode(generateSecp256k1Key()))
@@ -3226,7 +3260,7 @@ suite "Peer Manager - relay limit":
       let badInfo = badPeer.peerInfo.toRemotePeerInfo()
       badInfo.enr = Opt.some(badPeer.enr)
       node.peerManager.addPeer(badInfo)
-      check peerStore.hasDialableAddress(badPeer.peerInfo.peerId)
+      check peerStore.hasDirectAddress(badPeer.peerInfo.peerId)
 
     let healthyInfo = healthyCand.peerInfo.toRemotePeerInfo()
     healthyInfo.enr = Opt.some(healthyCand.enr)
@@ -3281,7 +3315,7 @@ suite "Peer Manager - relay limit":
     let dialableInfo = noAddrCand.peerInfo.toRemotePeerInfo()
     dialableInfo.enr = Opt.some(noAddrCand.enr)
     node.peerManager.addPeer(dialableInfo)
-    check peerStore.hasDialableAddress(noAddrCand.peerInfo.peerId)
+    check peerStore.hasDirectAddress(noAddrCand.peerInfo.peerId)
 
     await node.peerManager.manageRelayPeers()
     checkUntilTimeout:

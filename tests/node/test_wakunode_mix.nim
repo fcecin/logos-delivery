@@ -171,9 +171,7 @@ suite "Waku Mix - the node's own hop":
       $node.selfHop() == "/ip4/127.0.0.1/tcp/" & $node.boundTcpPort()
     await node.stop()
 
-  asyncTest "a direct operator address outranks a relay route":
-    ## The autorelay mapper announces a circuit route first. Only a relay client
-    ## can dial it and the ENR scalars never carry it, so a direct address wins.
+  asyncTest "a direct operator address remains when the relay has no reservation":
     let relayId = PeerId.init(generateSecp256k1Key()).tryGet()
     let circuit = MultiAddress
       .init("/ip4/203.0.113.1/tcp/60000/p2p/" & $relayId & "/p2p-circuit")
@@ -192,7 +190,7 @@ suite "Waku Mix - the node's own hop":
 
     await node.start()
     check:
-      node.announcedAddresses == @[circuit, direct]
+      node.announcedAddresses == @[direct]
       node.selfHop() == direct
     await node.stop()
 
@@ -220,9 +218,7 @@ suite "Waku Mix - the node's own hop":
       node.wakuMix.selfHopUsable()
     await node.stop()
 
-  asyncTest "the host a name resolved to outranks a relay route":
-    ## A fleet node with a relay route: the hop is the resolved host, as in the
-    ## ENR, and the relay route comes after every direct endpoint.
+  asyncTest "a configured name works even without a reservation on the relay":
     let relayId = PeerId.init(generateSecp256k1Key()).tryGet()
     let circuit = MultiAddress
       .init("/ip4/203.0.113.1/tcp/60000/p2p/" & $relayId & "/p2p-circuit")
@@ -241,8 +237,8 @@ suite "Waku Mix - the node's own hop":
     await node.start()
     check:
       node.announcedAddresses ==
-        @[MultiAddress.init("/dns4/node.test/tcp/30303").tryGet(), circuit]
-      node.enrAddresses().len == 2
+        @[MultiAddress.init("/dns4/node.test/tcp/30303").tryGet()]
+      node.enrAddresses() == node.announcedAddresses
       $node.selfHop() == "/ip4/203.0.113.9/tcp/30303"
     await node.stop()
 

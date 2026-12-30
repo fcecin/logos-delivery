@@ -6,7 +6,7 @@
 import results
 import std/[net, sequtils, strutils]
 import testutils/unittests, chronos
-import libp2p/[multiaddress, wire]
+import libp2p/[multiaddress, peerid, wire]
 import libp2p/crypto/crypto as libp2pcrypto
 import eth/common/keys, eth/p2p/discoveryv5/enr
 import eth/p2p/discoveryv5/node as discv5_node
@@ -135,6 +135,26 @@ procSuite "ENR endpoints":
       record.tcpOf().get() == 60000'u16
       record.toTyped().expect("typed").relaySharding().isSome()
       record.getCapabilities() == @[Capabilities.Relay]
+
+  test "an address with the peer ID of the node is written one time without it":
+    ## An operator can give this form with `--ext-multiaddr`.
+    let key = generateSecp256k1Key()
+    let own = "/p2p/" & $PeerId.init(key).get()
+    let relay = "/p2p/" & $PeerId.init(generateSecp256k1Key()).get() & "/p2p-circuit"
+    let direct = "/ip4/203.0.113.9/tcp/60000"
+    let named = "/dns4/node.example.org/tcp/443/wss"
+    let route = "/ip4/203.0.113.7/tcp/1" & relay
+    proc parsed(texts: varargs[string]): seq[MultiAddress] =
+      return texts.mapIt(MultiAddress.init(it).get())
+
+    var record = EnrBuilder.init(key).build().expect("record")
+    let announced = parsed(direct & own, direct, named & own, named, route & own, route)
+    let baseline = (ip: Opt.none(IpAddress), tcp: Opt.none(Port))
+    check:
+      record.updateEnrAddresses(key, announced, baseline).isOk()
+      record.multiaddrsOf() == parsed(route, direct, named)
+      record.ipOf().get() == [203'u8, 0, 113, 9]
+      record.tcpOf().get() == 60000'u16
 
   test "omit the empty multiaddrs field when it alone exceeds the ENR budget":
     let key = generateSecp256k1Key()

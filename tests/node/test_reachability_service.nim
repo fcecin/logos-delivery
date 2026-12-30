@@ -301,7 +301,7 @@ procSuite "Reachability Service":
       waku.node.nodeReachability == NetworkReachability.NotReachable
       service.externalUnreachableReported
       waku.circuitRelayHop.hopMounted
-      not service.autoRelayService.isRunning()
+      service.autoRelayService.isNil()
       waku.transportsAre(NetworkReachability.Unknown)
 
     await waku.notifyReachability(NetworkReachability.Reachable)

@@ -127,7 +127,12 @@ BrokerImplement ServicePeerDiscovery of IPeerDiscovery:
     let serviceId = ?serviceIdOf(key)
     let localPeerInfo = self.inner.protocol.switch.localPeerInfo
     let record = signedServiceRecord(
-      localPeerInfo.current(), localPeerInfo.privateKey, serviceId, data, extraServices
+      localPeerInfo.current(),
+      localPeerInfo.privateKey,
+      self.inner.discoveryAddresses(),
+      serviceId,
+      data,
+      extraServices,
     ).valueOr:
       # The record that is advertised is outdated, so it stops even though the
       # new one cannot be signed.
