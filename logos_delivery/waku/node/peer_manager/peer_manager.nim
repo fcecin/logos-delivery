@@ -9,6 +9,8 @@ import
   libp2p/[muxers/muxer, nameresolving/nameresolver, peerstore],
   libp2p/protocols/[identify, ping],
   brokers/broker_context
+from libp2p/protocols/connectivity/autonatv2/types import
+  AutonatV2DialRequestCodec, AutonatV2DialBackCodec
 
 import
   logos_delivery/waku/[
@@ -926,8 +928,10 @@ proc refreshPeerMetadata(pm: PeerManager, peerId: PeerId) {.async.} =
   asyncSpawn(pm.switch.disconnect(peerId))
   pm.switch.peerStore.delete(peerId)
 
-const BaseLibp2pProtocols = [IdentifyCodec, IdentifyPushCodec, PingCodec]
-  ## Spoken by every libp2p peer, so sharing them says nothing about usefulness.
+const BaseLibp2pProtocols = [
+  IdentifyCodec, IdentifyPushCodec, PingCodec, AutonatV2DialRequestCodec,
+  AutonatV2DialBackCodec,
+] ## Protocols of libp2p itself, so sharing them says nothing about usefulness.
 
 proc sharesAppProtocol(pm: PeerManager, peerId: PeerId): bool =
   ## Whether the peer advertises a protocol this node also mounts, beyond the
