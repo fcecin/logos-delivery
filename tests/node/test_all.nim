@@ -20,4 +20,5 @@ import
   ./test_wakunode_message_seen,
   ./test_wakunode_sharding,
   ./test_wakunode_rln_metrics,
+  ./test_circuit_relay_hop,
   ./peer_manager/test_all
