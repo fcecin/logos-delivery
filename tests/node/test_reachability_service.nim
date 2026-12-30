@@ -1,6 +1,6 @@
 {.used.}
 
-import std/importutils
+import std/[importutils, sequtils]
 import
   chronos,
   results,
@@ -41,6 +41,9 @@ proc force(reachability: ForceReachability): SetOptions =
   return proc(conf: var KernelConf) {.gcsafe, raises: [].} =
     conf.nodeConf.transport.forceReachability = Opt.some(reachability)
 
+proc transportsAre(waku: Waku, reachability: NetworkReachability): bool =
+  return waku.node.switch.transports.allIt(it.networkReachability == reachability)
+
 procSuite "Reachability Service":
   asyncTest "AutoNAT selects between the hop server and AutoRelay":
     let waku = await newLoopbackWaku(client = true)
@@ -53,6 +56,7 @@ procSuite "Reachability Service":
     checkUntilTimeout:
       service.autoRelayService.isRunning()
       not waku.circuitRelayHop.hopMounted
+    check waku.transportsAre(NetworkReachability.NotReachable)
 
     # AutoNAT v1 has no confidence while its answers differ.
     await service.autonatService.autonatService.reachabilityObservers.notify(
@@ -66,7 +70,24 @@ procSuite "Reachability Service":
     checkUntilTimeout:
       not service.autoRelayService.isRunning()
       waku.circuitRelayHop.hopMounted
-    check waku.node.nodeReachability == NetworkReachability.Reachable
+    check:
+      waku.node.nodeReachability == NetworkReachability.Reachable
+      waku.transportsAre(NetworkReachability.Reachable)
+
+  asyncTest "without DCUtR the transports dial from a free port":
+    let waku = await newLoopbackWaku(
+      client = true,
+      setOptions = proc(conf: var KernelConf) =
+        conf.nodeConf.transport.dcutr = false,
+    )
+    await startNodes(@[waku])
+    defer:
+      await stopNodes(@[waku])
+
+    await waku.notifyReachability(NetworkReachability.NotReachable)
+    checkUntilTimeout:
+      waku.reachabilityService.autoRelayService.isRunning()
+    check waku.transportsAre(NetworkReachability.Unknown)
 
   asyncTest "AutoRelay does not run while the node takes a result":
     let waku = await newLoopbackWaku(client = true)
@@ -113,6 +134,7 @@ procSuite "Reachability Service":
     check:
       not service.autoRelayService.isRunning()
       waku.node.nodeReachability == NetworkReachability.Unknown
+      waku.transportsAre(NetworkReachability.Unknown)
 
     await startNodes(@[waku])
     await waku.notifyReachability(NetworkReachability.NotReachable)
@@ -138,7 +160,7 @@ procSuite "Reachability Service":
       autoRelay.stoppedInStart
       not autoRelay.isRunning()
 
-  asyncTest "a cancelled stop still stops AutoRelay":
+  asyncTest "a cancelled stop still stops AutoRelay and resets the transports":
     let waku = await newLoopbackWaku(client = true)
     let service = waku.reachabilityService
     let autoRelay = HeldAutoRelay(release: newAsyncEvent())
@@ -151,7 +173,9 @@ procSuite "Reachability Service":
       gate.fire()
       await stopNodes(@[waku])
     await waku.notifyReachability(NetworkReachability.NotReachable)
-    check autoRelay.isRunning()
+    check:
+      autoRelay.isRunning()
+      waku.transportsAre(NetworkReachability.NotReachable)
 
     # The stop of AutoNAT waits for an update of the addresses.
     let held = newAsyncEvent()
@@ -170,6 +194,7 @@ procSuite "Reachability Service":
     check:
       hasEnded
       not autoRelay.isRunning()
+      waku.transportsAre(NetworkReachability.Unknown)
       service.appliedReachability.isNone()
 
   asyncTest "the next start works after a start that fails":
@@ -277,6 +302,7 @@ procSuite "Reachability Service":
       service.externalUnreachableReported
       waku.circuitRelayHop.hopMounted
       not service.autoRelayService.isRunning()
+      waku.transportsAre(NetworkReachability.Unknown)
 
     await waku.notifyReachability(NetworkReachability.Reachable)
     check:

@@ -45,9 +45,10 @@ The node must also be connected to a public node that runs the hop server. When 
    ```
 
    An announced relay route contains `/p2p-circuit`.
-4. With `--metrics-server=true`, read these gauges:
+4. With `--metrics-server=true`, read these metrics:
    * `logos_delivery_node_reachability{reachability="Reachable"}` is `1` while the node is reachable.
    * `libp2p_relay_reservations_active` is the number of reservations that peers have on this node.
+   * `libp2p_dcutr_punch_results_total` counts the results of the attempts to get a [direct connection](#direct-connections).
 
 To examine a hop server from a different host, use [`wakucanary`](../../../apps/wakucanary/README.md) with `--protocol=circuit-relay`.
 
@@ -121,7 +122,7 @@ logosdeliverynode --circuit-relay-hop=false
 
 A Mix Sphinx packet is 4608 bytes, and approximately 5 KiB on the wire with the framing and an optional RLN proof. With the default limits, a circuit carries approximately 50 packets in each direction. That is sufficient for short request and response exchanges (Lightpush, Store), but not for continuous Mix traffic.
 
-A long subscription, for example a Filter subscription, ends when its circuit reaches a limit. The client must then connect and subscribe again.
+When a circuit reaches a limit, its streams close. A Filter subscription can remain active, and the server can open a new push stream. Check the subscription status before you subscribe again.
 
 On public core nodes that relay Mix traffic for nodes behind NAT, set higher limits:
 
@@ -136,13 +137,43 @@ logosdeliverynode \
 
 With 2 MiB (`2097152` bytes) in each direction, a circuit carries approximately 400 packets each way. With 900 connections, the target for inbound relay peers is 300, which is more than the 256 reservations. Make sure that the process can open more files than this number of connections (`ulimit -n`).
 
+## Direct connections
+
+Two peers that are connected over a relay can change to a direct connection with the libp2p DCUtR protocol (`/libp2p/dcutr`). The limits of the circuit do not apply to a direct connection, and the relay has less work.
+
+The peer that accepted the relayed connection starts the change:
+
+1. It dials the public IP addresses that it knows for the other peer. It never dials a domain name.
+2. If that does not work, the two peers exchange addresses over the relay. Then they dial each other at the same time (a hole punch).
+
+Both peers dial and send only globally routable direct IP addresses with non-zero ports. Neither peer sends private, loopback, multicast, or reserved IP addresses or domain names. With `--quic-support=false`, a node dials no QUIC address.
+
+After a direct connection opens, the node waits 2 seconds, then allows up to 120 more seconds for Identify and active Store requests to finish. If the direct connection stays open, the node closes the relayed connection when both finish or the timeout expires. A Store request still in progress can then fail. If the direct connection drops first, the node keeps the relayed connection.
+
+For a hole punch, the node first tries confirmed public addresses. It can also use an announced public address, including one from a port mapping. Neither requires four peer reports. For an address learned from observations, four peers must report the same IP address and port. As a last resort, the node can pair an IP address reported by four peers with its listen port. Peers with the same IPv4 address or in the same IPv6 `/56` network count as one peer.
+
+A TCP hole punch needs connections that the node dialed from its listen port. Earlier connections from other ports do not help. Until the node has enough connections from its listen port, its hole punches normally have the result `skipped`.
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--dcutr` | `true` | Enable or disable direct connection upgrades with DCUtR |
+
+With DCUtR enabled, a node without an explicit external endpoint dials from its TCP listen port while AutoNAT reports `NotReachable`. If the operating system refuses that port, the node falls back to a free port. With an explicit external endpoint or `--dcutr=false`, the operating system chooses a free port.
+
+AutoNAT v1 cannot test a TCP address with a peer that the node dialed from its listen port. So a node with `--quic-support=false` that has fewer than two AutoNAT v2 peers can keep a `NotReachable` result after you open a port in the router or firewall. Restart such a node so AutoNAT v1 tests it again. AutoNAT v2 falls back to pinhole peers when no other eligible peer is available.
+
+## Limits of relayed connections
+
+* DCUtR uses only public IP addresses. Two nodes behind the same NAT frequently cannot connect to their own public address, and then they stay on circuits.
+* A public node with `--dns4-domain-name` announces only its domain name. Thus, its connection to a node behind NAT can stay on a circuit. To permit a direct connection, also announce the IP address of the node: `--ext-multiaddr=/ip4/<public IP address>/tcp/<port>`.
+
 ## Monitoring
 
 `logos_delivery_node_reachability` is a gauge that shows the reachability that the node uses. It has the label `reachability` (`Unknown`, `NotReachable` or `Reachable`). The value is `1` for the present reachability, and `0` for the others.
 
 The Grafana dashboards of this project show `libp2p_autonat_reachability_confidence`. This gauge has only the result of AutoNAT v1, which can be different from the reachability that the node uses.
 
-`nim-libp2p` exports these Prometheus metrics for the hop server:
+`nim-libp2p` exports these Prometheus metrics for the hop server and for direct connections:
 
 | Metric | Type | Description |
 | --- | --- | --- |
@@ -151,5 +182,15 @@ The Grafana dashboards of this project show `libp2p_autonat_reachability_confide
 | `libp2p_relay_circuits_active` | gauge | Circuits that are open now |
 | `libp2p_relay_connections_total` | counter | Circuit requests, by `result` |
 | `libp2p_relay_bytes_total` | counter | Bytes that the hop server forwarded, by `direction` |
+| `libp2p_dcutr_punch_attempts_total` | counter | Attempts to get a direct connection, by `role` and `method` |
+| `libp2p_dcutr_punch_results_total` | counter | Results of these attempts, by `role`, `method` and `result` |
 
-A `result` of `limit` shows that the hop server refused a request because of its limits.
+A `result` of `limit` on relay counters shows that the hop server refused a request because of its limits.
+
+* `role`: `initiator` or `receiver`.
+* `method`: `direct` for a dial, `dcutr` for a hole punch.
+* `result`: `ok`, `failed` or `skipped`.
+
+Only a hole punch can be `skipped`. This occurs when one of the two peers has no public address to dial. An attempt that the node cancels has no result, for example when the node stops.
+
+The node does not show if the connection to a peer is relayed or direct. These counters are the only sign of it.
