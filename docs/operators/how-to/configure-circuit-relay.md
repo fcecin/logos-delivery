@@ -203,6 +203,19 @@ AutoNAT v1 cannot test a TCP address with a peer that the node dialed from its l
 * DCUtR uses only public IP addresses. Two nodes behind the same NAT frequently cannot connect to their own public address, and then they stay on circuits.
 * A public node with `--dns4-domain-name` announces only its domain name. Thus, its connection to a node behind NAT can stay on a circuit. To permit a direct connection, also announce the IP address of the node: `--ext-multiaddr=/ip4/<public IP address>/tcp/<port>`.
 
+## Mix replies
+
+A node that sends a request with Mix includes an address for replies. When AutoNAT reports `NotReachable` and the node has no explicit external endpoint, it prefers a relay route.
+
+* Mix considers only routes through relays where the node has a current reservation. It tries up to 8 ranked routes, taking turns across connected relays. It then tries any remaining eligible routes from `--ext-multiaddr` in configuration order. Those extra routes do not count toward the limit of 8.
+* Mix supports IPv4 addresses with TCP or QUIC-v1. It prefers TCP because some Mix nodes run without QUIC. It resolves a relay's `/dns` or `/dns4` name to IPv4 and rejects `/dnsaddr` and `/dns6`. Private answers require `--mix-allow-all-addresses`.
+* Mix supports only relays with a secp256k1 peer ID, which starts with `16Uiu2`. Each `logos-delivery` node has such an ID. A different libp2p relay can have an Ed25519 ID, which starts with `12D3KooW`. Mix cannot use that relay.
+* On a public network, Mix refuses private direct addresses. Without a public address or a usable relay route, the node cannot report Mix ready. A node waiting for its first AutoNAT result logs no warning about missing relay routes.
+* When the node needs a relay and has no route for one minute, it logs `Mix replies to this node can fail` with a reason starting with `Mix has no relay route for its replies`. With `--circuit-relay-client=false`, the warning is immediate. Enable the client and connect the node to a public hop server.
+* If the node needs a relay and none of its reserved routes work with Mix, it immediately logs `Mix replies to this node can fail` with a reason starting with `Mix cannot use a relay route for its replies`. If a DNS lookup failed or returned no acceptable address, the node retries every minute until it finds a route. If a later candidate succeeds, the failed lookup causes no warning or periodic retry.
+* The node logs each warning reason one time. After Mix uses a relay route again, a new loss of the route can cause a new warning.
+* The last Mix node of the reply route opens a circuit to the node, so the limits of the relay also apply to the replies. See [Limits for relays that carry Mix traffic](#limits-for-relays-that-carry-mix-traffic).
+
 ## Privacy
 
 * A relay sees which peers connect over it, when they connect, and how much data they send. It cannot read the data, because the two peers encrypt it.
@@ -210,6 +223,8 @@ AutoNAT v1 cannot test a TCP address with a peer that the node dialed from its l
 * `--dcutr=false` does not hide the public address of the node. Each peer that the node dials directly sees this address, for example a GossipSub peer or a relay.
 * Identify also sends the addresses of a node to each connected peer.
 * A public Mix node also runs the hop server by default. Thus, the relay of a node can also be a hop on the Mix paths of that node. The operator of the relay then sees more of the traffic. To keep the two functions on different nodes, set `--circuit-relay-hop=false` on the Mix nodes.
+* For Mix replies, the relay sees the last Mix node of the reply route. It does not see the node that sends the reply.
+* The last Mix node of a reply route is also a peer that connects over the relay. With DCUtR, it can find the public address of the node that gets the reply.
 
 ## Upgrade a network
 

@@ -36,6 +36,7 @@ import
     node/relay_routes {.all.},
     node/waku_node {.all.},
     requests/node_state_requests,
+    rln/rln_plugin,
   ],
   ../testlib/[circuit_relay, log_counter, testasync, wakucore, wakunode]
 
@@ -438,6 +439,25 @@ procSuite "Circuit Relay Client Discovery":
     report(@[])
     check changes.count == atInfo(1)
 
+  asyncTest "only a report with different relays updates the addresses of the node":
+    ## AutoRelay also reports each failed reservation, which can occur each 5 s.
+    let relay = await newLoopbackWaku(externalAddress = true)
+    let client = await newLoopbackWaku(hop = false, client = true)
+    await startNodes(@[relay, client])
+    defer:
+      await stopNodes(@[client, relay])
+    await client.reserveOn(relay)
+
+    var updates = 0
+    client.reservations.onRelaysSynced = proc() {.gcsafe, raises: [].} =
+      updates.inc()
+    let autoRelay = client.reservations.autoRelayService
+    autoRelay.onReservation(relay.routes())
+    check updates == 0
+    autoRelay.relayAddresses.clear()
+    autoRelay.onReservation(@[])
+    check updates == 1
+
   asyncTest "a false relay cannot push a real relay out of the published records":
     let relay = await newLoopbackWaku(externalAddress = true)
     let hostile = await newLoopbackWaku(hop = false)
@@ -801,6 +821,69 @@ procSuite "Circuit Relay Client Discovery":
     check:
       localNode.record.multiaddrsOf() == @[route]
       localNode.record == waku.node.enr
+
+  asyncTest "a stop ends the DNS and the ENR loop before it stops the node":
+    let waku = await newLoopbackWaku(
+      setOptions = proc(conf: var KernelConf) =
+        conf.networkConf.discovery.discv5 = true
+    )
+    await startNodes(@[waku])
+    waku.dnsRetryLoopHandle = waku.startDnsDiscoveryRetryLoop()
+    let loops = @[waku.dnsRetryLoopHandle, waku.enrReconcileLoopHandle]
+    check loops.allIt(not it.isNil() and not it.finished())
+
+    var haveEnded = false
+    # The node calls this during its stop.
+    let atNodeStop = proc(): Future[void] {.async.} =
+      haveEnded = loops.allIt(it.finished())
+    waku.node.rlnPlugin = Opt.some(RlnPlugin(name: "stop order", stop: atNodeStop))
+    await stopNodes(@[waku])
+    check:
+      haveEnded
+      waku.dnsRetryLoopHandle.isNil()
+      waku.enrReconcileLoopHandle.isNil()
+      waku.wakuDiscv5.isNil()
+
+  asyncTest "a start that fails ends the DNS loop":
+    # No interface has this address, so the bind fails.
+    let unassigned = parseIpAddress("192.0.2.1")
+    let waku = await newLoopbackWaku(
+      setOptions = proc(conf: var KernelConf) =
+        conf.nodeConf.transport.address = unassigned
+        conf.nodeConf.transport.tcpPort = Port(60000)
+    )
+    let loop = waku.startDnsDiscoveryRetryLoop()
+    waku.dnsRetryLoopHandle = loop
+    let started = await waku.start()
+    check:
+      started.isErr()
+      loop.finished()
+      waku.dnsRetryLoopHandle.isNil()
+
+  asyncTest "a restart gives the ENR a higher sequence number than discv5 used":
+    ## A peer ignores a record with a lower number than the one it has.
+    let waku = await newLoopbackWaku(
+      setOptions = proc(conf: var KernelConf) =
+        conf.networkConf.discovery.discv5 = true
+    )
+    await startNodes(@[waku])
+    # discv5 writes its own record, and the node does not have it yet.
+    let discv5 = waku.wakuDiscv5
+    let clusterId = waku.conf.networkConf.clusterId
+    for shard in 5'u16 .. 9'u16:
+      let topic = $RelayShard(clusterId: clusterId, shardId: shard)
+      check discv5.updateShards(@[topic], add = true).isOk()
+    let last = discv5.protocol.localNode.record.seqNum
+    require waku.node.enr.seqNum < last
+
+    await stopNodes(@[waku])
+    check waku.node.enr.seqNum == last
+    await startNodes(@[waku])
+    defer:
+      await stopNodes(@[waku])
+    check:
+      waku.wakuDiscv5 != discv5
+      waku.node.enr.seqNum > last
 
   asyncTest "a bare node without a relay client never publishes a configured route":
     let route = newPeerId().routeOver("/ip4/93.184.216.34/tcp/4001")
