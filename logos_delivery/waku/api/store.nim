@@ -8,7 +8,7 @@ import
   logos_delivery/waku/
     [waku_core, node/waku_node, node/peer_manager, waku_store/common, waku_store/client]
 
-export common, StoreResponseValidator
+export common
 
 proc hasStorePeer*(self: Waku): bool =
   ## True if at least one store service peer is available to query.
@@ -19,7 +19,7 @@ proc storeQueryToAny*(
     request: StoreQueryRequest,
     timeout: Duration,
     shards: seq[PubsubTopic] = @[],
-    validateResponse: StoreResponseValidator = nil,
+    validateResponse = false,
 ): Future[Result[StoreQueryResponse, string]] {.async.} =
   ## Runs a store query against any available store peer (retries across peers).
   ## `timeout` is the longest time of the query.
@@ -27,7 +27,8 @@ proc storeQueryToAny*(
   ## the default.
   ## When no store peer can have the shards, the configured store peer gets the query.
   ## With no configured store peer, the query fails.
-  ## With `validateResponse` (`nil` by default), invalid replies fail over.
+  ## With `validateResponse` (`false` by default), a reply that is not an answer to
+  ## `request` counts as a failure of the peer, and the query asks the next peer.
   try:
     if self.node.wakuStoreClient.isNil():
       return err("wakuStoreClient is not mounted")

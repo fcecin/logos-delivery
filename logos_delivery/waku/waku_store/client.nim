@@ -1,10 +1,11 @@
 import libp2p/crypto/crypto
 {.push raises: [].}
 
-import std/[tables, sequtils, random], results, chronicles, chronos, metrics
+import std/[sets, tables, sequtils, random], results, chronicles, chronos, metrics
 import
   ../node/peer_manager,
   ../utils/requests,
+  ../common/paging,
   ../waku_core,
   ./protocol_metrics,
   ./common,
@@ -38,9 +39,6 @@ type DialOutcome {.pure.} = enum ## How a dial ended, for the queries that wait 
   Dialed
   Failed
   Cancelled
-
-type StoreResponseValidator* =
-  proc(response: StoreQueryResponse): Result[void, string] {.gcsafe, raises: [].}
 
 type WakuStoreClient* = ref object
   peerManager: PeerManager
@@ -245,11 +243,142 @@ proc recordFailure(self: WakuStoreClient, peerId: PeerId, error: StoreError) =
     backoff = self.backoffFor(failure.count),
     error = $error
 
+func pageLimit(request: StoreQueryRequest): int =
+  ## The largest page that a store node gives for `request`.
+  let limit = request.paginationLimit.valueOr(DefaultPageSize)
+  if limit == 0:
+    return int(DefaultPageSize)
+  return int(min(limit, MaxPageSize))
+
+func checkRow(
+    request: StoreQueryRequest, row: WakuMessageKeyValue
+): Result[void, string] =
+  ## The checks of one row that each query has. Without `includeData`, a row
+  ## has only its hash.
+  if row.messageHash == EmptyWakuMessageHash:
+    return err("store row with empty message hash")
+  if not request.includeData:
+    return ok()
+  let pubsubTopic = row.pubsubTopic.valueOr:
+    return err("store row without a pubsub topic")
+  let message = row.message.valueOr:
+    return err("store row without a message")
+  if computeMessageHash(pubsubTopic, message) != row.messageHash:
+    return err("store row message hash mismatch")
+  return ok()
+
+func checkLookupResponse(
+    request: StoreQueryRequest, response: StoreQueryResponse
+): Result[void, string] =
+  ## A hash lookup gets only hashes that it asked for, and each of them one time.
+  let requested = request.messageHashes.toHashSet()
+  if response.messages.len > min(requested.len, request.pageLimit()):
+    return err("store returned more messages than requested")
+  var seen = initHashSet[WakuMessageHash]()
+  for row in response.messages:
+    if row.messageHash notin requested:
+      return err("store row message hash not requested")
+    if row.messageHash in seen:
+      return err("store returned duplicate message hash")
+    ?checkRow(request, row)
+    seen.incl(row.messageHash)
+  if response.paginationCursor.isSome() and
+      response.messages.len < min(requested.len, request.pageLimit()):
+    return err("store truncated message hash query")
+  return ok()
+
+func checkRangeRow(
+    request: StoreQueryRequest, row: WakuMessageKeyValue
+): Result[void, string] =
+  ## The row is in the pubsub topic, the content topics and the time range of
+  ## `request`. The end of the range is exclusive.
+  let message = row.message.valueOr:
+    return err("store row without a message")
+  if request.pubsubTopic.isSome() and row.pubsubTopic != request.pubsubTopic:
+    return err("store row pubsub topic mismatch")
+  if request.contentTopics.len > 0 and message.contentTopic notin request.contentTopics:
+    return err("store row content topic mismatch")
+  if request.startTime.isSome() and message.timestamp < request.startTime.get():
+    return err("store row outside requested time range")
+  if request.endTime.isSome() and message.timestamp >= request.endTime.get():
+    return err("store row outside requested time range")
+  return ok()
+
+func checkRangeCursor(
+    request: StoreQueryRequest, response: StoreQueryResponse
+): Result[void, string] =
+  ## The cursor of a page that has more rows after it. A store node gives the
+  ## rows oldest first, and the cursor of a forward query is its last row.
+  let cursor = response.paginationCursor.valueOr:
+    return ok()
+  if response.messages.len == 0:
+    return err("store page is empty but claims more")
+  if cursor == EmptyWakuMessageHash:
+    return err("store returned empty cursor")
+  if request.paginationCursor == Opt.some(cursor):
+    return err("store cursor did not advance")
+  if request.paginationForward != PagingDirection.FORWARD:
+    return ok()
+  if response.messages.len == request.pageLimit() and
+      cursor != response.messages[^1].messageHash:
+    return err("store cursor does not match last row")
+  for i in 0 ..< response.messages.len - 1:
+    if response.messages[i].messageHash == cursor:
+      return err("store cursor points to earlier row")
+  return ok()
+
+func isAfter(
+    time: Timestamp,
+    hash: WakuMessageHash,
+    otherTime: Timestamp,
+    otherHash: WakuMessageHash,
+): bool =
+  ## True when the row of `time` and `hash` comes after the other row in the
+  ## order of a store node, which is by time and then by hash.
+  return time > otherTime or (time == otherTime and cmp(hash, otherHash) > 0)
+
+func checkRangeResponse(
+    request: StoreQueryRequest, response: StoreQueryResponse
+): Result[void, string] =
+  ## A range query gets rows of its range, oldest first, and no row of its cursor.
+  if response.messages.len > request.pageLimit():
+    return err("store returned more messages than requested")
+  var lastTime: Timestamp
+  var lastHash: WakuMessageHash
+  var seen = initHashSet[WakuMessageHash]()
+  for i, row in response.messages:
+    ?checkRow(request, row)
+    # A page starts after the row of its cursor.
+    if request.paginationCursor == Opt.some(row.messageHash):
+      return err("store row not past cursor")
+    if not request.includeData:
+      # With no message, the order of the rows does not show. Only a hash that
+      # comes two times does.
+      if row.messageHash in seen:
+        return err("store returned duplicate message hash")
+      seen.incl(row.messageHash)
+      continue
+    ?checkRangeRow(request, row)
+    let time = row.message.get().timestamp
+    if i > 0 and not isAfter(time, row.messageHash, lastTime, lastHash):
+      return err("store rows out of order")
+    lastTime = time
+    lastHash = row.messageHash
+  return checkRangeCursor(request, response)
+
+func checkResponse(
+    request: StoreQueryRequest, response: StoreQueryResponse
+): Result[void, string] =
+  ## Checks that `response` is an answer to `request`.
+  if request.messageHashes.len > 0:
+    return checkLookupResponse(request, response)
+  return checkRangeResponse(request, response)
+
 proc queryAndRecordFailure(
     self: WakuStoreClient,
     request: StoreQueryRequest,
     peer: RemotePeerInfo,
-    validateResponse: StoreResponseValidator = nil,
+    validateResponse = false,
 ): Future[StoreQueryResult] {.async: (raises: [CancelledError]).} =
   ## Runs a query to `peer` and updates its failure state.
   ## Transport, peer, and response validation errors count as peer failures.
@@ -262,8 +391,8 @@ proc queryAndRecordFailure(
     except CatchableError as e:
       StoreQueryResult.err(StoreError(kind: ErrorCode.BAD_RESPONSE, cause: e.msg))
   if response.isOk():
-    if not validateResponse.isNil():
-      validateResponse(response.get()).isOkOr:
+    if validateResponse:
+      checkResponse(request, response.get()).isOkOr:
         logos_delivery_store_errors.inc(labelValues = [ResponseValidationFailure])
         let valErr = StoreError(
           kind: ErrorCode.BAD_RESPONSE, cause: "response validation failed: " & error
@@ -280,7 +409,7 @@ proc queryInOrder(
     request: StoreQueryRequest,
     peers: seq[RemotePeerInfo],
     timeout: Duration,
-    validateResponse: StoreResponseValidator = nil,
+    validateResponse = false,
 ): Future[StoreQueryResult] {.async.} =
   ## Asks the store peers in `peers` in their order until one answers, for `timeout`
   ## at most.
@@ -399,7 +528,7 @@ proc queryToAny*(
     peerId = Opt.none(PeerId),
     shards: seq[PubsubTopic] = @[],
     timeout = InfiniteDuration,
-    validateResponse: StoreResponseValidator = nil,
+    validateResponse = false,
 ): Future[StoreQueryResult] {.async.} =
   ## we don't specify a particular peer and instead we get it from peer manager.
   ## It will retry with different store peers if the dial fails.
@@ -407,7 +536,8 @@ proc queryToAny*(
   ## the default.
   ## When no store peer can have the shards, the configured store peer gets the query.
   ## With no configured store peer, the query fails.
-  ## With `validateResponse` (`nil` by default), invalid replies fail over.
+  ## With `validateResponse` (`false` by default), a reply that is not an answer to
+  ## `request` counts as a failure of the peer, and the query asks the next peer.
   ## `timeout` is the longest time of the query, for all the store peers it asks.
   ## The first store peer has all of this time, and it counts as failed when it does
   ## not answer. A later store peer has only the time that is left, so it does not
