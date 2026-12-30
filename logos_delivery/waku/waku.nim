@@ -120,12 +120,14 @@ proc setupSwitchServices*(
     ## keeps peerInfo unchanged and the route stays until the next update.
     info "circuit relay reservation change", addrs = $addresses
 
-  # AutoNAT's verdict decides whether this node advertises its mix key.
-  let autonatService = getAutonatService(
-    rng,
-    proc(reachability: NetworkReachability) {.gcsafe, raises: [].} =
-      node.setMixReachability(reachability),
-  )
+  # The AutoNAT result decides whether this node advertises its mix key.
+  let dualAutonat = DualAutonatService.new(rng)
+  let observeReachability = proc(
+      reachability: NetworkReachability,
+      confidence: Opt[float],
+      dialBackAddr: Opt[MultiAddress],
+  ) {.async: (raises: [CancelledError]).} =
+    node.setNodeReachability(reachability)
   let newService =
     if conf.nodeConf.transport.circuitRelayClient:
       ## The node assumes it is behind NAT.
@@ -134,9 +136,11 @@ proc setupSwitchServices*(
       let autoRelayService = AutoRelayService.new(
         MaxNumRelayServers, RelayClient(circuitRelay), onReservation, rng
       )
-      Service(HPService.new(autonatService, autoRelayService))
+      discard dualAutonat.autonatService.reachabilityObservers.add(observeReachability)
+      Service(HPService.new(dualAutonat.autonatService, autoRelayService))
     else:
-      Service(autonatService)
+      discard dualAutonat.reachabilityObservers.add(observeReachability)
+      Service(dualAutonat)
 
   # Switch.start configures and starts every service that is in this list, so
   # the service must be added before the node starts.

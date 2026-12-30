@@ -186,8 +186,9 @@ type
       ## not know, so that it is warned about once. None after a known state.
     mixMembershipLoop*: Future[void].Raising([CancelledError])
       ## Re-reads the Mix membership while Mix RLN runs; `nil` otherwise.
-    mixReachability*: NetworkReachability
-      ## The last AutoNAT verdict on this node: `Unknown` until the first.
+    nodeReachability*: NetworkReachability
+      ## The last AutoNAT verdict on this node.
+      ## It is `Unknown` until the first verdict, and after a stop.
     mixNeedsReachability: bool
       ## Whether this node advertises its mix key only while AutoNAT reports
       ## it reachable. Set by `mountMix`: false with `allowAllAddresses`.
@@ -297,7 +298,7 @@ func mixReachable*(node: WakuNode): bool =
   ## (`mountMix` with `allowAllAddresses`).
   if not node.mixNeedsReachability:
     return true
-  case node.mixReachability
+  case node.nodeReachability
   of NetworkReachability.Reachable:
     true
   of NetworkReachability.NotReachable:
@@ -455,6 +456,26 @@ proc updateEnrConfiguredEndpoint*(node: WakuNode, netConfig: NetConfig) =
   if node.baseAnnounced.isSome():
     node.updateMixSelfHop()
 
+proc explicitAddresses(
+    node: WakuNode, listenAddrs: seq[MultiAddress]
+): seq[MultiAddress] =
+  ## The configured addresses with a host that the operator chose.
+  ## An entry with port 0 takes the port of `listenAddrs`.
+  return resolveAnnouncedAddresses(
+    node.configuredAnnounced.filterIt(not it.isWildcardHost()), listenAddrs
+  )
+
+proc pinExplicitAddresses(node: WakuNode) =
+  ## libp2p announces these addresses also when no peer can dial them.
+  ## A private address is not one of them, because a NAT mapping takes its place.
+  ## A new list makes libp2p resolve its addresses again.
+  ## Thus an address mapper, which runs in that step, must not call this.
+  node.switch.addressManager.setPinnedAddrs(
+    node.explicitAnnounced.filterIt(
+      it.stripPeerId().isPublicMA() or it.isCircuitRelayMA()
+    )
+  )
+
 proc copyCommittedAddresses*(node: WakuNode) =
   ## Copy the committed peerInfo addresses into announcedAddresses, update mix's
   ## own hop, and refresh the ENR, once the base mapper has resolved the addresses.
@@ -462,6 +483,8 @@ proc copyCommittedAddresses*(node: WakuNode) =
   ## Changed addresses change this node's advertised record too.
   if node.baseAnnounced.isNone():
     return
+  # This changes the list only when a configured address had port 0.
+  node.pinExplicitAddresses()
   let changed = node.announcedAddresses != node.switch.peerAddrs
   node.announcedAddresses = node.switch.peerAddrs
   node.updateMixSelfHop()
@@ -490,6 +513,18 @@ proc new*(
   info "Initializing networking", addrs = $netConfig.announcedAddresses
 
   let brokerCtx = globalBrokerContext()
+  var configured: seq[MultiAddress]
+  for address in netConfig.announcedAddresses:
+    let endpoint = address.stripPeerId()
+    if endpoint != address:
+      let (destination, _) = address.parseFullAddress().valueOr:
+        raise newException(LPError, "Invalid peer ID in external address: " & $address)
+      if destination != switch.peerId or endpoint.stripPeerId() != endpoint:
+        raise newException(
+          LPError, "Expected only the local peer ID at the end of " & $address
+        )
+    if endpoint notin configured:
+      configured.add(endpoint)
 
   let node = WakuNode(
     peerManager: peerManager,
@@ -498,8 +533,8 @@ proc new*(
     brokerCtx: brokerCtx,
     advertCtx: NewBrokerContext(),
     enr: enr,
-    announcedAddresses: netConfig.announcedAddresses,
-    configuredAnnounced: netConfig.announcedAddresses,
+    announcedAddresses: configured,
+    configuredAnnounced: configured,
     enrHost: netConfig.enrIp,
     enrPort: netConfig.enrPort,
     rateLimitSettings: rateLimitSettings,
@@ -507,8 +542,11 @@ proc new*(
   )
 
   if netConfig.extMultiAddrsOnly:
-    ## libp2p announces this list as is. NetConfig.init guarantees concrete entries.
-    switch.addressManager.setAnnouncedAddrs(netConfig.announcedAddresses)
+    switch.addressManager.setAnnouncedAddrs(configured)
+
+  # The entries that need no bound port are known before the first start.
+  node.explicitAnnounced = node.explicitAddresses(@[])
+  node.pinExplicitAddresses()
 
   ## Resolves the configured addresses against the listen addresses libp2p
   ## passes in. After the bind, this gives the announced base. The entries
@@ -517,9 +555,7 @@ proc new*(
       listenAddrs: seq[MultiAddress]
   ): Future[seq[MultiAddress]] {.gcsafe, async: (raises: [CancelledError]).} =
     let base = resolveAnnouncedAddresses(node.configuredAnnounced, listenAddrs)
-    node.explicitAnnounced = resolveAnnouncedAddresses(
-      node.configuredAnnounced.filterIt(not it.isWildcardHost()), listenAddrs
-    )
+    node.explicitAnnounced = node.explicitAddresses(listenAddrs)
     node.baseAnnounced = Opt.some(base)
     return base
   switch.localPeerInfo.addObserver(
@@ -862,20 +898,27 @@ proc mixAdvertChanged*(node: WakuNode, reason: string) =
   node.syncMixAdvertProvider()
   AdvertChangedEvent.emit(node.advertCtx, AdvertChangedEvent(reason: reason))
 
-proc setMixReachability*(node: WakuNode, reachability: NetworkReachability) =
+proc recordReachability(node: WakuNode, reachability: NetworkReachability) =
+  ## Keeps the verdict, and shows it in the gauge.
+  node.nodeReachability = reachability
+  for state in NetworkReachability:
+    logos_delivery_node_reachability.set(
+      (state == reachability).int64, labelValues = [enumLabel(state)]
+    )
+
+proc setNodeReachability*(node: WakuNode, reachability: NetworkReachability) =
   ## Takes AutoNAT's verdict on this node. A change decides again whether the
   ## node advertises its mix key: a node that is not reachable is no hop for
   ## others. The record changes only when that decision does, or when the first
   ## advert waits for the verdict.
-  if reachability == node.mixReachability:
+  if reachability == node.nodeReachability:
     return
-  let before = node.mixReachability
+  let before = node.nodeReachability
   let wasHop = node.mixHopReady()
-  node.mixReachability = reachability
-  if not node.wakuMix.isNil():
-    info "Reachability changed", before = $before, now = $reachability
-    if node.mixHopReady() != wasHop or not node.advertHold.isNil():
-      node.mixAdvertChanged("reachability")
+  node.recordReachability(reachability)
+  info "Reachability changed", before = $before, now = $reachability
+  if node.mixHopReady() != wasHop or not node.advertHold.isNil():
+    node.mixAdvertChanged("reachability")
 
 const MixMembershipAdvertHold* = 2.minutes
   ## How long a mix node holds its first advert back for its Mix RLN membership
@@ -886,7 +929,7 @@ func mixHopSettled(node: WakuNode): bool =
   ## (`mixAdvertReady`), and AutoNAT gave its first verdict, or the node does
   ## not wait for one.
   node.mixAdvertReady() and (
-    not node.mixNeedsReachability or node.mixReachability != NetworkReachability.Unknown
+    not node.mixNeedsReachability or node.nodeReachability != NetworkReachability.Unknown
   )
 
 proc holdsFirstAdvert(node: WakuNode): bool =
@@ -911,7 +954,7 @@ proc endAdvertHoldAfter(node: WakuNode, hold: Duration) {.async: (raises: []).} 
     notice "This node cannot act as a mix node yet; advertising it without mix",
       waited = hold,
       membershipUsable = node.mixAdvertReady(),
-      reachability = $node.mixReachability
+      reachability = $node.nodeReachability
   node.advertHold = nil
   node.readvertise()
 
@@ -949,7 +992,7 @@ proc startRecordAdvertising*(
     info "Holding this node's first advert until it knows if it is a mix node",
       atMost = mixMembershipHold,
       membershipUsable = node.mixAdvertReady(),
-      reachability = $node.mixReachability
+      reachability = $node.nodeReachability
     node.advertHold = node.endAdvertHoldAfter(mixMembershipHold)
     node.recordVersion.inc()
     node.recordAdvertisement = advertiseSelf(node.discoveries, SelfAdvert())
@@ -1255,6 +1298,8 @@ proc start*(node: WakuNode) {.async.} =
 
   node.switch.resumeDials()
 
+  node.recordReachability(NetworkReachability.Unknown)
+
   ## The AddressManager drops its mappers on stop. Add ours before the services do.
   node.switch.addressManager.removeMapper(node.baseMapper)
   node.switch.addressManager.addMapper(node.baseMapper, AddrSource.Listen)
@@ -1364,6 +1409,7 @@ proc stop*(node: WakuNode) {.async.} =
     node.rlnPluginStopped = true
 
   node.started = false
+  node.recordReachability(NetworkReachability.Unknown)
   node.baseAnnounced = Opt.none(seq[MultiAddress])
   node.explicitAnnounced = @[]
   node.enrLearnedEndpoint = Opt.none(DiscoveryEndpoint)
