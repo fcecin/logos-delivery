@@ -79,7 +79,7 @@ proc mountSync(node: WakuNode, messages: seq[WakuMessage] = @[]) {.async.} =
   mounted.expect("mounted store sync")
 
 proc openStream(
-    node: WakuNode, peer: PeerId, codec: string
+    node: WakuNode, peer: PeerId, codec: ProtoCodec
 ): Future[Connection] {.async.} =
   return (await node.peerManager.dialPeer(peer, codec)).expect("stream")
 
@@ -171,7 +171,9 @@ procSuite "QUIC streams of a node":
     checkUntilTimeout:
       log.dialed.unreleased() == NoStreams
     check log.dialed.resetLocally().sorted() ==
-      @[PingCodec, PingCodec, WakuRendezVousCodec, WakuRendezVousCodec, WakuStoreCodec].sorted()
+      @[PingCodec, PingCodec, WakuRendezVousCodec, WakuRendezVousCodec, WakuStoreCodec]
+      .mapIt($it)
+      .sorted()
 
   asyncTest "silent timed out and cancelled requests release their streams":
     let

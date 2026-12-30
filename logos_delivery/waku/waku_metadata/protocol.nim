@@ -68,7 +68,9 @@ proc request*(
   return ok(response)
 
 proc initProtocolHandler(m: WakuMetadata) =
-  proc handler(conn: Connection, proto: string) {.async: (raises: [CancelledError]).} =
+  proc handler(
+      conn: Connection, proto: ProtoCodec
+  ) {.async: (raises: [CancelledError]).} =
     defer:
       # close, no data is expected
       await conn.closeWithEof()

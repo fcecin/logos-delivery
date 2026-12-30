@@ -3,7 +3,7 @@
 import
   results,
   os,
-  std/tables,
+  std/[sequtils, tables],
   testutils/unittests,
   chronos,
   # chronos/timer,
@@ -28,8 +28,9 @@ import
   ../waku_discv5/utils,
   ./peer_manager/peer_store/utils
 
-const DEFAULT_PROTOCOLS: seq[string] =
-  @["/ipfs/id/1.0.0", "/libp2p/autonat/1.0.0", "/libp2p/circuit/relay/0.2.0/hop"]
+const DEFAULT_PROTOCOLS: seq[ProtoCodec] = [
+  "/ipfs/id/1.0.0", "/libp2p/autonat/1.0.0", "/libp2p/circuit/relay/0.2.0/hop"
+].mapIt(ProtoCodec(it))
 
 let
   listenIp = parseIpAddress("0.0.0.0")
@@ -808,6 +809,13 @@ suite "Persistence Check":
     # Cleanup
     await allFutures(server.stop(), client.stop())
 
+proc infoBeforeStart(node: WakuNode): RemotePeerInfo =
+  ## A switch announces no addresses before its start.
+  ## This info has the configured ones, so that a peer store keeps an entry for it.
+  let info = node.switch.peerInfo.toRemotePeerInfo()
+  info.addrs = node.switch.addressManager.listenAddrs
+  return info
+
 suite "Mount Order":
   var
     client {.threadvar.}: WakuNode
@@ -861,7 +869,7 @@ suite "Mount Order":
     (await server.mountRelay()).isOkOr:
       assert false, "Failed to mount relay"
     let
-      serverRemotePeerInfo = server.switch.peerInfo.toRemotePeerInfo()
+      serverRemotePeerInfo = server.infoBeforeStart()
       serverPeerId = serverRemotePeerInfo.peerId
     await server.start()
 
@@ -934,7 +942,7 @@ suite "Mount Order":
       server = newTestWakuNode(serverKey, listenIp, listenPort)
 
     let
-      serverRemotePeerInfo = server.switch.peerInfo.toRemotePeerInfo()
+      serverRemotePeerInfo = server.infoBeforeStart()
       serverPeerId = serverRemotePeerInfo.peerId
     await server.start()
     (await server.mountRelay()).isOkOr:
@@ -958,7 +966,7 @@ suite "Mount Order":
       server = newTestWakuNode(serverKey, listenIp, listenPort)
 
     let
-      serverRemotePeerInfo = server.switch.peerInfo.toRemotePeerInfo()
+      serverRemotePeerInfo = server.infoBeforeStart()
       serverPeerId = serverRemotePeerInfo.peerId
     (await server.mountRelay()).isOkOr:
       assert false, "Failed to mount relay"

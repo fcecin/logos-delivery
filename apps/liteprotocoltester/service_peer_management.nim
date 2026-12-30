@@ -54,12 +54,12 @@ proc translateToRemotePeerInfo*(peerAddress: string): Result[RemotePeerInfo, voi
 ## among the ones successfully dialed
 ## Note: This is kept for future use.
 proc selectRandomCapablePeer*(
-    pm: PeerManager, codec: string, pubsubTopic: PubsubTopic
+    pm: PeerManager, codec: ProtoCodec, pubsubTopic: PubsubTopic
 ): Future[Opt[RemotePeerInfo]] {.async.} =
   var cap = Capabilities.Filter
-  if codec.contains("lightpush"):
+  if ($codec).contains("lightpush"):
     cap = Capabilities.Lightpush
-  elif codec.contains("filter"):
+  elif ($codec).contains("filter"):
     cap = Capabilities.Filter
 
   var supportivePeers = pm.switch.peerStore.getPeersByCapability(cap)
@@ -95,12 +95,12 @@ proc selectRandomCapablePeer*(
 
 # Debugging PX gathered peers connectivity
 proc tryCallAllPxPeers*(
-    pm: PeerManager, codec: string, pubsubTopic: PubsubTopic
+    pm: PeerManager, codec: ProtoCodec, pubsubTopic: PubsubTopic
 ): Future[Opt[seq[RemotePeerInfo]]] {.async.} =
   var capability = Capabilities.Filter
-  if codec.contains("lightpush"):
+  if ($codec).contains("lightpush"):
     capability = Capabilities.Lightpush
-  elif codec.contains("filter"):
+  elif ($codec).contains("filter"):
     capability = Capabilities.Filter
 
   var supportivePeers = pm.switch.peerStore.getPeersByCapability(capability)
@@ -157,7 +157,7 @@ proc tryCallAllPxPeers*(
         peer.getAgent() & " | protos: " & $peer.protocols & " | caps: " &
         $peer.enr.map(getCapabilities) & "\n"
     )
-  echo "PX returned peers found callable for " & codec & " / " & $capability & ":\n"
+  echo "PX returned peers found callable for " & $codec & " / " & $capability & ":\n"
   echo okPeersStr
 
   return Opt.some(okPeers)
@@ -165,7 +165,7 @@ proc tryCallAllPxPeers*(
 proc pxLookupServiceNode*(
     node: WakuNode, conf: LiteProtocolTesterConf
 ): Future[Result[bool, void]] {.async.} =
-  let codec: string = conf.getCodec()
+  let codec = conf.getCodec()
 
   if node.wakuPeerExchange.isNil():
     let peerExchangeNode = translateToRemotePeerInfo(conf.bootstrapNode).valueOr:
@@ -215,7 +215,7 @@ var alreadyUsedServicePeers {.threadvar.}: seq[RemotePeerInfo]
 
 ## Select service peers by codec from peer store randomly.
 proc selectRandomServicePeer*(
-    pm: PeerManager, actualPeer: Opt[RemotePeerInfo], codec: string
+    pm: PeerManager, actualPeer: Opt[RemotePeerInfo], codec: ProtoCodec
 ): Result[RemotePeerInfo, void] =
   if actualPeer.isSome():
     alreadyUsedServicePeers.add(actualPeer.get())

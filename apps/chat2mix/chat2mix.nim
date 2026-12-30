@@ -296,7 +296,7 @@ proc readInput(wfd: AsyncFD) {.thread, raises: [Defect, CatchableError].} =
 var alreadyUsedServicePeers {.threadvar.}: seq[RemotePeerInfo]
 
 proc selectRandomServicePeer*(
-    pm: PeerManager, actualPeer: Opt[RemotePeerInfo], codec: string
+    pm: PeerManager, actualPeer: Opt[RemotePeerInfo], codec: ProtoCodec
 ): Result[RemotePeerInfo, void] =
   if actualPeer.isSome():
     alreadyUsedServicePeers.add(actualPeer.get())

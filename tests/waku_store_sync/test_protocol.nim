@@ -1074,7 +1074,7 @@ suite "Waku Sync: reconciliation":
     # A peer that answers for the shards that it shares with the client, 2 and 3.
     var clientAnswer = Opt.none(RangesData)
     proc answerForSharedShards(
-        conn: Connection, proto: string
+        conn: Connection, proto: ProtoCodec
     ) {.async: (raises: [CancelledError]).} =
       try:
         let request = RangesData.deltaDecode(await conn.readLp(64 * 1024)).get()
@@ -1959,7 +1959,7 @@ suite "Waku Sync: reconciliation stop":
     await allFutures(stalledSwitch.start(), clientSwitch.start())
 
     proc stalledHandler(
-        conn: Connection, proto: string
+        conn: Connection, proto: ProtoCodec
     ) {.async: (raises: [CancelledError]).} =
       try:
         discard await conn.readLp(-1)

@@ -24,7 +24,7 @@ proc toDiscoveredPeer*(rpi: RemotePeerInfo): DiscoveredPeer =
     peerId: $rpi.peerId,
     addrs: rpi.addrs.mapIt($it),
     enr: enrUri,
-    services: rpi.protocols.mapIt(DiscoveredService(id: it)),
+    services: rpi.protocols.mapIt(DiscoveredService(id: $it)),
   )
 
 proc toDiscoveredPeer*(record: waku_enr.Record): Result[DiscoveredPeer, string] =
@@ -60,7 +60,7 @@ proc toRemotePeerInfo*(
     RemotePeerInfo.init(
       peerId,
       addrs = addrs,
-      protocols = deduplicate(peer.services.mapIt(it.id) & codecs),
+      protocols = deduplicate(peer.services.mapIt(ProtoCodec(it.id)) & codecs),
       advertisedShards = shards,
       origin = PeerOrigin.Kademlia,
     )

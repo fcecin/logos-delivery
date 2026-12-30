@@ -16,7 +16,7 @@ import results
 import ../../logos_delivery/waku/common/rate_limit/request_limiter
 import ../../logos_delivery/waku/common/rate_limit/timed_map
 
-let proto = "ProtocolDescriptor"
+let proto = ProtoCodec("ProtocolDescriptor")
 
 let rng = newRng()
 let conn1 = Connection(peerId: PeerId.random(rng).tryGet())

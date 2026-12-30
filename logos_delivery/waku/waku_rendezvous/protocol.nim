@@ -107,7 +107,7 @@ proc advertise*(
   trace "Advertising via waku rendezvous",
     namespace = namespace, ttl = ttl, peers = $peers, peerRecord = $self.getPeerRecord()
   let se = SignedPayload[WakuPeerRecord].init(
-    self.switch.peerInfo.privateKey, self.getPeerRecord()
+    self.switch.localPeerInfo.privateKey, self.getPeerRecord()
   ).valueOr:
     return
       err("rendezvous advertisement failed: Failed to sign Waku Peer Record: " & $error)
@@ -255,7 +255,7 @@ proc new*(
   wrv.codec = WakuRendezVousCodec
 
   proc handleStream(
-      conn: Connection, proto: string
+      conn: Connection, proto: ProtoCodec
   ) {.async: (raises: [CancelledError]).} =
     # Set only after a served request, because any other stream is reset at once.
     var eofTimeout = Opt.none(Duration)

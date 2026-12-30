@@ -11,6 +11,7 @@ import
   eth/p2p/discoveryv5/enr,
   eth/common/eth_types,
   libp2p/[builders, switch, multiaddress],
+  libp2p/muxers/muxer,
   libp2p/stream/[bufferstream, connection],
   libp2p/crypto/crypto,
   libp2p/protocols/protocol,
@@ -22,6 +23,7 @@ from metrics import value, valueByName
 import
   logos_delivery/waku/[
     common/databases/db_sqlite,
+    net/net_config,
     node/delivery_dialer,
     node/peer_manager/peer_manager,
     node/peer_manager/peer_store/waku_peer_storage,
@@ -47,7 +49,7 @@ proc detail(event: EventNodeError, key: string): string =
   return ""
 
 proc dialConfirmed(
-    pm: PeerManager, peer: RemotePeerInfo, codec: string
+    pm: PeerManager, peer: RemotePeerInfo, codec: ProtoCodec
 ): Future[bool] {.async.} =
   ## Dials `codec` and reads once from the stream. libp2p returns a dialed
   ## stream before the peer acknowledges the protocol, and the stream carries
@@ -60,8 +62,8 @@ proc dialConfirmed(
   return true
 
 proc syncToBoundPort(node: WakuNode, key: keys.PrivateKey) =
-  let addrs = node.switch.peerInfo.listenAddrs
-  node.switch.peerInfo.addrs = addrs
+  let addrs = node.switch.addressManager.boundAddrs
+  node.switch.localPeerInfo.publishAddrs(addrs)
   node.announcedAddresses = addrs
   node.enr.update(key, tcpPort = Opt.some(node.boundTcpPort())).isOkOr:
     raiseAssert "failed to sync node ENR to bound tcp port: " & $error
@@ -201,7 +203,7 @@ procSuite "Peer Manager":
     require "/quic-v1" notin $tcpFirst[0]
     nodes[0].peerManager.addPeer(RemotePeerInfo.init(peerId, tcpFirst))
 
-    let connOpt = await nodes[0].peerManager.dialPeer(peerId, "/ipfs/id/1.0.0")
+    let connOpt = await nodes[0].peerManager.dialPeer(peerId, IdentifyCodec)
     require connOpt.isSome()
     let obsAddr = connOpt.get().observedAddr
     check:
@@ -317,7 +319,7 @@ procSuite "Peer Manager":
     let peer = withDeadQuicFirst(server, blackhole.localAddress().port)
 
     let started = Moment.now()
-    let conn = await dialer.peerManager.dialPeer(peer, "/ipfs/id/1.0.0")
+    let conn = await dialer.peerManager.dialPeer(peer, IdentifyCodec)
     require conn.isSome()
     check:
       Moment.now() - started < quicDialTimeout + chronos.seconds(2)
@@ -326,6 +328,54 @@ procSuite "Peer Manager":
     await conn.get().close()
     await blackhole.closeWait()
     await allFutures(dialer.stop(), server.stop())
+
+  asyncTest "an ephemeral quic dial does not use the port of the listener":
+    ## AutoNAT uses such a dial to test an address of a peer.
+    ## The NAT of the peer can let in a dial from a port that the peer dialed before.
+    let dialer = newTestWakuNode(generateSecp256k1Key())
+    let server = newTestWakuNode(generateSecp256k1Key())
+    await allFutures(dialer.start(), server.start())
+
+    proc quicAddress(node: WakuNode): MultiAddress =
+      return node.switch.addressManager.boundAddrs.filterIt(it.isQuicAddress())[0]
+
+    for (ephemeral, usesListenPort) in [(false, true), (true, false)]:
+      let muxer = await dialer.switch.dialer.dialAndUpgrade(
+        Opt.some(server.peerInfo.peerId), @[server.quicAddress()], ephemeral = ephemeral
+      )
+      require not muxer.isNil()
+      let localAddr = muxer.connection.localAddr
+      await muxer.close()
+      check (localAddr == Opt.some(dialer.quicAddress())) == usesListenPort
+
+    await allFutures(dialer.stop(), server.stop())
+
+  asyncTest "an ephemeral quic dial ends when the peer's quic packets are dropped":
+    let quicDialTimeout = chronos.milliseconds(300)
+    let dialer = newTestWakuNode(generateSecp256k1Key())
+    DeliveryDialer.install(dialer.switch, quicDialTimeout)
+    await dialer.start()
+
+    let blackhole = newDatagramTransport(
+      proc(t: DatagramTransport, a: TransportAddress) {.async: (raises: []).} =
+        discard,
+      local = initTAddress("127.0.0.1:0"),
+    )
+    let deadQuic = MultiAddress
+      .init("/ip4/127.0.0.1/udp/" & $blackhole.localAddress().port & "/quic-v1")
+      .tryGet()
+    let peerId = PeerId.random(rng()).tryGet()
+
+    let started = Moment.now()
+    let muxer = await dialer.switch.dialer.dialAndUpgrade(
+      Opt.some(peerId), @[deadQuic], ephemeral = true
+    )
+    check:
+      muxer.isNil()
+      Moment.now() - started < quicDialTimeout + chronos.seconds(2)
+
+    await blackhole.closeWait()
+    await dialer.stop()
 
   asyncTest "aborting the dials fails the stalled ones and the next ones":
     ## A mounted protocol (e.g. service discovery) waits, under `noCancel`, for
@@ -348,12 +398,12 @@ procSuite "Peer Manager":
     let stalledAddr =
       MultiAddress.init("/ip4/127.0.0.1/tcp/" & $stalled.localAddress().port).get()
 
-    let stalledDial = dialer.switch.dial(stalledId, @[stalledAddr], @["/ipfs/id/1.0.0"])
+    let stalledDial = dialer.switch.dial(stalledId, @[stalledAddr], @[IdentifyCodec])
     await sleepAsync(chronos.milliseconds(500))
     require not stalledDial.finished()
 
     dialer.switch.abortDials()
-    let nextDial = dialer.switch.dial(stalledId, @[stalledAddr], @["/ipfs/id/1.0.0"])
+    let nextDial = dialer.switch.dial(stalledId, @[stalledAddr], @[IdentifyCodec])
     let stalledEnded = await stalledDial.withTimeout(chronos.seconds(1))
     let nextEnded = await nextDial.withTimeout(chronos.seconds(1))
     check:
@@ -403,6 +453,33 @@ procSuite "Peer Manager":
 
     stalled.stop()
     await allFutures(stalled.closeWait(), dialer.stop())
+
+  asyncTest "aborting the dials fails a dial by peer ID and a connect by address":
+    ## `Switch.dial(peerId, protos)` and `Switch.connect(address)` have no address list,
+    ## so the dialer needs its own override for each of them.
+    let dialer = newTestWakuNode(generateSecp256k1Key())
+    let server = newTestWakuNode(generateSecp256k1Key(), quicEnabled = false)
+    DeliveryDialer.install(dialer.switch)
+    await allFutures(dialer.start(), server.start())
+    defer:
+      await allFutures(dialer.stop(), server.stop())
+    let serverId = server.peerInfo.peerId
+    let serverAddr = server.switch.addressManager.boundAddrs[0]
+    let connected = await dialer.switch.connect(serverAddr, allowUnknownPeerId = true)
+    check connected == serverId
+
+    # A dial to a peer with a known protocol ends at once, before the answer.
+    dialer.switch.peerStore[ProtoBook][serverId] = newSeq[ProtoCodec]()
+    let pendingDial = dialer.switch.dial(serverId, @[IdentifyCodec])
+    check not pendingDial.finished()
+
+    dialer.switch.abortDials()
+    expect DialFailedError:
+      discard await pendingDial
+    expect DialFailedError:
+      discard await dialer.switch.dial(serverId, @[IdentifyCodec])
+    expect DialFailedError:
+      discard await dialer.switch.connect(serverAddr, allowUnknownPeerId = true)
 
   asyncTest "Peer manager tracks active store request state":
     let nodes = toSeq(0 ..< 2).mapIt(newTestWakuNode(generateSecp256k1Key()))
@@ -544,10 +621,10 @@ procSuite "Peer Manager":
 
       # Create filter peer
       filterLoc = MultiAddress.init("/ip4/127.0.0.1/tcp/0").tryGet()
-      filterPeer = PeerInfo.new(generateEcdsaKey(), @[filterLoc])
+      filterPeer = PeerInfo.newSignedPeerInfo(generateEcdsaKey(), @[filterLoc]).get()
       # Create store peer
       storeLoc = MultiAddress.init("/ip4/127.0.0.3/tcp/4").tryGet()
-      storePeer = PeerInfo.new(generateEcdsaKey(), @[storeLoc])
+      storePeer = PeerInfo.newSignedPeerInfo(generateEcdsaKey(), @[storeLoc]).get()
 
     await node.start()
 
@@ -577,7 +654,8 @@ procSuite "Peer Manager":
       node = newTestWakuNode(generateSecp256k1Key())
       loc = MultiAddress.init("/ip4/127.0.0.1/tcp/0").tryGet()
       # A configured Store peer has no protocols until a connection learns them.
-      storePeer = PeerInfo.new(generateEcdsaKey(), @[loc]).toRemotePeerInfo()
+      storePeer =
+        PeerInfo.newSignedPeerInfo(generateEcdsaKey(), @[loc]).get().toRemotePeerInfo()
 
     check not node.peerManager.hasPeers(WakuStoreCodec)
 
@@ -589,9 +667,11 @@ procSuite "Peer Manager":
     let
       node = newTestWakuNode(generateSecp256k1Key())
       loc = MultiAddress.init("/ip4/127.0.0.1/tcp/0").tryGet()
-      discovered = PeerInfo.new(generateEcdsaKey(), @[loc]).toRemotePeerInfo()
+      discovered =
+        PeerInfo.newSignedPeerInfo(generateEcdsaKey(), @[loc]).get().toRemotePeerInfo()
       # A configured Store peer has no protocols until a connection learns them.
-      exclusive = PeerInfo.new(generateEcdsaKey(), @[loc]).toRemotePeerInfo()
+      exclusive =
+        PeerInfo.newSignedPeerInfo(generateEcdsaKey(), @[loc]).get().toRemotePeerInfo()
     node.peerManager.switch.peerStore[ProtoBook][discovered.peerId] = @[WakuStoreCodec]
 
     check node.peerManager.hasPeers(WakuStoreCodec)
@@ -613,8 +693,10 @@ procSuite "Peer Manager":
     let
       node = newTestWakuNode(generateSecp256k1Key())
       loc = MultiAddress.init("/ip4/127.0.0.1/tcp/0").tryGet()
-      peerA = PeerInfo.new(generateEcdsaKey(), @[loc]).toRemotePeerInfo()
-      peerB = PeerInfo.new(generateEcdsaKey(), @[loc]).toRemotePeerInfo()
+      peerA =
+        PeerInfo.newSignedPeerInfo(generateEcdsaKey(), @[loc]).get().toRemotePeerInfo()
+      peerB =
+        PeerInfo.newSignedPeerInfo(generateEcdsaKey(), @[loc]).get().toRemotePeerInfo()
       baseline = logos_delivery_total_unique_peers.value()
 
     node.peerManager.addPeer(peerA)
@@ -2568,7 +2650,7 @@ proc newRelayLessPeer(node: WakuNode): Future[Switch] {.async.} =
   let switch = newTestSwitch()
   let filterStub = LPProtocol(codecs: @[WakuFilterSubscribeCodec])
   filterStub.handler = proc(
-      stream: Stream, proto: string
+      stream: Stream, proto: ProtoCodec
   ) {.async: (raises: [CancelledError]).} =
     await stream.join()
   switch.mount(filterStub)
@@ -3179,7 +3261,7 @@ suite "Peer Manager - relay limit":
     node.subscribeShards(shards)
 
     proc addDiscovered(
-        peer: WakuNode, codec: string, shard: uint16, record = Opt.none(enr.Record)
+        peer: WakuNode, codec: ProtoCodec, shard: uint16, record = Opt.none(enr.Record)
     ) =
       node.peerManager.addPeer(
         RemotePeerInfo.init(
