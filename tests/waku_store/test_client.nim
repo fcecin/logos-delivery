@@ -871,6 +871,53 @@ suite "Store Client":
         peerB.queries == 1
         client.backoffOf(peerA.switch.peerInfo.peerId) > ZeroDuration
 
+    asyncTest "queryToAny counts no failure of a store peer that does not have the cursor row":
+      let shard = RelayShard.parse(DefaultPubsubTopic).get().shardId
+      let peerA = await newFakeStore()
+      let peerB = await newFakeStore()
+      defer:
+        await allFutures(peerA.switch.stop(), peerB.switch.stop())
+      peerA.failing = true
+      peerA.failError = Opt.some(
+        StoreError(
+          kind: ErrorCode.BAD_RESPONSE,
+          cause: "archive error: DRIVER_ERROR: cursor not found",
+        )
+      )
+      clientSwitch.addStorePeer(peerA, @[shard])
+      clientSwitch.addStorePeer(peerB, @[shard])
+      await clientSwitch.connectTo(peerA)
+      var cursorQuery = storeQuery
+      cursorQuery.paginationCursor = Opt.some(hash1)
+
+      let res = await client.queryToAny(cursorQuery)
+      check:
+        res.isOk()
+        peerA.queries == 1
+        peerB.queries == 1
+        client.backoffOf(peerA.switch.peerInfo.peerId) == ZeroDuration
+
+    asyncTest "queryToAny counts a failure for a cursor error when the request has no cursor":
+      let shard = RelayShard.parse(DefaultPubsubTopic).get().shardId
+      let peer = await newFakeStore()
+      defer:
+        await peer.switch.stop()
+      peer.failing = true
+      peer.failError = Opt.some(
+        StoreError(
+          kind: ErrorCode.BAD_RESPONSE,
+          cause: "archive error: DRIVER_ERROR: cursor not found",
+        )
+      )
+      clientSwitch.addStorePeer(peer, @[shard])
+      await clientSwitch.connectTo(peer)
+
+      let res = await client.queryToAny(storeQuery)
+      check:
+        res.isErr()
+        peer.queries == 1
+        client.backoffOf(peer.switch.peerInfo.peerId) > ZeroDuration
+
     asyncTest "sendStoreRequest reports a failed stream write":
       let writeConn = FailedWriteConnectionRef(peerId: serverPeerInfo.peerId)
       writeConn.initStream()
