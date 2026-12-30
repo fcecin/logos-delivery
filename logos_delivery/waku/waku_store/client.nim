@@ -383,14 +383,14 @@ proc queryToAny*(
     peerId = Opt.none(PeerId),
     shards: seq[PubsubTopic] = @[],
     timeout = InfiniteDuration,
-    requireMatchingShard = false,
     validateResponse: StoreResponseValidator = nil,
 ): Future[StoreQueryResult] {.async.} =
   ## we don't specify a particular peer and instead we get it from peer manager.
   ## It will retry with different store peers if the dial fails.
   ## `shards` are the shards of the query. The pubsub topic of the request is
   ## the default.
-  ## With `requireMatchingShard` (`false` by default), refuses wrong-shard peers.
+  ## When no store peer can have the shards, a hash lookup asks the other store peers.
+  ## Each other query then asks the configured store peer, or it fails.
   ## With `validateResponse` (`nil` by default), invalid replies fail over.
   ## `timeout` is the longest time of the query, for all the store peers it asks.
   ## The first store peer has all of this time, and it counts as failed when it does
@@ -425,12 +425,18 @@ proc queryToAny*(
     if ofShards.len > 0:
       peers = ofShards
       canHaveShards = true
-    elif requireMatchingShard:
-      return err(
-        StoreError(
-          kind: ErrorCode.BAD_RESPONSE, cause: "no store peer available for shard"
+    elif request.messageHashes.len == 0:
+      # A store peer of another shard gives no rows for a range, and the caller
+      # reads that as an empty range. So a range query asks only the configured
+      # store peer here. A hash lookup asks the other store peers, because a
+      # missing hash shows only that one peer does not have the message.
+      let configuredPeer = self.peerManager.slotPeer(WakuStoreCodec).valueOr:
+        return err(
+          StoreError(
+            kind: ErrorCode.BAD_RESPONSE, cause: "no store peer available for shard"
+          )
         )
-      )
+      peers = @[configuredPeer]
 
   let ranked = self.rankStorePeers(peers, connectedFirst = canHaveShards)
   return

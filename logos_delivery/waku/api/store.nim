@@ -19,14 +19,14 @@ proc storeQueryToAny*(
     request: StoreQueryRequest,
     timeout: Duration,
     shards: seq[PubsubTopic] = @[],
-    requireMatchingShard = false,
     validateResponse: StoreResponseValidator = nil,
 ): Future[Result[StoreQueryResponse, string]] {.async.} =
   ## Runs a store query against any available store peer (retries across peers).
   ## `timeout` is the longest time of the query.
   ## `shards` are the shards of the query. The pubsub topic of the request is
   ## the default.
-  ## With `requireMatchingShard` (`false` by default), refuses wrong-shard peers.
+  ## When no store peer can have the shards, a hash lookup asks the other store peers.
+  ## Each other query then asks the configured store peer, or it fails.
   ## With `validateResponse` (`nil` by default), invalid replies fail over.
   try:
     if self.node.wakuStoreClient.isNil():
@@ -34,11 +34,7 @@ proc storeQueryToAny*(
 
     let queryResponse = (
       await self.node.wakuStoreClient.queryToAny(
-        request,
-        shards = shards,
-        timeout = timeout,
-        requireMatchingShard = requireMatchingShard,
-        validateResponse = validateResponse,
+        request, shards = shards, timeout = timeout, validateResponse = validateResponse
       )
     ).valueOr:
       return err($error)
