@@ -744,7 +744,9 @@ suite "Store Client":
         rangeErr.isErr()
         otherShardStore.queries == 0
       if rangeErr.isErr():
-        check rangeErr.error.kind == ErrorCode.BAD_RESPONSE
+        check:
+          rangeErr.error.kind == ErrorCode.BAD_RESPONSE
+          DefaultPubsubTopic in $rangeErr.error
 
       # A hash lookup asks the peer of the other shard.
       let hashRes = await client.queryToAny(
